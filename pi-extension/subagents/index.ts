@@ -42,6 +42,12 @@ import {
   type SubagentLoadout,
 } from "./session.ts";
 import {
+  createCompactionWatcher,
+  formatCompactionCeilingLine,
+  formatCompactionCeilingSteer,
+  formatCompactionWarnSteer,
+} from "./compaction-watch.ts";
+import {
   type StatusSnapshot,
   type SubagentStatusState,
   advanceStatusState,
@@ -526,6 +532,11 @@ function getArtifactDir(sessionDir: string, sessionId: string): string {
 }
 
 const statusConfig = loadStatusConfig();
+// Stall detector: counts compaction entries appended to each running
+// subagent's session file (the status tick below drives `observe`). Warn
+// steers the child to write its state-of-play and escalate; ceiling wakes
+// the parent with a steer-or-kill notice.
+const compactionWatcher = createCompactionWatcher(statusConfig.compactionWatch);
 
 function formatWidgetRightLabel(snapshot: StatusSnapshot): string {
   if (snapshot.kind === "starting") return " starting… ";
@@ -1090,6 +1101,22 @@ function startStatusRefresh(pi: ExtensionAPI) {
       if (transition && !running.interactive) {
         transitionLines.push(formatTransitionLine(running.name, snapshot, transition));
       }
+
+      // Compaction watchdog (non-interactive only — same rationale as above).
+      // Compaction alone cannot separate a stall from a healthy phase (a real
+      // 8.6 h run compacted FASTER in its productive phase), so the warn is a
+      // RECURRING state-of-play checkpoint (every warnAt compactions) and the
+      // ceiling is the one-shot parent wake (steer, or kill + re-dispatch).
+      if (!running.interactive) {
+        const watch = compactionWatcher.observe(running.id, running.sessionFile);
+        if (watch?.event === "warn") {
+          const checkpoint = Math.ceil(watch.count / statusConfig.compactionWatch.warnAt);
+          steerSubagent(running, formatCompactionWarnSteer(running.name, watch.count, checkpoint));
+        } else if (watch?.event === "ceiling") {
+          transitionLines.push(formatCompactionCeilingLine(running.name, watch.count));
+          steerSubagent(running, formatCompactionCeilingSteer(running.name, watch.count));
+        }
+      }
     }
 
     if (shouldRefreshWidget) updateWidget();
@@ -1572,6 +1599,7 @@ async function watchSubagent(
 
       closeSurface(surface);
       runningSubagents.delete(running.id);
+      compactionWatcher.release(running.id);
 
       return { name, task, summary, exitCode: result.exitCode, elapsed, ...(sessionId ? { claudeSessionId: sessionId } : {}) };
     }
@@ -1600,6 +1628,7 @@ async function watchSubagent(
 
     closeSurface(surface);
     runningSubagents.delete(running.id);
+    compactionWatcher.release(running.id);
 
     return {
       name,
@@ -1617,6 +1646,7 @@ async function watchSubagent(
       closeSurface(surface);
     } catch {}
     runningSubagents.delete(running.id);
+    compactionWatcher.release(running.id);
 
     if (signal.aborted) {
       return {

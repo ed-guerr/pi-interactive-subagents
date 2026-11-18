@@ -45,6 +45,13 @@ import {
   parseStatusConfig,
 } from "../pi-extension/subagents/status.ts";
 import {
+  COMPACTION_MARK,
+  createCompactionWatcher,
+  formatCompactionCeilingLine,
+  formatCompactionCeilingSteer,
+  formatCompactionWarnSteer,
+} from "../pi-extension/subagents/compaction-watch.ts";
+import {
   createSubagentActivityRecorder,
   getSubagentActivityFile,
   readSubagentActivityFile,
@@ -686,6 +693,7 @@ describe("status.ts", () => {
     assert.deepEqual(disabled, {
       enabled: false,
       lineLimit: 4,
+      compactionWatch: { enabled: true, warnAt: 6, ceilingAt: 20 },
     });
   });
 
@@ -696,6 +704,7 @@ describe("status.ts", () => {
     assert.deepEqual(config, {
       enabled: true,
       lineLimit: 4,
+      compactionWatch: { enabled: true, warnAt: 6, ceilingAt: 20 },
     });
   });
 
@@ -712,8 +721,30 @@ describe("status.ts", () => {
       assert.deepEqual(config, {
         enabled: true,
         lineLimit: 4,
+        compactionWatch: { enabled: true, warnAt: 6, ceilingAt: 20 },
       });
     });
+  });
+
+  it("parses compactionWatch overrides and rejects invalid shapes", () => {
+    const custom = parseStatusConfig({
+      status: { enabled: true },
+      compactionWatch: { warnAt: 2, ceilingAt: 3 },
+    });
+    assert.deepEqual(custom.compactionWatch, { enabled: true, warnAt: 2, ceilingAt: 3 });
+
+    assert.throws(
+      () => parseStatusConfig({ status: { enabled: true }, compactionWatch: { warnAt: 5, ceilingAt: 5 } }),
+      /compactionWatch\.ceilingAt must be greater/,
+    );
+    assert.throws(
+      () => parseStatusConfig({ status: { enabled: true }, compactionWatch: { bogus: 1 } }),
+      /compactionWatch has unsupported key\(s\): bogus/,
+    );
+    assert.throws(
+      () => parseStatusConfig({ status: { enabled: true }, compactionWatch: { warnAt: 0 } }),
+      /compactionWatch\.warnAt must be a positive integer/,
+    );
   });
 
   it("fails fast for invalid config shapes", () => {
@@ -2674,5 +2705,150 @@ describe("tmux.ts", () => {
       // Inside single quotes, everything is literal
       assert.ok(escaped.includes("$world"));
     });
+  });
+});
+
+describe("compaction-watch.ts", () => {
+  const markerLine = `${COMPACTION_MARK},"id":"x"}\n`;
+
+  it("counts markers appended incrementally, scanning only new bytes", () => {
+    withTempDir((dir) => {
+      const file = join(dir, "session.jsonl");
+      const watcher = createCompactionWatcher();
+      assert.equal(watcher.observe("a", file), null);
+
+      writeFileSync(file, `{"type":"session","id":"1"}\n`);
+      assert.equal(watcher.observe("a", file)?.count, 0);
+
+      writeFileSync(file, `{"type":"session","id":"1"}\n${markerLine}`);
+      assert.equal(watcher.observe("a", file)?.count, 1);
+
+      writeFileSync(
+        file,
+        `{"type":"session","id":"1"}\n${markerLine}{"type":"message"}\n${markerLine}`,
+      );
+      const obs = watcher.observe("a", file);
+      assert.equal(obs?.count, 2);
+      assert.equal(obs?.event, null);
+    });
+  });
+
+  it("finds a marker split across two reads exactly once", () => {
+    withTempDir((dir) => {
+      const file = join(dir, "session.jsonl");
+      const watcher = createCompactionWatcher();
+      const full = `{"type":"session"}\n${markerLine}`;
+      // Append one byte at a time so the marker straddles read boundaries.
+      for (let i = 0; i < full.length; i += 1) {
+        writeFileSync(file, full.slice(0, i + 1));
+        watcher.observe("b", file);
+      }
+      const obs = watcher.observe("b", file);
+      assert.equal(obs?.count, 1);
+      assert.equal(obs?.event, null);
+    });
+  });
+
+  it("emits warn once at warnAt and ceiling once at ceilingAt", () => {
+    withTempDir((dir) => {
+      const file = join(dir, "session.jsonl");
+      const watcher = createCompactionWatcher({ enabled: true, warnAt: 2, ceilingAt: 4 });
+      writeFileSync(file, markerLine);
+      assert.equal(watcher.observe("c", file)?.event, null);
+
+      writeFileSync(file, `${markerLine}${markerLine}`);
+      assert.equal(watcher.observe("c", file)?.event, "warn");
+
+      writeFileSync(file, `${markerLine}${markerLine}${markerLine}`);
+      assert.equal(watcher.observe("c", file)?.event, null);
+
+      writeFileSync(file, `${markerLine.repeat(4)}`);
+      assert.equal(watcher.observe("c", file)?.event, "ceiling");
+
+      // No re-fires past the ceiling.
+      writeFileSync(file, `${markerLine.repeat(8)}`);
+      assert.equal(watcher.observe("c", file)?.event, null);
+      assert.equal(watcher.observe("c", file)?.count, 8);
+    });
+  });
+
+  it("re-arms the warn checkpoint every additional warnAt compactions", () => {
+    withTempDir((dir) => {
+      const file = join(dir, "session.jsonl");
+      const watcher = createCompactionWatcher({ enabled: true, warnAt: 2, ceilingAt: 100 });
+      for (const [n, expected] of [
+        [1, null],
+        [2, "warn"],
+        [3, null],
+        [4, "warn"],
+        [5, null],
+        [6, "warn"],
+      ] as const) {
+        writeFileSync(file, markerLine.repeat(n));
+        const obs = watcher.observe("r", file);
+        assert.equal(obs?.count, n);
+        assert.equal(obs?.event, expected, `count ${n} -> ${expected}`);
+      }
+    });
+  });
+
+  it("emits no events when disabled", () => {
+    withTempDir((dir) => {
+      const file = join(dir, "session.jsonl");
+      const watcher = createCompactionWatcher({ enabled: false, warnAt: 1, ceilingAt: 2 });
+      writeFileSync(file, markerLine.repeat(5));
+      const obs = watcher.observe("d", file);
+      assert.equal(obs?.count, 5);
+      assert.equal(obs?.event, null);
+    });
+  });
+
+  it("resets when the session file shrinks (rotation)", () => {
+    withTempDir((dir) => {
+      const file = join(dir, "session.jsonl");
+      const watcher = createCompactionWatcher();
+      writeFileSync(file, markerLine.repeat(5));
+      assert.equal(watcher.observe("e", file)?.count, 5);
+
+      writeFileSync(file, `{"type":"session","id":"2"}\n`);
+      assert.equal(watcher.observe("e", file)?.count, 0);
+    });
+  });
+
+  it("returns null for a missing file and release clears state", () => {
+    withTempDir((dir) => {
+      const file = join(dir, "session.jsonl");
+      const watcher = createCompactionWatcher();
+      assert.equal(watcher.observe("f", file), null);
+
+      writeFileSync(file, markerLine);
+      assert.equal(watcher.observe("f", file)?.count, 1);
+      watcher.release("f");
+      // A fresh entry re-scans the file from the start.
+      assert.equal(watcher.observe("f", file)?.count, 1);
+    });
+  });
+
+  it("formats the steer/line messages with name, count, and thresholds", () => {
+    const first = formatCompactionWarnSteer("u18-r1", 6, 1);
+    assert.ok(first.includes(".tmp/u18-r1/state.md"));
+    assert.ok(first.includes("compacted 6 times"));
+    assert.ok(first.includes("ask_question"));
+    assert.ok(!first.includes("#2"), "first checkpoint is unnumbered");
+
+    const repeat = formatCompactionWarnSteer("u18-r1", 12, 2);
+    assert.ok(repeat.includes("checkpoint #2"));
+    assert.ok(repeat.includes("NO new evidence"));
+    assert.ok(repeat.includes(".tmp/u18-r1/state.md"));
+
+    const line = formatCompactionCeilingLine("u18-r1", 6);
+    assert.ok(line.includes("u18-r1"));
+    assert.ok(line.includes("compaction ceiling (6)"));
+    assert.ok(line.includes(".tmp/u18-r1/state.md"));
+
+    const steer = formatCompactionCeilingSteer("u18-r1", 6);
+    assert.ok(steer.includes("STOP iterating"));
+    assert.ok(steer.includes(".tmp/u18-r1/state.md"));
+    assert.ok(steer.includes("ask_question"));
   });
 });

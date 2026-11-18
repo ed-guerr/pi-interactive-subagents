@@ -1,5 +1,10 @@
 {
   "status": {
     "enabled": true
+  },
+  "compactionWatch": {
+    "enabled": true,
+    "warnAt": 6,
+    "ceilingAt": 20
   }
 }

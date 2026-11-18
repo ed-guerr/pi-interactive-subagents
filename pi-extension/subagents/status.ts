@@ -1,6 +1,10 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  type CompactionWatchConfig,
+  DEFAULT_COMPACTION_WATCH_CONFIG,
+} from "./compaction-watch.ts";
 
 export const SNAPSHOT_STALLED_AFTER_MS = 60_000;
 export const DEFAULT_STATUS_LINE_LIMIT = 4;
@@ -20,6 +24,7 @@ export type StatusActivityPhase = "starting" | "active" | "waiting" | "done";
 export interface StatusConfig {
   enabled: boolean;
   lineLimit: number;
+  compactionWatch: CompactionWatchConfig;
 }
 
 export type StatusObservation =
@@ -101,6 +106,33 @@ function requireBoolean(value: unknown, source: string, fieldName: string): bool
   return value;
 }
 
+function requirePositiveInteger(value: unknown, source: string, fieldName: string): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 1) {
+    invalidStatusConfig(source, `${fieldName} must be a positive integer`);
+  }
+  return value;
+}
+
+function parseCompactionWatchConfig(raw: unknown, source: string): CompactionWatchConfig {
+  if (raw === undefined) return { ...DEFAULT_COMPACTION_WATCH_CONFIG };
+  const watch = requireObject(raw, source, "compactionWatch");
+  rejectUnsupportedKeys(watch, ["enabled", "warnAt", "ceilingAt"], source, "compactionWatch");
+  const enabled =
+    watch.enabled === undefined ? true : requireBoolean(watch.enabled, source, "compactionWatch.enabled");
+  const warnAt =
+    watch.warnAt === undefined
+      ? DEFAULT_COMPACTION_WATCH_CONFIG.warnAt
+      : requirePositiveInteger(watch.warnAt, source, "compactionWatch.warnAt");
+  const ceilingAt =
+    watch.ceilingAt === undefined
+      ? DEFAULT_COMPACTION_WATCH_CONFIG.ceilingAt
+      : requirePositiveInteger(watch.ceilingAt, source, "compactionWatch.ceilingAt");
+  if (ceilingAt <= warnAt) {
+    invalidStatusConfig(source, "compactionWatch.ceilingAt must be greater than compactionWatch.warnAt");
+  }
+  return { enabled, warnAt, ceilingAt };
+}
+
 function rejectUnsupportedKeys(
   value: Record<string, unknown>,
   allowedKeys: string[],
@@ -142,10 +174,12 @@ export function parseStatusConfig(rawConfig: unknown, source = "config.json"): S
   const status = requireObject(config.status, source, "status");
   rejectUnsupportedKeys(status, ["enabled"], source, "status");
   const enabled = requireBoolean(status.enabled, source, "status.enabled");
+  const compactionWatch = parseCompactionWatchConfig(config.compactionWatch, source);
 
   return {
     enabled,
     lineLimit: DEFAULT_STATUS_LINE_LIMIT,
+    compactionWatch,
   };
 }
 

@@ -21,6 +21,8 @@ import {
   createSurface,
   sendCommand,
   sendLongCommand,
+  spawnSurfaceOnePhase,
+  getExitProbe,
   pollForExit,
   closeSurface,
   shellEscape,
@@ -665,6 +667,12 @@ interface RunningSubagent {
    * subagent's pane (e.g. planner).
    */
   interactive: boolean;
+  /**
+   * True when the launch script is the surface's own program (rex one-phase
+   * spawn) — the pane's process exit code is the script's exit code, so the
+   * exit probe (process.last_exit) is a valid completion signal.
+   */
+  onePhase?: boolean;
 }
 
 /** All currently running subagents, keyed by id. */
@@ -1222,6 +1230,19 @@ function startWidgetRefresh() {
 
 /**
  * Launch a subagent: creates the multiplexer pane, builds the command, and
+/**
+ * Launch command tail. Two-phase (shell pane): print the sentinel — the
+ * shell stays alive afterwards. One-phase (the script is the pane's own
+ * program): also exit with the child's code so the pane's process.last_exit
+ * carries the real exit code for the exit probe.
+ */
+function exitTail(onePhase: boolean): string {
+  return onePhase
+    ? "; code=$?; echo '__SUBAGENT_DONE_'$code'__'; exit $code"
+    : "; echo '__SUBAGENT_DONE_'$?'__'";
+}
+
+/**
  * sends it. Returns a RunningSubagent — does NOT poll.
  *
  * Call watchSubagent() on the returned object to observe completion.
@@ -1263,11 +1284,24 @@ async function launchSubagent(
   const subagentSessionFile = join(sessionDir, `${timestamp}_${uuid}.jsonl`);
 
   // Use pre-created surface (parallel mode) or create a new one.
-  // For new surfaces, pause briefly so the shell is ready before sending the command.
+  //
+  // tmux / pre-created surfaces: split a shell pane, then type the command
+  // in after the shell-ready delay.
+  //
+  // rex one-phase: the launch script becomes the pane's own program
+  // (`split --keep-open -- bash <script>`) — no shell to wait for, and the
+  // pane's exit code becomes the script's exit code (read later via the
+  // process.last_exit exit probe). Because the script embeds the surface id,
+  // the block is created only after the command is built (surface stays
+  // undefined until then).
   const surfacePreCreated = !!options?.surface;
-  const surface = options?.surface ?? createSurface(params.name);
-  if (!surfacePreCreated) {
-    await new Promise<void>((resolve) => setTimeout(resolve, getShellReadyDelayMs()));
+  const onePhase = !surfacePreCreated && getMuxBackend() === "rex";
+  let surface: string | undefined = options?.surface;
+  if (!onePhase) {
+    surface = surface ?? createSurface(params.name);
+    if (!surfacePreCreated) {
+      await new Promise<void>((resolve) => setTimeout(resolve, getShellReadyDelayMs()));
+    }
   }
 
   const launchBehavior = resolveLaunchBehavior(params, agentDefs);
@@ -1307,6 +1341,7 @@ async function launchSubagent(
   // ── Claude Code CLI path ──
   if (agentDefs?.cli === "claude") {
     const sentinelFile = `/tmp/pi-claude-${id}-done`;
+
     const pluginDir = join(SUBAGENTS_DIR, "plugin");
 
     const cmdParts: string[] = [];
@@ -1332,7 +1367,7 @@ async function launchSubagent(
     cmdParts.push(shellEscape(params.task));
 
     const cdPrefix = effectiveCwd ? `cd ${shellEscape(effectiveCwd)} && ` : "";
-    const command = `${cdPrefix}${cmdParts.join(" ")}; echo '__SUBAGENT_DONE_'$?'__'`;
+    const command = `${cdPrefix}${cmdParts.join(" ")}${exitTail(onePhase)}`;
 
     const launchScriptName = `${(params.name || "subagent")
       .toLowerCase()
@@ -1341,28 +1376,36 @@ async function launchSubagent(
       .replace(/-+/g, "-")
       .replace(/^-|-$/g, "") || "subagent"}-${id}.sh`;
     const launchScriptFile = join(artifactDir, "subagent-scripts", launchScriptName);
-
-    sendLongCommand(surface, command, {
-      scriptPath: launchScriptFile,
-      scriptPreamble: [
-        `# Claude Code subagent launch script for ${params.name}`,
-        `# Generated: ${new Date().toISOString()}`,
-        `# Surface: ${surface}`,
-      ].join("\n"),
-    });
+    const claudePreamble = [
+      `# Claude Code subagent launch script for ${params.name}`,
+      `# Generated: ${new Date().toISOString()}`,
+      `# Surface: ${surface ?? "(rex block, assigned at spawn)"}`,
+    ].join("\n");
+    if (onePhase) {
+      surface = spawnSurfaceOnePhase(params.name, command, {
+        scriptPath: launchScriptFile,
+        scriptPreamble: claudePreamble,
+      });
+    } else {
+      sendLongCommand(surface!, command, {
+        scriptPath: launchScriptFile,
+        scriptPreamble: claudePreamble,
+      });
+    }
 
     const running: RunningSubagent = {
       id,
       name: params.name,
       task: params.task,
       agent: params.agent,
-      surface,
+      surface: surface!,
       startTime,
       sessionFile: subagentSessionFile,
       launchScriptFile,
       cli: "claude",
       sentinelFile,
       interactive: effectiveInteractive,
+      onePhase,
       statusState: createStatusState({
         source: "claude",
         startTimeMs: startTime,
@@ -1437,7 +1480,9 @@ async function launchSubagent(
   envParts.push(`PI_SUBAGENT_SESSION=${shellEscape(subagentSessionFile)}`);
   envParts.push(`PI_SUBAGENT_ID=${shellEscape(id)}`);
   envParts.push(`PI_SUBAGENT_ACTIVITY_FILE=${shellEscape(activityFile)}`);
-  envParts.push(`PI_SUBAGENT_SURFACE=${shellEscape(surface)}`);
+  // One-phase rex: the script is the pane's program, whose $REX_BLOCK is the
+  // new block itself — the child resolves its surface id at runtime.
+  envParts.push(`PI_SUBAGENT_SURFACE=${onePhase ? '"$REX_BLOCK"' : shellEscape(surface!)}`);
   const envPrefix = envParts.join(" ") + " ";
 
   // Pass task and skill prompts to the sub-agent.
@@ -1475,7 +1520,7 @@ async function launchSubagent(
   const cdPrefix = effectiveCwd ? `cd ${shellEscape(effectiveCwd)} && ` : "";
 
   const piCommand = cdPrefix + envPrefix + parts.join(" ");
-  const command = `${piCommand}; echo '__SUBAGENT_DONE_'$?'__'`;
+  const command = `${piCommand}${exitTail(onePhase)}`;
   const launchScriptName = `${(params.name || "subagent")
     .toLowerCase()
     .replace(/[^a-z0-9\s-]/g, "")
@@ -1483,27 +1528,36 @@ async function launchSubagent(
     .replace(/-+/g, "-")
     .replace(/^-|-$/g, "") || "subagent"}-${id}.sh`;
   const launchScriptFile = join(artifactDir, "subagent-scripts", launchScriptName);
-  sendLongCommand(surface, command, {
-    scriptPath: launchScriptFile,
-    scriptPreamble: [
-      `# Subagent launch script for ${params.name}`,
-      `# Generated: ${new Date().toISOString()}`,
-      `# Session: ${subagentSessionFile}`,
-      `# Surface: ${surface}`,
-    ].join("\n"),
-  });
+  const piPreamble = [
+    `# Subagent launch script for ${params.name}`,
+    `# Generated: ${new Date().toISOString()}`,
+    `# Session: ${subagentSessionFile}`,
+    `# Surface: ${surface ?? "(rex block, assigned at spawn)"}`,
+  ].join("\n");
+  if (onePhase) {
+    surface = spawnSurfaceOnePhase(params.name, command, {
+      scriptPath: launchScriptFile,
+      scriptPreamble: piPreamble,
+    });
+  } else {
+    sendLongCommand(surface!, command, {
+      scriptPath: launchScriptFile,
+      scriptPreamble: piPreamble,
+    });
+  }
 
   const running: RunningSubagent = {
     id,
     name: params.name,
     task: params.task,
     agent: params.agent,
-    surface,
+    surface: surface!,
     startTime,
     sessionFile: subagentSessionFile,
     launchScriptFile,
     activityFile,
     interactive: effectiveInteractive,
+    onePhase,
     statusState: createStatusState({
       source: "pi",
       startTimeMs: startTime,
@@ -1589,10 +1643,14 @@ async function watchSubagent(
   const { name, task, surface, startTime, sessionFile } = running;
 
   try {
+    const exitProbe = running.onePhase ? getExitProbe() ?? undefined : undefined;
     const result = await pollForExit(surface, AbortSignal.any([signal, getModuleAbortSignal()]), {
       interval: 1000,
       sessionFile,
       sentinelFile: running.sentinelFile,
+      // Only valid for one-phase surfaces: for a shell pane the pane process
+      // never exits, so last_exit would mask the real completion signal.
+      exitProbe,
       onTick() {
         observeRunningSubagent(running);
         deliverPendingQuestion(running);
@@ -2222,8 +2280,16 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         // transcript doesn't block the UI.
         const entryCountBefore = countSessionEntryLines(sessionPath);
 
-        const surface = createSurface(name);
-        await new Promise<void>((resolve) => setTimeout(resolve, getShellReadyDelayMs()));
+        // One-phase resume: the resume command becomes the pane's own program
+        // (no shell-ready delay, and the pane's exit code is the script's).
+        // Two-phase (tmux / non-rex): split a shell pane, then type the
+        // command in after the shell is ready.
+        const resumeOnePhase = getMuxBackend() === "rex";
+        let surface: string | undefined;
+        if (!resumeOnePhase) {
+          surface = createSurface(name);
+          await new Promise<void>((resolve) => setTimeout(resolve, getShellReadyDelayMs()));
+        }
 
         // Build pi resume command
         const parts = ["pi", "--session", shellEscape(sessionPath)];
@@ -2285,7 +2351,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         // operate where they did before.
         const resumeCdPrefix = loadout.cwd ? `cd ${shellEscape(loadout.cwd)} && ` : "";
 
-        const command = `${resumeCdPrefix}${resumeEnvPrefix}${parts.join(" ")}; echo '__SUBAGENT_DONE_'$?'__'`;
+        const command = `${resumeCdPrefix}${resumeEnvPrefix}${parts.join(" ")}${exitTail(resumeOnePhase)}`;
         const launchScriptFile = join(
           artifactDir,
           "subagent-scripts",
@@ -2296,28 +2362,37 @@ export default function subagentsExtension(pi: ExtensionAPI) {
             .replace(/-+/g, "-")
             .replace(/^-|-$/g, "") || "resume"}-resume-${Date.now()}.sh`,
         );
-        sendLongCommand(surface, command, {
-          scriptPath: launchScriptFile,
-          scriptPreamble: [
-            `# Subagent resume script for ${name}`,
-            `# Generated: ${new Date().toISOString()}`,
-            `# Session: ${sessionPath}`,
-            `# Surface: ${surface}`,
-            ...(resumeMsgFile ? [`# Resume message file: ${resumeMsgFile}`] : []),
-          ].join("\n"),
-        });
+        const resumePreamble = [
+          `# Subagent resume script for ${name}`,
+          `# Generated: ${new Date().toISOString()}`,
+          `# Session: ${sessionPath}`,
+          `# Surface: ${surface ?? "(rex block, assigned at spawn)"}`,
+          ...(resumeMsgFile ? [`# Resume message file: ${resumeMsgFile}`] : []),
+        ].join("\n");
+        if (resumeOnePhase) {
+          surface = spawnSurfaceOnePhase(name, command, {
+            scriptPath: launchScriptFile,
+            scriptPreamble: resumePreamble,
+          });
+        } else {
+          sendLongCommand(surface!, command, {
+            scriptPath: launchScriptFile,
+            scriptPreamble: resumePreamble,
+          });
+        }
 
         // Register as a running subagent for widget tracking
         const running: RunningSubagent = {
           id,
           name,
           task: message,
-          surface,
+          surface: surface!,
           startTime,
           sessionFile: sessionPath,
           launchScriptFile,
           activityFile,
           interactive,
+          onePhase: resumeOnePhase,
           statusState: createStatusState({
             source: "pi",
             startTimeMs: startTime,

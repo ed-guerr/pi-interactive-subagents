@@ -152,13 +152,126 @@ let rebalanceTimer: ReturnType<typeof setTimeout> | null = null;
 
 /**
  * Re-balance subagent blocks so repeated splits don't leave them lopsided.
- * Rex halves the anchor's space on every split (like tmux), so without this
- * panes drift to uneven widths. Phase 3: equalizes the parent window's
- * split tree via session.view + session.resize_pane, debounced. Phase 1:
- * no-op (cosmetic only — must never break spawning or watching).
+ * Rex halves the anchor's rect on every right split (50/25/12.5/…), so
+ * without this panes drift to uneven widths — the Rex analog of tmux's
+ * `select-layout even-horizontal`. Debounced so a burst of parallel spawns
+ * or staggered exits collapses into one pass, and non-fatal: a cosmetic
+ * resize must never break spawning or watching.
  */
 function rebalanceSurfaces(): void {
-  void rebalanceTimer; // phase 3 hook — see rex-update.md
+  if (rebalanceTimer) clearTimeout(rebalanceTimer);
+  rebalanceTimer = setTimeout(() => {
+    rebalanceTimer = null;
+    try {
+      rebalanceNow();
+    } catch {
+      // Window/layout may be gone; balancing is best-effort.
+    }
+  }, 120);
+}
+
+// ── Layout tree (session.view) ──
+
+interface LayoutNode {
+  rect?: number[];
+  block_id?: string;
+  split?: {
+    split_id?: string;
+    direction: string;
+    ratio: number;
+    before: LayoutNode;
+    after: LayoutNode;
+  };
+}
+
+interface ResizeOp {
+  before_block_id: string;
+  after_block_id: string;
+  direction: "horizontal" | "vertical";
+  ratio: number;
+}
+
+function countLeaves(node: LayoutNode): number {
+  if (node.split) return countLeaves(node.split.before) + countLeaves(node.split.after);
+  return 1;
+}
+
+function leftmostLeaf(node: LayoutNode): string | null {
+  if (node.split) return leftmostLeaf(node.split.before);
+  return node.block_id ?? null;
+}
+
+function rightmostLeaf(node: LayoutNode): string | null {
+  if (node.split) return rightmostLeaf(node.split.after);
+  return node.block_id ?? null;
+}
+
+/**
+ * Plan resizes that equalize a pure horizontal split chain: every split's
+ * ratio becomes (leaves in before) / (total leaves), so all blocks get
+ * equal widths. Returns null when the tree can't be equalized this way
+ * (vertical or mixed splits, user-arranged shapes) — then the layout is
+ * left exactly as-is.
+ */
+function planEqualHorizontal(node: LayoutNode): ResizeOp[] | null {
+  if (!node.split || node.split.direction !== "horizontal") return null;
+  const { before, after } = node.split;
+  if (before.split && planEqualHorizontal(before) === null) return null;
+  if (after.split && planEqualHorizontal(after) === null) return null;
+
+  const beforeLeaves = countLeaves(before);
+  const total = beforeLeaves + countLeaves(after);
+  if (total < 2) return null;
+  const target = beforeLeaves / total;
+
+  const ops: ResizeOp[] = [];
+  if (Math.abs(node.split.ratio - target) >= 0.01) {
+    // resize_pane takes the boundary-adjacent leaves of the two subtrees;
+    // ratio is the fraction of their combined width the before side gets.
+    const b = rightmostLeaf(before);
+    const a = leftmostLeaf(after);
+    if (!b || !a) return null;
+    ops.push({ before_block_id: b, after_block_id: a, direction: "horizontal", ratio: target });
+  }
+  if (before.split) ops.push(...(planEqualHorizontal(before) ?? []));
+  if (after.split) ops.push(...(planEqualHorizontal(after) ?? []));
+  return ops;
+}
+
+/**
+ * Equalize the widths of the tiled layer containing the parent block.
+ * Only that layer is touched — floating layers and other windows are
+ * left alone.
+ */
+function rebalanceNow(): void {
+  const anchor = parentBlock();
+  const out = execFileSync(
+    "rex", ["-s", anchor, "api", "call", "session.view", "{}"],
+    { encoding: "utf8", timeout: REX_TIMEOUT_MS },
+  );
+  const view = JSON.parse(out) as {
+    windows?: {
+      layers?: { kind?: string; blocks?: { block_id?: string }[]; layout?: LayoutNode }[];
+    }[];
+  };
+  const layer = view.windows
+    ?.flatMap((w) => w.layers ?? [])
+    .find(
+      (l) =>
+        l.kind === "tiled" &&
+        l.layout &&
+        l.blocks?.some((b) => b.block_id === anchor),
+    );
+  if (!layer?.layout) return;
+
+  const ops = planEqualHorizontal(layer.layout);
+  if (!ops || ops.length === 0) return;
+  for (const op of ops) {
+    execFileSync(
+      "rex", ["-s", anchor, "api", "call", "session.resize_pane", JSON.stringify(op)],
+      { encoding: "utf8", timeout: REX_TIMEOUT_MS },
+    );
+  }
 }
 
 // ── Surface primitives ──
@@ -366,4 +479,10 @@ export function readExitCode(surface: string): number | null {
 }
 
 /** Test hook. */
-export const __rexTest__ = { parseBlockId, tailLines, SPLIT_DIRECTIONS };
+export const __rexTest__ = {
+  parseBlockId,
+  tailLines,
+  SPLIT_DIRECTIONS,
+  rebalanceSurfaces,
+  planEqualHorizontal,
+};

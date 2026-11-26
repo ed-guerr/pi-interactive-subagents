@@ -17,8 +17,6 @@ Async subagents for [pi](https://github.com/badlogic/pi-mono), running in tmux o
 
 Spawn several in parallel — they run concurrently and steer results back independently as each finishes.
 
-On the tmux backend, panes are kept evenly sized: the extension re-applies an `even-horizontal` layout after every spawn and exit (debounced). The layout is a single constant, `SUBAGENT_TMUX_LAYOUT` in `pi-extension/subagents/tmux.ts` — change it to any named tmux layout (`main-vertical`, `tiled`, …). The Rex backend re-balances through Rex's own layout API (`session.view` + `session.resize_pane`).
-
 ### Terminal backends
 
 Subagents run in the multiplexer pi itself is running in:
@@ -37,6 +35,20 @@ If your shell startup is slow and launch commands get dropped before the prompt 
 ```bash
 export PI_SUBAGENT_SHELL_READY_DELAY_MS=2500   # default: 500
 ```
+
+### How panes are launched
+
+The two backends use different spawn strategies:
+
+- **tmux (two-phase):** split a shell pane, wait for the shell to be ready, then type the launch command in. The shell stays alive after the agent exits, so completion is detected from the `__SUBAGENT_DONE_<code>__` sentinel printed on screen.
+- **rex (one-phase):** the launch script *is* the pane's own program (`rex split --keep-open -- bash <script>`). There is no shell to wait for — the agent starts immediately — and when the agent exits the script exits with the agent's exit code, which the extension reads from the pane's `process.last_exit` (the **exit probe**). The on-screen sentinel is still printed as a fallback. One-phase resume works the same way for `subagent_message`.
+
+### Pane sizing
+
+Repeated right-splits halve the anchor's space, so panes drift to uneven widths. Both backends re-balance after every spawn and exit (debounced):
+
+- **rex** — the parent window's tiled layer is equalized through Rex's layout API (`session.view` + `session.resize_pane`). Only pure horizontal chains are touched; vertical or mixed user-arranged layouts are left alone.
+- **tmux** — the extension re-applies a named layout, defaulting to `even-horizontal`. Change it via the `SUBAGENT_TMUX_LAYOUT` constant in `pi-extension/subagents/tmux.ts` (any tmux layout: `main-vertical`, `tiled`, …).
 
 ## Tools
 

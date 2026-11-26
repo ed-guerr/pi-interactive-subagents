@@ -24,6 +24,8 @@ import {
   getMuxBackend,
   createSurface,
   createSurfaceSplit,
+  spawnSurfaceOnePhase,
+  getExitProbe,
   sendCommand,
   sendLongCommand,
   readScreen,
@@ -315,6 +317,36 @@ describe("Mux surface integration tests", () => {
         });
         assert.strictEqual(result.reason, "sentinel");
         assert.strictEqual(result.exitCode, 3);
+      });
+
+      it("one-phase spawn runs the script as the pane program and exposes its exit code", async () => {
+        const surface = spawnSurfaceOnePhase("one-phase-test", "echo one-phase-ran; exit 42", {
+          scriptPreamble: "# one-phase regression test",
+        });
+        surfaces.push(surface);
+        // The block is created with --keep-open, so it exists immediately.
+        assert.ok(surface.startsWith("block:"), `expected a block id, got ${surface}`);
+
+        // Wait for the (trivial) script to finish, then read the pane's real
+        // exit code via the process.last_exit probe.
+        let code: number | null = null;
+        for (let i = 0; i < 20; i++) {
+          await new Promise((resolve) => setTimeout(resolve, 250));
+          const probe = getExitProbe();
+          code = probe ? probe(surface) : null;
+          if (code !== null) break;
+        }
+        assert.strictEqual(code, 42, "exit probe should return the script's exit code");
+
+        // pollForExit with the probe resolves on the exit code (fast path).
+        // The probe path reports reason "sentinel" (a legitimate completion
+        // signal) with the probed exit code.
+        const result = await pollForExit(surface, new AbortController().signal, {
+          interval: 250,
+          exitProbe: getExitProbe() ?? undefined,
+        });
+        assert.strictEqual(result.reason, "sentinel");
+        assert.strictEqual(result.exitCode, 42);
       });
     });
   }

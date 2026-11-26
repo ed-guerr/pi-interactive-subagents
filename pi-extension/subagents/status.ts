@@ -6,7 +6,16 @@ import {
   DEFAULT_COMPACTION_WATCH_CONFIG,
 } from "./compaction-watch.ts";
 
-export const SNAPSHOT_STALLED_AFTER_MS = 60_000;
+/**
+ * How long a subagent can go without observable progress before its status
+ * is marked "stalled". Overridable via env (tests use a small value so a
+ * tool call running past the threshold can be exercised without waiting a
+ * full minute).
+ */
+export const SNAPSHOT_STALLED_AFTER_MS = (() => {
+  const v = Number(process.env.PI_SUBAGENT_STALLED_AFTER_MS);
+  return Number.isFinite(v) && v > 0 ? v : 60_000;
+})();
 export const DEFAULT_STATUS_LINE_LIMIT = 4;
 export const MAX_STATUS_NAME_LENGTH = 72;
 export const MAX_STATUS_LINE_LENGTH = 120;

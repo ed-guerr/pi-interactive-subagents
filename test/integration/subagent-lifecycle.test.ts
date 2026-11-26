@@ -121,19 +121,26 @@ for (const backend of backends) {
         `Call the subagent tool with these EXACT parameters:`,
         `  name: "Status-${id}"`,
         `  agent: "test-echo"`,
-        `  task: "Run this bash command: echo 'START_${id}' > '${startFile}'; sleep 90; echo 'STATUS_${id}' > '${markerFile}'"`,
+        `  task: "Run this bash command: echo 'START_${id}' > '${startFile}'; sleep 7; echo 'STATUS_${id}' > '${markerFile}'"`,
         `Do not do anything else. Just call the subagent tool once.`,
         `After you receive the subagent result, say STATUS_TEST_DONE.`,
       ].join("\n");
 
-      startPi(surface, env.dir, task);
+      // Shorten the stall threshold for this test (default 60s): the point is
+      // that a tool call running PAST the threshold still reads "active",
+      // which a 7s tool call vs a 4s threshold exercises without making the
+      // test sit for a minute.
+      startPi(surface, env.dir, task, {
+        extraEnv: { PI_SUBAGENT_STALLED_AFTER_MS: "4000" },
+      });
 
       const activeScreen = await waitForScreen(surface, /active[\s\S]*bash|bash[\s\S]*active/i, PI_TIMEOUT, 300);
       assert.doesNotMatch(activeScreen, /Subagent status[\s\S]*stalled|stalled[\s\S]*Subagent status/i);
 
       await waitForFile(startFile, PI_TIMEOUT, /START_/);
       assert.equal(existsSync(markerFile), false, "Completion marker should not exist before the long sleep");
-      await sleep(65_000);
+      // Wait past the (shortened) stall threshold after the tool call began.
+      await sleep(5_000);
       assert.equal(existsSync(markerFile), false, "Completion marker should not exist before the watchdog assertion");
       const watchdogScreen = readScreen(surface, 300);
       assert.doesNotMatch(watchdogScreen, /Subagent status[\s\S]*stalled|stalled[\s\S]*Subagent status/i);

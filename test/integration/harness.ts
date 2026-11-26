@@ -236,10 +236,15 @@ export function startPi(
   surface: string,
   testDir: string,
   task: string,
-  opts?: { model?: string; extraArgs?: string },
+  opts?: { model?: string; extraArgs?: string; extraEnv?: Record<string, string> },
 ): void {
   const model = opts?.model ?? TEST_MODEL;
   const extra = opts?.extraArgs ?? "";
+  // Env vars for the pi process (the pane's shell has its own env, so the
+  // prefix must be part of the launch command).
+  const extraEnvPrefix = Object.entries(opts?.extraEnv ?? {})
+    .map(([k, v]) => `${k}=${shellEscape(v)}`)
+    .join(" ");
 
   // Force pi to load the working-tree extension (not an installed pi-package
   // snapshot). `-ne` disables extension auto-discovery, `-e <path>` loads the
@@ -247,6 +252,7 @@ export function startPi(
   // against whatever version is checked out under `~/.pi/agent/git/...`.
   const cmd = [
     `cd ${shellEscape(testDir)} &&`,
+    extraEnvPrefix,
     `pi`,
     `-ne`,
     `-e ${shellEscape(EXTENSION_SOURCE)}`,

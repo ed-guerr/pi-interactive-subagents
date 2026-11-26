@@ -564,10 +564,24 @@ function resolveResultPresentation(
     "exitCode" | "elapsed" | "summary" | "sessionFile" | "sessionId" | "errorMessage"
   >,
   name: string,
+  options?: { omitFollowUpRef?: boolean },
 ): string {
   // Name is the persistent handle: the same name steers a running subagent or
   // resumes a finished one, so follow-ups always reference it.
-  const sessionRef = `\n\nFollow up with subagent_message({ name: "${name}", message: "…" })`;
+  //
+  // Wording matters: this text is steered into the orchestrator as an
+  // instruction. An imperative "Follow up with … message: \"…\"" is treated
+  // literally by smaller/local models, which then resume the finished
+  // subagent with the placeholder "…" — re-running it to the same exit, with
+  // this hint re-appended: an infinite resume loop. So the hint is
+  // conditional, and the placeholder is an obvious non-literal slot.
+  //
+  // Resume results (options.omitFollowUpRef) get no ref at all: the
+  // orchestrator just used subagent_message, so re-offering it is redundant
+  // and is exactly the loop trigger.
+  const sessionRef = options?.omitFollowUpRef
+    ? ""
+    : `\n\nIf you need to follow up on this subagent, resume it with: subagent_message({ name: "${name}", message: "<your follow-up>" })`;
 
   if (result.errorMessage) {
     // Auto-retry exhausted or other agent-loop error. The subagent did not
@@ -586,6 +600,19 @@ function resolveResultPresentation(
   return result.exitCode !== 0
     ? `Sub-agent "${name}" failed (exit code ${result.exitCode}).\n\n${result.summary}${sessionRef}`
     : `Sub-agent "${name}" completed (${formatElapsed(result.elapsed)}).\n\n${result.summary}${sessionRef}`;
+}
+
+/**
+ * True when a message carries no actual instruction: empty, or only
+ * placeholder glyphs (ellipsis in any common form, dots, dashes). These are
+ * rejected in subagent_message — resuming a finished subagent with one
+ * re-runs it with no task and ends it again, which is how literal
+ * instruction-following models loop the resume flow forever.
+ */
+function isPlaceholderMessage(message: string | undefined | null): boolean {
+  const m = (message ?? "").trim();
+  if (!m) return true;
+  return /^[.…·•~-]+$/.test(m);
 }
 
 /**
@@ -1033,6 +1060,12 @@ function handleSubagentSteer(
   const message = params.message?.trim();
   if (!message) {
     const err = "`message` is required to steer a running subagent.";
+    return { content: [{ type: "text" as const, text: err }], details: { error: err } };
+  }
+  if (isPlaceholderMessage(message)) {
+    const err =
+      `That message is a placeholder (\"${message}\") with no actual content. ` +
+      `Send a real instruction, question, or task to the subagent.`;
     return { content: [{ type: "text" as const, text: err }], details: { error: err } };
   }
 
@@ -1531,7 +1564,7 @@ function deliverPendingQuestion(running: RunningSubagent): void {
   const name = running.name; // unique per session (deduped at spawn) — targets the reply
   const sessionId = existsSync(running.sessionFile) ? getSessionId(running.sessionFile) : null;
   const elapsed = Math.floor((Date.now() - running.startTime) / 1000);
-  const replyHint = `\n\nReply with subagent_message({ name: "${name}", message: "…" }) — the same name works whether it is still running or has since exited. It stays open until you reply.`;
+  const replyHint = `\n\nReply with subagent_message({ name: "${name}", message: "<your reply>" }) — the same name works whether it is still running or has since exited. It stays open until you reply.`;
 
   latestPi?.sendMessage(
     {
@@ -2043,7 +2076,8 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         "Send a message to a subagent by name. Names are unique within your session and persist after a subagent finishes, " +
         "so the SAME name works whether the subagent is running or finished: if it is still running, your message steers its live session; " +
         "if it has finished, your message resumes that session and continues it. " +
-        "`name` and `message` are both required. " +
+        "`name` and `message` are both required, and `message` must be an actual instruction, question, or task — " +
+        "placeholder text (\"…\", dots, empty) is rejected. " +
         "Steering a running subagent returns immediately with a local acknowledgement and does NOT, by itself, emit a new result. " +
         "Resuming is a fire-and-forget async call: when the resumed sub-agent finishes, the harness AUTOMATICALLY delivers its result as a steer message that wakes you up. " +
         "DO NOT poll, sleep, tail logs, or read session files to detect completion — the harness handles delivery. " +
@@ -2122,6 +2156,14 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 
         // ── Resume a finished session by name ──
         const message = params.message;
+        if (isPlaceholderMessage(message)) {
+          const err =
+            `Sub-agent "${requestedName}" has already finished. A placeholder message ` +
+            `(${message ? `\"${message}\"` : "(empty)"}) carries no instruction — resuming with it ` +
+            `would just re-run the session with no task and end it again. Send an actual ` +
+            `follow-up question or task to resume it.`;
+          return { content: [{ type: "text" as const, text: err }], details: { error: err, name: requestedName } };
+        }
         const name = requestedName; // identity preservation: the resumed run reclaims its name
         const { autoExit, interactive } = resolveResumeLaunchBehavior();
         const startTime = Date.now();
@@ -2300,9 +2342,13 @@ export default function subagentsExtension(pi: ExtensionAPI) {
                 : result.exitCode !== 0
                   ? `Resumed session exited with code ${result.exitCode}`
                   : "Resumed session exited without new output");
+            // No follow-up ref on resume results: re-appending it to every
+            // resumed completion is what loops literal models (they resume
+            // with the placeholder it suggests, which re-exits, re-appends…).
             const presentation = resolveResultPresentation(
               { ...result, summary, sessionFile: sessionPath, sessionId: resumedSessionId },
               name,
+              { omitFollowUpRef: true },
             );
 
             pi.sendMessage(
@@ -2433,7 +2479,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 
         // Clean summary (remove follow-up ref and leading label for display)
         const summary = rawContent
-          .replace(/\n\nFollow up with subagent_message[\s\S]+$/, "")
+          .replace(/\n\nIf you need to follow up[\s\S]+$/, "")
           .replace(`Sub-agent "${name}" completed (${elapsed}).\n\n`, "")
           .replace(`Sub-agent "${name}" failed (exit code ${exitCode}).\n\n`, "")
           .replace(
@@ -2460,7 +2506,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
               contentLines.push(
                 theme.fg(
                   "dim",
-                  `Follow up:  subagent_message({ name: "${details.name}", message: "…" })`,
+                  `Follow up (only if needed):  subagent_message({ name: "${details.name}", message: "<your follow-up>" })`,
                 ),
               );
             }
@@ -2541,7 +2587,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           contentLines.push(details.question ?? "");
           contentLines.push("");
           contentLines.push(
-            theme.fg("dim", `Reply: subagent_message({ name: "${name}", message: "…" })`),
+            theme.fg("dim", `Reply: subagent_message({ name: "${name}", message: "<your reply>" })`),
           );
         } else {
           const preview = (details.question ?? "").split("\n")[0].slice(0, width - 10);

@@ -46,6 +46,8 @@ for (const backend of backends) {
     let env: TestEnv;
 
     before(() => {
+      // Force the backend under test (also exercises PI_SUBAGENT_MUX).
+      process.env.PI_SUBAGENT_MUX = backend;
       env = createTestEnv();
     });
 
@@ -201,9 +203,8 @@ for (const backend of backends) {
       const task = [
         `Call the subagent tool with these EXACT parameters:`,
         `  name: "Fork-${id}"`,
-        `  fork: true`,
+        `  agent: "test-fork"`,
         `  task: "Run this bash command: echo 'FORK_OK_${id}' > '${markerFile}'"`,
-        `Do not set the agent parameter. Just set name, fork, and task.`,
         `After you receive the result, say FORK_COMPLETE.`,
       ].join("\n");
 

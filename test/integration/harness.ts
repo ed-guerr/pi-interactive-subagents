@@ -8,16 +8,17 @@
  * - Poll for file creation and screen output
  * - Clean up panes and temp files after tests
  */
-import { execFileSync } from "node:child_process";
+import { execFileSync, execFile } from "node:child_process";
+import { promisify } from "node:util";
 import {
   mkdtempSync,
   mkdirSync,
-  cpSync,
   readdirSync,
   rmSync,
   existsSync,
   readFileSync,
   unlinkSync,
+  writeFileSync,
 } from "node:fs";
 import { join, resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -32,9 +33,9 @@ import {
   readScreenAsync,
   closeSurface,
   shellEscape,
-} from "../../pi-extension/subagents/tmux.ts";
+} from "../../pi-extension/subagents/mux.ts";
 
-// Re-export tmux primitives for tests
+// Re-export surface primitives for tests (dispatched by mux.ts)
 export {
   createSurface,
   createSurfaceSplit,
@@ -45,6 +46,8 @@ export {
   closeSurface,
   shellEscape,
 };
+
+const execFileAsync = promisify(execFile);
 
 // ── Paths ──
 
@@ -76,19 +79,39 @@ export const PI_TIMEOUT = Number(process.env.PI_TEST_TIMEOUT ?? "120000");
 // ── Backend detection ──
 
 /**
- * Detect whether tmux is available in the current environment.
- * Returns ["tmux"] or [].
+ * Which mux backends the integration tests can run against — the ones the
+ * test process itself is running in (tmux when $TMUX is set, Rex when
+ * $REX_BLOCK is set; both when nested).
  */
 export function getAvailableBackends(): string[] {
-  return isMuxAvailable() ? ["tmux"] : [];
+  const backends: string[] = [];
+  if (process.env.TMUX) backends.push("tmux");
+  if (process.env.REX_BLOCK) backends.push("rex");
+  return backends;
+}
+
+/** True for Rex block ids (e.g. block:01a2...) vs tmux pane ids (%12). */
+function isRexSurface(surface: string): boolean {
+  return surface.startsWith("block:");
 }
 
 export function focusSurface(surface: string): void {
+  if (isRexSurface(surface)) return; // rex: focus is irrelevant to the CLI; no-op
   execFileSync("tmux", ["select-pane", "-t", surface], { encoding: "utf8" });
 }
 
-export function getFocusedSurface(): string | null {
+export function getFocusedSurface(backend?: string): string | null {
   try {
+    if (backend === "rex" || (backend === undefined && process.env.REX_BLOCK && !process.env.TMUX)) {
+      const block = process.env.REX_BLOCK!;
+      const view = JSON.parse(
+        execFileSync("rex", ["-s", block, "api", "call", "session.view", "{}"], {
+          encoding: "utf8",
+        }),
+      ) as { active_window_id?: string; windows?: { window_id: string; focused_block_id?: string }[] };
+      const win = view.windows?.find((w) => w.window_id === view.active_window_id);
+      return win?.focused_block_id ?? null;
+    }
     const panes = execFileSync("tmux", ["list-panes", "-F", "#{pane_id} #{pane_active}"], {
       encoding: "utf8",
     });
@@ -103,15 +126,16 @@ export async function waitForFocusedSurface(
   surface: string,
   timeout: number = PI_TIMEOUT,
 ): Promise<void> {
+  const backend = isRexSurface(surface) ? "rex" : "tmux";
   const start = Date.now();
   while (Date.now() - start < timeout) {
-    if (getFocusedSurface() === surface) return;
+    if (getFocusedSurface(backend) === surface) return;
     await sleep(200);
   }
 
   throw new Error(
-    `Timeout (${timeout}ms) waiting for focused tmux pane ${surface}; ` +
-      `current focus is ${getFocusedSurface() ?? "unknown"}`,
+    `Timeout (${timeout}ms) waiting for focused ${backend} surface ${surface}; ` +
+      `current focus is ${getFocusedSurface(backend) ?? "unknown"}`,
   );
 }
 
@@ -135,11 +159,17 @@ export function createTestEnv(): TestEnv {
   const agentsDir = join(dir, ".pi", "agents");
   mkdirSync(agentsDir, { recursive: true });
 
-  // Copy test agent definitions into the project-local agents dir
+  // Copy test agent definitions into the project-local agents dir, pinning
+  // their model to the test model. The definitions' default is an Anthropic
+  // model, which hangs in setups without an Anthropic login (local model
+  // dev boxes); the subagent inherits the frontmatter model (index.ts:
+  // effectiveModel = params.model ?? agentDefs.model), so we rewrite it.
   if (existsSync(TEST_AGENTS_SRC)) {
     for (const file of readdirSync(TEST_AGENTS_SRC)) {
       if (file.endsWith(".md")) {
-        cpSync(join(TEST_AGENTS_SRC, file), join(agentsDir, file));
+        let content = readFileSync(join(TEST_AGENTS_SRC, file), "utf8");
+        content = content.replace(/^model:.*$/m, `model: ${TEST_MODEL}`);
+        writeFileSync(join(agentsDir, file), content);
       }
     }
   }
@@ -313,4 +343,126 @@ export function uniqueId(): string {
  */
 export function trackTempFile(env: TestEnv, path: string): void {
   env.tempFiles.push(path);
+}
+
+// ── Mux-surface test helpers (per-backend) ──
+
+/**
+ * Get the current session/window/pane and pane size for a backend.
+ */
+export function getMuxInfo(backend: string): {
+  backend: string;
+  session: string;
+  window: string;
+  pane: string;
+  width: number;
+  height: number;
+} {
+  if (backend === "rex") {
+    const block = process.env.REX_BLOCK!;
+    const inspect = JSON.parse(
+      execFileSync("rex", ["-s", block, "block", "inspect", block, "--json"], {
+        encoding: "utf8",
+      }),
+    ) as { session_id: string };
+    const view = JSON.parse(
+      execFileSync("rex", ["-s", block, "api", "call", "session.view", "{}"], {
+        encoding: "utf8",
+      }),
+    ) as { active_window_id?: string };
+    const size = JSON.parse(
+      execFileSync("rex", ["-s", block, "block", "call", "-b", block, "size", "{}"], {
+        encoding: "utf8",
+      }),
+    ) as { columns: number; rows: number };
+    return {
+      backend,
+      session: inspect.session_id,
+      window: view.active_window_id ?? "",
+      pane: block,
+      width: size.columns,
+      height: size.rows,
+    };
+  }
+
+  // tmux
+  const output = execFileSync(
+    "tmux",
+    [
+      "display-message",
+      "-p",
+      "#{session_name} #{window_index} #{pane_id} #{pane_width} #{pane_height}",
+    ],
+    { encoding: "utf8" },
+  ).trim();
+
+  const [session, window, pane, width, height] = output.split(" ");
+  return { backend, session, window, pane, width: parseInt(width, 10), height: parseInt(height, 10) };
+}
+
+/**
+ * Ensure the current mux session is focused so pane sizes reflect the active
+ * view. tmux: pane sizes only report meaningful values for the active
+ * window, so attach first. rex: no-op — the CLI talks to the server
+ * directly and block sizes are reported regardless of focus.
+ */
+export function ensureMuxFocused(backend: string): void {
+  if (backend !== "tmux") return;
+  const { session, window } = getMuxInfo(backend);
+  try {
+    execFileSync("tmux", ["attach-session", "-t", `${session}:${window}`], {
+      stdio: "ignore",
+    });
+  } catch {
+    // If attach fails (no terminal available), continue with current state
+  }
+}
+
+/**
+ * Wait for the mux to be ready.
+ */
+export async function waitForMuxReady(backend: string): Promise<boolean> {
+  for (let i = 0; i < 10; i++) {
+    try {
+      if (backend === "rex") {
+        execFileSync("rex", ["whoami", "--json"], { stdio: "ignore" });
+      } else {
+        execFileSync("tmux", ["list-sessions"], { stdio: "ignore" });
+      }
+      return true;
+    } catch {
+      await sleep(500);
+    }
+  }
+  return false;
+}
+
+/**
+ * Run a command in a surface and capture the screen.
+ * tmux: send-keys + capture-pane. rex: send + capture --unwrap (no
+ * soft-wrapping in the captured text, so sentinel matching works in narrow
+ * panes).
+ */
+export async function runTestCommand(
+  backend: string,
+  surface: string,
+  command: string,
+  waitMs: number = 2000,
+): Promise<string> {
+  if (backend === "rex") {
+    await execFileAsync("rex", ["-s", surface, "send", "-b", surface, "--", command]);
+    await execFileAsync("rex", ["-s", surface, "send-key", "-b", surface, "enter"]);
+    await sleep(waitMs);
+    const capture = await execFileAsync("rex", [
+      "-s", surface, "capture", "-b", surface, "--trim", "--unwrap",
+    ]);
+    return capture.stdout;
+  }
+
+  const escapedCommand = command.replace(/'/g, "'\\''");
+  await execFileAsync("tmux", ["send-keys", "-t", surface, "-l", escapedCommand]);
+  await execFileAsync("tmux", ["send-keys", "-t", surface, "Enter"]);
+  await sleep(waitMs);
+  const capture = await execFileAsync("tmux", ["capture-pane", "-t", surface, "-p"]);
+  return capture.stdout;
 }

@@ -150,6 +150,9 @@ const SPLIT_DIRECTIONS: Record<"left" | "right" | "up" | "down", string> = {
 
 let rebalanceTimer: ReturnType<typeof setTimeout> | null = null;
 
+/** Blocks this process created (createSurfaceSplit / spawnSurfaceFromScript). */
+const createdBlocks = new Set<string>();
+
 /**
  * Re-balance subagent blocks so repeated splits don't leave them lopsided.
  * Rex halves the anchor's rect on every right split (50/25/12.5/…), so
@@ -264,6 +267,18 @@ function rebalanceNow(): void {
     );
   if (!layer?.layout) return;
 
+  // Never resize blocks we don't own: if the layer holds any foreign block
+  // (a user pane, another session's surfaces, a test harness pane), leave
+  // the layout alone — rebalancing is only for a parent + its own
+  // subagent row.
+  if (
+    layer.blocks?.some(
+      (b) => b.block_id !== anchor && !createdBlocks.has(b.block_id),
+    )
+  ) {
+    return;
+  }
+
   const ops = planEqualHorizontal(layer.layout);
   if (!ops || ops.length === 0) return;
   for (const op of ops) {
@@ -333,6 +348,7 @@ export function createSurfaceSplit(
   });
 
   const block = parseBlockId(out);
+  createdBlocks.add(block);
   rebalanceSurfaces();
   return block;
 }
@@ -371,6 +387,7 @@ export function spawnSurfaceFromScript(name: string, scriptPath: string): string
   });
 
   const block = parseBlockId(out);
+  createdBlocks.add(block);
   rebalanceSurfaces();
   return block;
 }
@@ -447,6 +464,7 @@ export function closeSurface(surface: string): void {
   } catch {
     // Surface already gone — closing is idempotent by intent.
   }
+  createdBlocks.delete(surface);
   rebalanceSurfaces();
 }
 

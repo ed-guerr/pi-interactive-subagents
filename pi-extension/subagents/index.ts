@@ -1335,9 +1335,17 @@ async function launchSubagent(
   const systemPromptMode = agentDefs?.systemPromptMode;
   const identityInSystemPrompt = systemPromptMode && identity;
   const roleBlock = identity && !identityInSystemPrompt ? `\n\n${identity}` : "";
+  // Subagent identity — the model can only see its prompt (the widget above
+  // the editor and the PI_SUBAGENT_* env vars are invisible to it), so tell
+  // it what it is and how its work gets back to the parent.
+  const subagentIdentity =
+    `You are subagent "${params.name}"${params.agent ? ` (agent: ${params.agent})` : ""}, ` +
+    `a worker spawned by a parent orchestrator session and running in your own pane. ` +
+    `When this session ends, your final message is reported back to the parent automatically — ` +
+    `you do not need to send results anywhere.`;
   const fullTask = inheritsConversationContext
     ? params.task
-    : `${roleBlock}\n\n${modeHint}\n\n${params.task}\n\n${summaryInstruction}`;
+    : `${roleBlock}\n\n${subagentIdentity}\n\n${modeHint}\n\n${params.task}\n\n${summaryInstruction}`;
   // ── Claude Code CLI path ──
   if (agentDefs?.cli === "claude") {
     const sentinelFile = `/tmp/pi-claude-${id}-done`;

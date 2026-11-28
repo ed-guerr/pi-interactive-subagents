@@ -875,9 +875,10 @@ function buildSubagentToolAllowlist(
  *
  * This is the single source of truth for reconstructing a subagent's sandbox,
  * used both by the initial `launchSubagent` and by the `subagent_message`
- * resume path so the two can never drift. Env vars (PI_SUBAGENT_AGENT /
- * PI_SUBAGENT_ALLOWED / PI_CODING_AGENT_DIR) and cwd are the caller's
- * responsibility since they differ slightly between launch and resume.
+ * resume path so the two can never drift. The env prefix is built separately
+ * by buildSubagentEnvParts() (contract env: PI_SUBAGENT=1 always, plus
+ * PI_SUBAGENT_AGENT / PI_SUBAGENT_ALLOWED / PI_CODING_AGENT_DIR); cwd is the
+ * caller's responsibility.
  */
 function applySandboxToParts(
   parts: string[],
@@ -940,6 +941,65 @@ function buildPiPromptArgs(params: {
     ...skillPrompts,
     params.taskArg,
   ];
+}
+
+/**
+ * Build the env prefix parts for a subagent pi process.
+ *
+ * Single source of truth for the launch and resume paths so the two can never
+ * drift (same pattern as applySandboxToParts).
+ *
+ * Contract env — consumed by extensions loaded into the subagent. Keep names
+ * and invariants stable; document changes here and in the README:
+ * - PI_SUBAGENT=1 — ALWAYS set, including agentless (fork) spawns. Marks this
+ *   pi process as a subagent. The ask-user-questions extension keys off this
+ *   to skip registering ask_user_question: subagents escalate via
+ *   ask_question (subagent-done.ts) → orchestrator → top-level session, and
+ *   must not open human-facing dialogs directly (which would also report
+ *   blocked:question → tab badge/notification on the subagent tab).
+ * - PI_SUBAGENT_AGENT — agent profile name; NOT set for agentless spawns.
+ *   Consumers must tolerate absence (subagent-done.ts uses `?? ""`).
+ *
+ * Callers apply their own gating before calling:
+ * - agentDir: resolved config dir or null (resume falls back to the parent's
+ *   PI_CODING_AGENT_DIR).
+ * - spawnable: the nested-spawn allowlist, or null when not granted.
+ * - surface: pre-escaped shell fragment for PI_SUBAGENT_SURFACE (launch only;
+ *   `"$REX_BLOCK"` in one-phase rex, the escaped surface id otherwise).
+ */
+export function buildSubagentEnvParts(input: {
+  agentDir: string | null;
+  spawnable: string[] | null;
+  agent: string | null | undefined;
+  name: string;
+  autoExit: boolean;
+  sessionFile: string;
+  id: string;
+  activityFile: string;
+  surface?: string;
+}): string[] {
+  const parts: string[] = [];
+  if (input.agentDir) {
+    parts.push(`PI_CODING_AGENT_DIR=${shellEscape(input.agentDir)}`);
+  }
+  if (input.spawnable && input.spawnable.length > 0) {
+    parts.push(`PI_SUBAGENT_ALLOWED=${shellEscape(input.spawnable.join(","))}`);
+  }
+  parts.push("PI_SUBAGENT=1");
+  parts.push(`PI_SUBAGENT_NAME=${shellEscape(input.name)}`);
+  if (input.agent) {
+    parts.push(`PI_SUBAGENT_AGENT=${shellEscape(input.agent)}`);
+  }
+  if (input.autoExit) {
+    parts.push(`PI_SUBAGENT_AUTO_EXIT=1`);
+  }
+  parts.push(`PI_SUBAGENT_SESSION=${shellEscape(input.sessionFile)}`);
+  parts.push(`PI_SUBAGENT_ID=${shellEscape(input.id)}`);
+  parts.push(`PI_SUBAGENT_ACTIVITY_FILE=${shellEscape(input.activityFile)}`);
+  if (input.surface !== undefined) {
+    parts.push(`PI_SUBAGENT_SURFACE=${input.surface}`);
+  }
+  return parts;
 }
 
 function activityLabel(activity: SubagentActivityState): string | undefined {
@@ -1198,6 +1258,7 @@ export const __test__ = {
   resolveLaunchBehavior,
   resolveEffectiveInteractive,
   buildSubagentToolAllowlist,
+  buildSubagentEnvParts,
   applySandboxToParts,
   buildPiPromptArgs,
   formatWidgetRightLabel,
@@ -1468,29 +1529,22 @@ async function launchSubagent(
   // the shared helper (same code path resume uses — they can't drift).
   applySandboxToParts(parts, loadout, { artifactDir, name: params.name });
 
-  // Build env prefix: subagent identity + config dir propagation + spawn allowlist
-  const envParts: string[] = [];
-
-  if (resolvedAgentDir) {
-    envParts.push(`PI_CODING_AGENT_DIR=${shellEscape(resolvedAgentDir)}`);
-  }
-
-  if (grantSpawning && agentDefs?.subagentAgents) {
-    envParts.push(`PI_SUBAGENT_ALLOWED=${shellEscape(agentDefs.subagentAgents.join(","))}`);
-  }
-  envParts.push(`PI_SUBAGENT_NAME=${shellEscape(params.name)}`);
-  if (params.agent) {
-    envParts.push(`PI_SUBAGENT_AGENT=${shellEscape(params.agent)}`);
-  }
-  if (agentDefs?.autoExit) {
-    envParts.push(`PI_SUBAGENT_AUTO_EXIT=1`);
-  }
-  envParts.push(`PI_SUBAGENT_SESSION=${shellEscape(subagentSessionFile)}`);
-  envParts.push(`PI_SUBAGENT_ID=${shellEscape(id)}`);
-  envParts.push(`PI_SUBAGENT_ACTIVITY_FILE=${shellEscape(activityFile)}`);
-  // One-phase rex: the script is the pane's program, whose $REX_BLOCK is the
-  // new block itself — the child resolves its surface id at runtime.
-  envParts.push(`PI_SUBAGENT_SURFACE=${onePhase ? '"$REX_BLOCK"' : shellEscape(surface!)}`);
+  // Build env prefix: subagent identity + config dir propagation + spawn
+  // allowlist (single source of truth: buildSubagentEnvParts — launch and
+  // resume must not drift).
+  const envParts = buildSubagentEnvParts({
+    agentDir: resolvedAgentDir,
+    spawnable: grantSpawning && agentDefs?.subagentAgents ? agentDefs.subagentAgents : null,
+    agent: params.agent,
+    name: params.name,
+    autoExit: !!agentDefs?.autoExit,
+    sessionFile: subagentSessionFile,
+    id,
+    activityFile,
+    // One-phase rex: the script is the pane's program, whose $REX_BLOCK is the
+    // new block itself — the child resolves its surface id at runtime.
+    surface: onePhase ? '"$REX_BLOCK"' : shellEscape(surface!),
+  });
   const envPrefix = envParts.join(" ") + " ";
 
   // Pass task and skill prompts to the sub-agent.
@@ -2334,25 +2388,19 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 
         // Build env prefix — replay the snapshot's config dir + spawn whitelist
         // so the resumed process resolves the same agents/extensions and keeps
-        // the same nested-spawn restriction it originally ran with.
-        const resumeEnvParts: string[] = [];
+        // the same nested-spawn restriction it originally ran with
+        // (single source of truth: buildSubagentEnvParts).
         const resumeAgentDir = loadout.agentDir ?? process.env.PI_CODING_AGENT_DIR ?? null;
-        if (resumeAgentDir) {
-          resumeEnvParts.push(`PI_CODING_AGENT_DIR=${shellEscape(resumeAgentDir)}`);
-        }
-        if (loadout.spawnable && loadout.spawnable.length > 0) {
-          resumeEnvParts.push(`PI_SUBAGENT_ALLOWED=${shellEscape(loadout.spawnable.join(","))}`);
-        }
-        if (loadout.agent) {
-          resumeEnvParts.push(`PI_SUBAGENT_AGENT=${shellEscape(loadout.agent)}`);
-        }
-        resumeEnvParts.push(`PI_SUBAGENT_NAME=${shellEscape(name)}`);
-        resumeEnvParts.push(`PI_SUBAGENT_SESSION=${shellEscape(sessionPath)}`);
-        resumeEnvParts.push(`PI_SUBAGENT_ID=${shellEscape(id)}`);
-        resumeEnvParts.push(`PI_SUBAGENT_ACTIVITY_FILE=${shellEscape(activityFile)}`);
-        if (autoExit) {
-          resumeEnvParts.push(`PI_SUBAGENT_AUTO_EXIT=1`);
-        }
+        const resumeEnvParts = buildSubagentEnvParts({
+          agentDir: resumeAgentDir,
+          spawnable: loadout.spawnable,
+          agent: loadout.agent,
+          name,
+          autoExit: !!autoExit,
+          sessionFile: sessionPath,
+          id,
+          activityFile,
+        });
         const resumeEnvPrefix = resumeEnvParts.join(" ") + " ";
 
         // Resume in the subagent's original cwd so its tools (safe_bash, edits)

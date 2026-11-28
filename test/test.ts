@@ -1375,6 +1375,54 @@ describe("subagent discovery", () => {
     });
   });
 
+  it("buildSubagentEnvParts always sets PI_SUBAGENT=1, including agentless spawns", () => {
+    const base = {
+      agentDir: null as string | null,
+      spawnable: null as string[] | null,
+      agent: null as string | null,
+      name: "worker-1",
+      autoExit: false,
+      sessionFile: "/tmp/s.jsonl",
+      id: "abc123",
+      activityFile: "/tmp/s.act",
+    };
+    const withAgent = testApi.buildSubagentEnvParts({ ...base, agent: "worker" });
+    const agentless = testApi.buildSubagentEnvParts(base);
+    for (const parts of [withAgent, agentless]) {
+      assert.ok(
+        parts.includes("PI_SUBAGENT=1"),
+        `PI_SUBAGENT=1 must be present (extension contract); got: ${parts.join(" ")}`,
+      );
+    }
+    assert.ok(
+      agentless.every((p) => !p.startsWith("PI_SUBAGENT_AGENT=")),
+      "agentless spawns must not set PI_SUBAGENT_AGENT",
+    );
+  });
+
+  it("buildSubagentEnvParts sets PI_SUBAGENT_AGENT only for named agents and keeps the other identity vars", () => {
+    const parts = testApi.buildSubagentEnvParts({
+      agentDir: "/cfg",
+      spawnable: ["scout", "researcher"],
+      agent: "worker",
+      name: "worker-1",
+      autoExit: true,
+      sessionFile: "/tmp/s.jsonl",
+      id: "abc123",
+      activityFile: "/tmp/s.act",
+      surface: '"$REX_BLOCK"',
+    });
+    assert.ok(parts.includes(`PI_SUBAGENT_AGENT=${shellEscape("worker")}`));
+    assert.ok(parts.includes(`PI_CODING_AGENT_DIR=${shellEscape("/cfg")}`));
+    assert.ok(parts.includes(`PI_SUBAGENT_ALLOWED=${shellEscape("scout,researcher")}`));
+    assert.ok(parts.includes(`PI_SUBAGENT_NAME=${shellEscape("worker-1")}`));
+    assert.ok(parts.includes("PI_SUBAGENT_AUTO_EXIT=1"));
+    assert.ok(parts.includes(`PI_SUBAGENT_SESSION=${shellEscape("/tmp/s.jsonl")}`));
+    assert.ok(parts.includes(`PI_SUBAGENT_ID=${shellEscape("abc123")}`));
+    assert.ok(parts.includes(`PI_SUBAGENT_ACTIVITY_FILE=${shellEscape("/tmp/s.act")}`));
+    assert.ok(parts.includes('PI_SUBAGENT_SURFACE="$REX_BLOCK"'));
+  });
+
   it("buildPiPromptArgs inserts separator for artifact-backed launches with skills", () => {
     assert.deepEqual(
       testApi.buildPiPromptArgs({ effectiveSkills: "review,lint", taskDelivery: "artifact", taskArg: "@artifact.md" }),

@@ -36,6 +36,27 @@ If your shell startup is slow and launch commands get dropped before the prompt 
 export PI_SUBAGENT_SHELL_READY_DELAY_MS=2500   # default: 500
 ```
 
+### Subagent identity env (contract)
+
+Every subagent pi process is launched with an env prefix built by
+`buildSubagentEnvParts()` (single source of truth for launch and resume — the
+two cannot drift). These vars are a **contract** with extensions loaded into
+the subagent; keep the names and invariants stable:
+
+- `PI_SUBAGENT=1` — **always set**, including agentless (fork) spawns. Marks
+  this pi process as a subagent. The `ask-user-questions` extension keys off
+  this to skip registering `ask_user_question`: subagents escalate via
+  `ask_question` (subagent-done.ts → orchestrator → top-level session) and
+  must not open human-facing dialogs directly (which would also report
+  `blocked:question` — a tab badge/notification — on the subagent tab).
+- `PI_SUBAGENT_AGENT=<profile>` — agent profile name; **not set** for agentless
+  spawns. Consumers must tolerate absence (subagent-done.ts uses `?? ""`).
+- `PI_SUBAGENT_ALLOWED=<names>` — nested-spawn allowlist (only when granted).
+- `PI_CODING_AGENT_DIR=<dir>` — config dir propagation (a target-local
+  `.pi/agent/` wins over the parent's).
+- Bookkeeping: `PI_SUBAGENT_NAME` / `SESSION` / `ID` / `ACTIVITY_FILE` /
+  `AUTO_EXIT` / `SURFACE` (launch only).
+
 ### How panes are launched
 
 The two backends use different spawn strategies:

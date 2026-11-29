@@ -213,13 +213,30 @@ Set a per-agent default with `cwd:` in frontmatter.
 
 The widget tracks each sub-agent from a runtime activity snapshot written by the child: `starting`, `active` (turn/provider/tool work), `waiting` (open for input or another stage), `stalled` (no valid snapshot for too long), or `running` (fallback). Sub-agent sessions also show their own tools widget — toggle it with `Ctrl+Alt+O`. Completion messages expand with `Ctrl+O`.
 
-Status display is configured via `config.json` in the extension directory (copy `config.json.example`; it's gitignored):
+Status display and compaction watch are configured via `config.json` in the package root (copy `config.json.example`; it's gitignored):
 
 ```json
 {
-  "status": { "enabled": true }
+  "status": {
+    "enabled": true
+  },
+  "compactionWatch": {
+    "enabled": true,
+    "warnAt": 6,
+    "ceilingAt": 20
+  }
 }
 ```
+
+### Compaction watch
+
+Compaction watch helps catch agents repeatedly re-investigating the same hypotheses as context is compacted. It is enabled by default for non-interactive Pi subagents (`interactive: false`) and requires `status.enabled: true`. Interactive agents are left alone.
+
+- **Recurring checkpoints:** at 6 compactions, then every additional 6 by default, the harness steers the child to update `.tmp/<name>/state.md` in its working directory with a hypothesis ledger, supporting evidence, and its exact next action. The first checkpoint tells a stuck agent to call `ask_question`; later checkpoints explicitly tell it to stop and ask if there is no new evidence since the previous checkpoint.
+- **Ceiling escalation:** at 20 compactions by default, the harness sends a one-shot notification to the parent and instructs the child to stop iterating, finalize its state file, and call `ask_question`. The parent can redirect it or stop it and dispatch a fresh agent using that handoff. **The ceiling does not automatically kill the process** — the checkpoint and stop directives are instructions to the agent, not enforced execution limits.
+- **A heuristic, not proof of a stall:** healthy work can compact frequently too. Checkpoints preserve state and encourage escalation rather than treating every compaction as a failure.
+
+Set `compactionWatch.enabled` to `false` to disable these interventions without disabling status tracking. `warnAt` and `ceilingAt` must be positive integers, with `ceilingAt > warnAt`.
 
 ## Requirements
 

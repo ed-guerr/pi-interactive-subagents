@@ -1215,18 +1215,24 @@ describe("subagent discovery", () => {
     }
   });
 
-  it("worker is granted the spawning toolset restricted to scout and researcher", () => {
-    const worker = testApi.loadAgentDefaults("worker");
-    assert.ok(worker, "expected bundled worker to be discoverable");
-    assert.deepEqual(worker.subagentAgents, ["scout", "researcher"]);
+  it("worker is granted the spawning toolset restricted to scout and researcher", async () => {
+    await withIsolatedAgentEnv(() => {
+      const worker = testApi.loadAgentDefaults("worker");
+      assert.ok(worker, "expected bundled worker to be discoverable");
+      assert.deepEqual(worker.subagentAgents, ["scout", "researcher"]);
 
-    const allowlist = testApi.buildSubagentToolAllowlist(worker.tools, { grantSpawning: true });
-    assert.ok(allowlist, "expected an allowlist");
-    const tools = new Set(allowlist!.split(","));
-    for (const t of ["subagent", "subagent_message", "subagents_list"]) {
-      assert.ok(tools.has(t), `expected spawning tool ${t} in worker allowlist`);
-    }
-    assert.ok(tools.has("bash"), "expected worker to keep bash");
+      const allowlist = testApi.buildSubagentToolAllowlist(worker.tools, { grantSpawning: true });
+      assert.ok(allowlist, "expected an allowlist");
+      const tools = new Set(allowlist!.split(","));
+      for (const t of ["subagent", "subagent_message", "subagents_list"]) {
+        assert.ok(tools.has(t), `expected spawning tool ${t} in worker allowlist`);
+      }
+      assert.ok(tools.has("bash"), "expected worker to keep bash");
+      assert.equal(tools.has("web_search"), false, "worker should not require external web search");
+      assert.equal(tools.has("web_fetch"), false, "worker should not require external web fetch");
+      assert.equal(worker.model, undefined, "worker should not pin a model");
+      assert.equal(worker.thinking, undefined, "worker should not pin a thinking level");
+    });
   });
 
   it("scout and researcher are not granted spawning tools", () => {
@@ -1240,7 +1246,6 @@ describe("subagent discovery", () => {
   it("getToolExtensionPath maps custom tools and skips built-ins", () => {
     assert.equal(testApi.getToolExtensionPath("read"), undefined);
     assert.equal(testApi.getToolExtensionPath("bash"), undefined);
-    assert.ok(testApi.getToolExtensionPath("web_search")?.endsWith("web-search/index.ts"));
     assert.ok(testApi.getToolExtensionPath("safe_bash")?.endsWith("tools/safe-bash.ts"));
     // Spawning tools are registered by this extension itself.
     assert.ok(testApi.getToolExtensionPath("subagent")?.endsWith("index.ts"));

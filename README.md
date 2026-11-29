@@ -2,7 +2,7 @@
 
 Async subagents for [pi](https://github.com/badlogic/pi-mono), running in tmux or Rex panes. Spawn a sub-agent, keep working in the main session, and get the result steered back when it finishes. Fully non-blocking.
 
-**tmux + Rex fork.** See [Acknowledgements](#acknowledgements) for the upstream project, which also supports cmux, zellij, and WezTerm.
+**tmux + Rex fork of [amosblomqvist/pi-interactive-subagents](https://github.com/amosblomqvist/pi-interactive-subagents).** See [Acknowledgements](#acknowledgements) for the project's origins.
 
 ## How it works
 
@@ -250,7 +250,9 @@ tmux new -A -s pi 'pi'      # tmux
 
 ## Acknowledgements
 
-Forked from [HazAT/pi-interactive-subagents](https://github.com/HazAT/pi-interactive-subagents), which originated the subagent architecture, the multi-multiplexer surface layer, and the status widget; its supervision features were inspired by [RepoPrompt](https://repoprompt.com/).
+This repository is forked from [amosblomqvist/pi-interactive-subagents](https://github.com/amosblomqvist/pi-interactive-subagents), the tmux-focused fork on which these Rex and compaction-watch additions are based.
+
+The project originated with [HazAT/pi-interactive-subagents](https://github.com/HazAT/pi-interactive-subagents), which introduced the subagent architecture, the multi-multiplexer surface layer (including cmux, zellij, and WezTerm), and the status widget; its supervision features were inspired by [RepoPrompt](https://repoprompt.com/).
 
 ## License
 

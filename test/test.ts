@@ -1,13 +1,15 @@
 import { describe, it, before, after, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, readFileSync, mkdirSync, rmSync, existsSync, readdirSync } from "node:fs";
+import { mkdtempSync, writeFileSync, appendFileSync, readFileSync, mkdirSync, rmSync, existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
+import { execFileSync } from "node:child_process";
 import { visibleWidth } from "@mariozechner/pi-tui";
 import * as subagentsModule from "../pi-extension/subagents/index.ts";
 import { watchSubagent } from "../pi-extension/subagents/runtime.ts";
 import { launchSubagent } from "../pi-extension/subagents/launch.ts";
+import { resumeSubagent as resume } from "../pi-extension/subagents/resume.ts";
 
 import {
   getLeafId,
@@ -66,6 +68,181 @@ import {
 } from "../pi-extension/subagents/subagent-done.ts";
 import subagentDoneExtension from "../pi-extension/subagents/subagent-done.ts";
 import { __pollForExitTest__ } from "../pi-extension/subagents/tmux.ts";
+
+describe("resumeSubagent actual tool path", () => {
+  it("returns the launch script receipt after native resume dispatch", () => {
+    const dir = mkdtempSync(join(tmpdir(), "resume-tool-path-"));
+    try {
+      const bin = join(dir, "bin");
+      mkdirSync(bin);
+      const tmux = join(bin, "tmux");
+      writeFileSync(tmux, `#!/bin/sh\ncase "$1" in\n  split-window) echo '%fixture' ;;\n  send-keys|kill-pane|select-layout) : ;;\n  capture-pane) echo '__SUBAGENT_DONE_0__' ;;\n  *) echo "unexpected tmux command: $1" >&2; exit 1 ;;\nesac\n`, { mode: 0o755 });
+      const extensionUrl = new URL("../pi-extension/subagents/index.ts", import.meta.url).href;
+      const sessionUrl = new URL("../pi-extension/subagents/session.ts", import.meta.url).href;
+      const script = `
+        import assert from 'node:assert/strict';
+        import { mkdirSync, writeFileSync, existsSync, readFileSync } from 'node:fs';
+        import { join } from 'node:path';
+        import extension from ${JSON.stringify(extensionUrl)};
+        import { registerName, readNameRegistry, writeSubagentLoadout } from ${JSON.stringify(sessionUrl)};
+        const dir = process.env.FIXTURE_DIR;
+        const sessionDir = join(dir, 'sessions');
+        const artifactDir = join(sessionDir, 'artifacts', 'parent');
+        const session = join(sessionDir, 'child.jsonl');
+        mkdirSync(sessionDir, { recursive: true });
+        writeFileSync(session, JSON.stringify({type:'session', version:3, id:'child-id', cwd:dir}) + '\\n');
+        writeFileSync(session + '.exit', JSON.stringify({type:'done'}));
+        writeSubagentLoadout(session, {agent:'worker', toolAllowlist:'read', model:null, thinking:null, systemPromptMode:null, identity:null, spawnable:null, autoExit:true, cwd:dir, agentDir:process.env.PI_CODING_AGENT_DIR});
+        registerName(artifactDir, 'worker', {sessionFile:session, sessionId:'child-id'});
+        assert.equal(readNameRegistry(artifactDir).worker.sessionFile, session);
+        const tools = [];
+        const handlers = new Map();
+        const pi = { on(name, fn) { handlers.set(name, fn); }, registerTool(tool) { tools.push(tool); }, registerCommand() {}, registerMessageRenderer() {}, sendMessage() {}, sendUserMessage() {} };
+        extension(pi);
+        const ctx = { sessionManager: { getSessionDir: () => sessionDir, getSessionId: () => 'parent' } };
+        try {
+          const tool = tools.find(t => t.name === 'subagent_message');
+          assert.ok(tool);
+          const result = await tool.execute('call', {name:'worker', message:'follow up'}, undefined, undefined, ctx);
+          assert.equal(result.details.status, 'started');
+          assert.equal(result.details.name, 'worker');
+          assert.equal(result.details.sessionId, 'child-id');
+          assert.equal(result.details.sessionFile, session);
+          assert.ok(existsSync(result.details.launchScriptFile));
+          assert.match(readFileSync(result.details.launchScriptFile, 'utf8'), /pi --session/);
+        } finally {
+          await handlers.get('session_shutdown')?.({}, ctx);
+        }
+      `;
+      execFileSync(process.execPath, ["--input-type=module", "-e", script], {
+        timeout: 5000,
+        encoding: "utf8",
+        env: { ...process.env, PATH: `${bin}:/usr/bin:/bin`, FIXTURE_DIR: dir, HOME: dir, PI_CODING_AGENT_DIR: join(dir, "config"), PI_SUBAGENT_MUX: "tmux", PI_SUBAGENT_SHELL_READY_DELAY_MS: "0", TMUX: "fixture", TMUX_PANE: "%parent", REX_BLOCK: "" },
+      });
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
+describe("resumeSubagent characterization", () => {
+  function fixture(backend: "rex" | "tmux" = "rex") {
+    const dir = mkdtempSync(join(tmpdir(), "resume-characterization-"));
+    const session = join(dir, "session.jsonl");
+    const artifacts = join(dir, "artifacts");
+    const root = join(dir, "extension");
+    mkdirSync(root);
+    writeFileSync(join(root, "custom.ts"), "");
+    writeFileSync(session, '{"type":"session"}\n{"type":"message"}\n');
+    const loadout: SubagentLoadout = { agent: "worker", toolAllowlist: "read,custom", model: "provider/model", thinking: "high", systemPromptMode: "replace", identity: "identity text", spawnable: ["scout"], autoExit: false, cwd: dir, agentDir: join(dir, "config") };
+    writeSubagentLoadout(session, loadout);
+    const request = { name: "Test Worker", message: "follow up task", sessionFile: session, loadout: readSubagentLoadout(session)!, id: "attempt", startTime: 1234 };
+    const events: string[] = [];
+    let command = "";
+    let options: any;
+    let registered: any;
+    const deps: Parameters<typeof resume>[2] = {
+      configuration: {
+        getArtifactDir: () => { events.push("artifact"); return artifacts; },
+        getToolExtensionPath: (tool) => tool === "custom" ? join(root, "custom.ts") : undefined,
+      },
+      backend: {
+        getMuxBackend: () => { events.push("backend"); return backend; },
+        createSurface: () => { events.push("create"); return "shell"; },
+        sendLongCommand: (surface, cmd, opts) => { events.push(`send:${surface}`); command = cmd; options = opts; },
+        spawnSurfaceOnePhase: (_name, cmd, opts) => { events.push("spawn"); command = cmd; options = opts; return "rex"; },
+      },
+      waitForShell: async () => { events.push("wait"); },
+      register: (r) => { events.push("register"); registered = r; },
+      subagentsDir: root,
+    };
+    const ctx = { sessionManager: { getSessionId: () => "parent", getSessionDir: () => dir } };
+    return { dir, session, artifacts, root, request, events, deps, ctx, command: () => command, options: () => options, registered: () => registered, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+  }
+
+  it("replays restricted snapshot and captures boundary before dispatch append", async () => {
+    const f = fixture();
+    try {
+      const spawn = f.deps.backend.spawnSurfaceOnePhase;
+      f.deps.backend.spawnSurfaceOnePhase = (...args) => { appendFileSync(f.session, '{"type":"message"}\n'); return spawn(...args); };
+      const { running, entryCountBefore } = await resume(f.request, f.ctx, f.deps);
+      assert.equal(entryCountBefore, 2);
+      assert.equal(countSessionEntryLines(f.session), 3);
+      assert.deepEqual(f.events, ["backend", "artifact", "spawn", "register"]);
+      assert.strictEqual(f.registered(), running);
+      assert.deepEqual({ id: running.id, name: running.name, task: running.task, startTime: running.startTime, sessionFile: running.sessionFile, surface: running.surface, interactive: running.interactive, onePhase: running.onePhase }, { id: "attempt", name: "Test Worker", task: "follow up task", startTime: 1234, sessionFile: f.session, surface: "rex", interactive: false, onePhase: true });
+      const cmd = f.command();
+      for (const part of [`cd ${shellEscape(f.dir)} &&`, `PI_CODING_AGENT_DIR=${shellEscape(f.request.loadout.agentDir!)}`, `PI_SUBAGENT_ALLOWED=${shellEscape("scout")}`, `PI_SUBAGENT_AGENT=${shellEscape("worker")}`, "PI_SUBAGENT_AUTO_EXIT=1", `PI_SUBAGENT_SESSION=${shellEscape(f.session)}`, `PI_SUBAGENT_ID=${shellEscape("attempt")}`, `PI_SUBAGENT_ACTIVITY_FILE=${shellEscape(running.activityFile!)}`, `pi --session ${shellEscape(f.session)} -e ${shellEscape(join(f.root, "subagent-done.ts"))}`, `--model ${shellEscape("provider/model:high")}`, `--no-extensions --tools ${shellEscape("read,custom")}`, `-e ${shellEscape(join(f.root, "custom.ts"))}`]) assert.ok(cmd.includes(part), part);
+      assert.ok(!cmd.includes("PI_SUBAGENT_SURFACE"));
+      assert.ok(cmd.endsWith("; code=$?; echo '__SUBAGENT_DONE_'$code'__'; exit $code"));
+      const msg = join(f.artifacts, "subagent-resume", readdirSync(join(f.artifacts, "subagent-resume"))[0]);
+      const identity = join(f.artifacts, "context", readdirSync(join(f.artifacts, "context"))[0]);
+      assert.equal(readFileSync(msg, "utf8"), f.request.message);
+      assert.equal(readFileSync(identity, "utf8"), "identity text");
+      assert.ok(cmd.includes(shellEscape(`@${msg}`)));
+      assert.ok(cmd.includes(`--system-prompt ${shellEscape(identity)}`));
+      assert.equal(f.options().scriptPath, running.launchScriptFile);
+      assert.ok(f.options().scriptPreamble.includes(`# Resume message file: ${msg}`));
+    } finally { f.cleanup(); }
+  });
+
+  it("replays unrestricted null cwd and config fallback in two-phase shell", async () => {
+    const f = fixture("tmux");
+    const old = process.env.PI_CODING_AGENT_DIR;
+    try {
+      process.env.PI_CODING_AGENT_DIR = join(f.dir, "fallback");
+      Object.assign(f.request.loadout, { agent: null, agentDir: null, cwd: null, toolAllowlist: null, model: null, identity: null, spawnable: null });
+      const { running } = await resume(f.request, f.ctx, f.deps);
+      assert.deepEqual(f.events, ["backend", "create", "wait", "artifact", "send:shell", "register"]);
+      assert.strictEqual(f.registered(), running);
+      assert.equal(running.surface, "shell");
+      assert.equal(running.onePhase, false);
+      const cmd = f.command();
+      assert.ok(cmd.startsWith(`PI_CODING_AGENT_DIR=${shellEscape(process.env.PI_CODING_AGENT_DIR)} `));
+      for (const absent of ["cd ", "PI_SUBAGENT_AGENT=", "PI_SUBAGENT_ALLOWED=", "PI_SUBAGENT_SURFACE=", "--no-extensions", "--tools", "--model", "--system-prompt"]) assert.ok(!cmd.includes(absent), absent);
+      assert.ok(cmd.endsWith("; echo '__SUBAGENT_DONE_'$?'__'"));
+      delete process.env.PI_CODING_AGENT_DIR;
+      await resume(f.request, f.ctx, f.deps);
+      assert.ok(!f.command().includes("PI_CODING_AGENT_DIR="));
+    } finally { if (old === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = old; f.cleanup(); }
+  });
+
+  it("preserves actual artifact write failure and Rex dispatch failure", async () => {
+    for (const failure of ["artifact-write", "rex-dispatch"] as const) {
+      const f = fixture();
+      const error = new Error("spawn failed");
+      try {
+        if (failure === "artifact-write") {
+          mkdirSync(f.artifacts);
+          writeFileSync(join(f.artifacts, "context"), "blocks identity directory");
+        } else {
+          f.deps.backend.spawnSurfaceOnePhase = () => { f.events.push("spawn"); throw error; };
+        }
+        await assert.rejects(resume(f.request, f.ctx, f.deps), failure === "artifact-write" ? /EEXIST|ENOTDIR/ : (e: unknown) => e === error);
+        assert.deepEqual(f.events, failure === "artifact-write" ? ["backend", "artifact"] : ["backend", "artifact", "spawn"]);
+        assert.equal(f.registered(), undefined);
+        assert.equal(existsSync(join(f.artifacts, "subagent-resume")), failure === "rex-dispatch");
+      } finally { f.cleanup(); }
+    }
+  });
+
+  it("preserves failure order and partial artifacts without cleanup", async () => {
+    for (const failure of ["wait", "artifact", "dispatch", "register"] as const) {
+      const f = fixture("tmux");
+      const error = new Error(`${failure} failed`);
+      try {
+        if (failure === "wait") f.deps.waitForShell = async () => { f.events.push("wait"); throw error; };
+        if (failure === "artifact") f.deps.configuration.getArtifactDir = () => { f.events.push("artifact"); throw error; };
+        if (failure === "dispatch") f.deps.backend.sendLongCommand = () => { f.events.push("send:shell"); throw error; };
+        if (failure === "register") f.deps.register = () => { f.events.push("register"); throw error; };
+        await assert.rejects(resume(f.request, f.ctx, f.deps), (e: unknown) => e === error);
+        const expected = ["backend", "create", "wait", "artifact", "send:shell", "register"];
+        assert.deepEqual(f.events, expected.slice(0, { wait: 3, artifact: 4, dispatch: 5, register: 6 }[failure]));
+        assert.equal(existsSync(join(f.artifacts, "subagent-resume")), failure === "dispatch" || failure === "register");
+        if (failure === "dispatch" || failure === "register") assert.equal(readFileSync(join(f.artifacts, "subagent-resume", readdirSync(join(f.artifacts, "subagent-resume"))[0]), "utf8"), f.request.message);
+        assert.equal(f.registered(), undefined);
+      } finally { f.cleanup(); }
+    }
+  });
+});
 
 describe("launchSubagent characterization", () => {
   function fixture(defs: any = {}, backend = "rex") {

@@ -7,7 +7,6 @@ import { fileURLToPath } from "node:url";
 import {
   readdirSync,
   readFileSync,
-  writeFileSync,
   existsSync,
   mkdirSync,
   copyFileSync,
@@ -16,7 +15,8 @@ import {
 import { homedir } from "node:os";
 import { SPAWNING_TOOLS, buildSubagentToolAllowlist, applySandboxToParts as applyLaunchSandboxToParts, buildPiPromptArgs, buildSubagentEnvParts } from "./launch-policy.ts";
 export { buildSubagentEnvParts } from "./launch-policy.ts";
-import { launchSubagent, exitTail, resolveEffectiveSessionMode, resolveLaunchBehavior, resolveEffectiveInteractive, type AgentDefaults, type SubagentSessionMode, type LaunchDependencies } from "./launch.ts";
+import { launchSubagent, resolveEffectiveSessionMode, resolveLaunchBehavior, resolveEffectiveInteractive, type AgentDefaults, type SubagentSessionMode, type LaunchDependencies } from "./launch.ts";
+import { resumeSubagent, resolveResumeLaunchBehavior } from "./resume.ts";
 import { watchSubagent as watchRuntimeSubagent, type RunningSubagent, type SubagentResult, type WatcherDependencies } from "./runtime.ts";
 import {
   isMuxAvailable,
@@ -29,12 +29,10 @@ import {
   getExitProbe,
   pollForExit,
   closeSurface,
-  shellEscape,
   readScreen,
 } from "./mux.ts";
 
 import {
-  countSessionEntryLines,
   findLastAssistantMessage,
   getNewEntries,
   getSessionId,
@@ -56,7 +54,6 @@ import {
   advanceStatusState,
   capStatusLines,
   classifyStatus,
-  createStatusState,
   forceStatusAfterInterrupt,
   formatStatusAggregate,
   formatTransitionLine,
@@ -64,7 +61,6 @@ import {
   loadStatusConfig,
 } from "./status.ts";
 import {
-  getSubagentActivityFile,
   readSubagentActivityFile,
   type ActivityReadResult,
   type SubagentActivityState,
@@ -932,14 +928,6 @@ function startStatusRefresh(pi: ExtensionAPI) {
   (globalThis as any)[STATUS_INTERVAL_KEY] = statusInterval;
 }
 
-// Resuming a finished session is always autonomous: the relaunched agent runs
-// its follow-up task to completion and the harness delivers the result as a
-// steer message (fire-and-forget). An interactive resume would park the pane
-// waiting for the user, contradicting that result-delivery model.
-function resolveResumeLaunchBehavior(): { autoExit: boolean; interactive: boolean } {
-  return { autoExit: true, interactive: false };
-}
-
 export const __test__ = {
   borderLine,
   getShellReadyDelayMs,
@@ -1529,7 +1517,6 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           return { content: [{ type: "text" as const, text: err }], details: { error: err, name: requestedName } };
         }
         const name = requestedName; // identity preservation: the resumed run reclaims its name
-        const { autoExit, interactive } = resolveResumeLaunchBehavior();
         const startTime = Date.now();
         const id = Math.random().toString(16).slice(2, 10);
 
@@ -1581,124 +1568,9 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 
         const resumedSessionId = entry.sessionId ?? getSessionId(sessionPath) ?? requestedName;
 
-        // Record entry count before resuming so we can extract new messages.
-        // Count lines cheaply (no per-line JSON.parse) so resuming a large
-        // transcript doesn't block the UI.
-        const entryCountBefore = countSessionEntryLines(sessionPath);
-
-        // One-phase resume: the resume command becomes the pane's own program
-        // (no shell-ready delay, and the pane's exit code is the script's).
-        // Two-phase (tmux / non-rex): split a shell pane, then type the
-        // command in after the shell is ready.
-        const resumeOnePhase = getMuxBackend() === "rex";
-        let surface: string | undefined;
-        if (!resumeOnePhase) {
-          surface = createSurface(name);
-          await new Promise<void>((resolve) => setTimeout(resolve, getShellReadyDelayMs()));
-        }
-
-        // Build pi resume command
-        const parts = ["pi", "--session", shellEscape(sessionPath)];
-
-        // Load subagent-done extension so the agent can self-terminate if needed
-        const subagentDonePath = join(SUBAGENTS_DIR, "subagent-done.ts");
-        parts.push("-e", shellEscape(subagentDonePath));
-
-        const sessionId = ctx.sessionManager.getSessionId();
-        const artifactDir = getArtifactDir(ctx.sessionManager.getSessionDir(), sessionId);
-        const activityFile = getSubagentActivityFile(artifactDir, id);
-        mkdirSync(dirname(activityFile), { recursive: true });
-
-        // Replay the model, identity, and default-deny tool/extension sandbox.
-        applySandboxToParts(parts, loadout, { artifactDir, name });
-
-        let resumeMsgFile: string | undefined;
-        if (params.message) {
-          const msgTimestamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-          resumeMsgFile = join(
-            artifactDir,
-            "subagent-resume",
-            `${name
-              .toLowerCase()
-              .replace(/[^a-z0-9\s-]/g, "")
-              .replace(/\s+/g, "-")
-              .replace(/-+/g, "-")
-              .replace(/^-|-$/g, "") || "resume"}-${msgTimestamp}.md`,
-          );
-          mkdirSync(dirname(resumeMsgFile), { recursive: true });
-          writeFileSync(resumeMsgFile, message, "utf8");
-          parts.push(shellEscape(`@${resumeMsgFile}`));
-        }
-
-        // Build env prefix — replay the snapshot's config dir + spawn whitelist
-        // so the resumed process resolves the same agents/extensions and keeps
-        // the same nested-spawn restriction it originally ran with
-        // (single source of truth: buildSubagentEnvParts).
-        const resumeAgentDir = loadout.agentDir ?? process.env.PI_CODING_AGENT_DIR ?? null;
-        const resumeEnvParts = buildSubagentEnvParts({
-          agentDir: resumeAgentDir,
-          spawnable: loadout.spawnable,
-          agent: loadout.agent,
-          name,
-          autoExit: !!autoExit,
-          sessionFile: sessionPath,
-          id,
-          activityFile,
-        });
-        const resumeEnvPrefix = resumeEnvParts.join(" ") + " ";
-
-        // Resume in the subagent's original cwd so its tools (safe_bash, edits)
-        // operate where they did before.
-        const resumeCdPrefix = loadout.cwd ? `cd ${shellEscape(loadout.cwd)} && ` : "";
-
-        const command = `${resumeCdPrefix}${resumeEnvPrefix}${parts.join(" ")}${exitTail(resumeOnePhase)}`;
-        const launchScriptFile = join(
-          artifactDir,
-          "subagent-scripts",
-          `${name
-            .toLowerCase()
-            .replace(/[^a-z0-9\s-]/g, "")
-            .replace(/\s+/g, "-")
-            .replace(/-+/g, "-")
-            .replace(/^-|-$/g, "") || "resume"}-resume-${Date.now()}.sh`,
+        const { running, entryCountBefore } = await resumeSubagent(
+          { name, message, sessionFile: sessionPath, loadout, id, startTime }, ctx, launchDependencies,
         );
-        const resumePreamble = [
-          `# Subagent resume script for ${name}`,
-          `# Generated: ${new Date().toISOString()}`,
-          `# Session: ${sessionPath}`,
-          `# Surface: ${surface ?? "(rex block, assigned at spawn)"}`,
-          ...(resumeMsgFile ? [`# Resume message file: ${resumeMsgFile}`] : []),
-        ].join("\n");
-        if (resumeOnePhase) {
-          surface = spawnSurfaceOnePhase(name, command, {
-            scriptPath: launchScriptFile,
-            scriptPreamble: resumePreamble,
-          });
-        } else {
-          sendLongCommand(surface!, command, {
-            scriptPath: launchScriptFile,
-            scriptPreamble: resumePreamble,
-          });
-        }
-
-        // Register as a running subagent for widget tracking
-        const running: RunningSubagent = {
-          id,
-          name,
-          task: message,
-          surface: surface!,
-          startTime,
-          sessionFile: sessionPath,
-          launchScriptFile,
-          activityFile,
-          interactive,
-          onePhase: resumeOnePhase,
-          statusState: createStatusState({
-            source: "pi",
-            startTimeMs: startTime,
-          }),
-        };
-        runningSubagents.set(id, running);
         startWidgetRefresh();
         startStatusRefresh(pi);
 
@@ -1764,7 +1636,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
             name,
             sessionId: resumedSessionId,
             sessionFile: sessionPath,
-            launchScriptFile,
+            launchScriptFile: running.launchScriptFile,
             status: "started",
           },
         };

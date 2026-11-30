@@ -118,6 +118,48 @@ The Node wrapper checks fingerprints then uses POSIX `process.execve` to replace
 
 `buildRoutingEnvironment` constructs the only explicit environment accepted by `runOwnedDriver`; unspecified driver environments still default to empty. It uses private home/bin, an explicit profile and selected anchors, not ambient environment. PATH contains only the private bin, with no system-directory fallback for managed commands. The explicit shell wrappers pin `/bin/bash` and `/bin/sh` by canonical path and fingerprint; `sh` preserves `/bin/sh` as argv0 for shell compatibility. Setup metadata, wrapper contents, owner/modes and executable hashes are checked when building and validating the driver environment; a missing or non-executable wrapper cannot fall through to a system binary after capture. These checks do not freeze files or eliminate races; shell and Node dependencies are not fingerprinted. Backend discovery uses `sh`, backend calls use `rex` or `tmux`, launch scripts use `bash`, and native launch/resume also require the separately prepared private `pi` probe. The optional Claude runner and arbitrary child tools are not supplied by this routing helper; pane environment and tool availability remain preflight concerns. macOS may itself add a locale marker at process startup. Neither these checks nor fingerprints prove transport isolation, a frozen interpreter/dependency closure, or PATH inside server-created/login-shell panes. A separate controlled preflight must prove those properties before any live test. No profile contents are read or copied. The wrappers do not create or clean up servers, sockets or profiles; preserve context after uncertain outcomes.
 
+## Owned tmux preparation (component A only)
+
+`prepareOwnedTmuxPlan` exclusively creates a new private context root beneath an
+existing canonical owner-private directory, with private bin, home, fixture and
+state directories. The supplied canonical profile is separate and is never read
+or copied. It writes a versioned nonce journal before routing setup and atomically
+replaces `preparing` with `prepared` only after setup. Failed or duplicate
+preparation retains the context; do not retry or remove uncertain artifacts.
+The private explicit tmux config selects a controlled shell without user startup
+files for later panes, disables environment updates, retains exited panes, supplies
+manual geometry and records the nonce. The anchor itself is a separately pinned,
+noninteractive Node fixture, launched as direct multiple argv, not a shell. The returned pinned foreground command and
+bootstrap environment are a plan only: preparation and import spawn nothing,
+and the journal does not attest a server, socket, pane, process or ownership.
+The bootstrap environment has no backend anchors; actual anchors require future
+verified metadata. The tmux client wrapper prepends `-N -S <owned-socket>` so
+clients cannot autostart a replacement server. Server startup must bypass the
+client wrapper using the returned explicit foreground command. Executable hashes
+and configuration checks are not protection against subsequent mutation; the
+future lifecycle owner must revalidate and handle uncertainty. No live adapter or
+cleanup authority is provided by preparation alone.
+
+`startOwnedTmuxContext` adds a single-attempt foreground-server owner. It
+revalidates the plan and an exclusive journal claim, then verifies the nonce and
+direct-child PID before creating one anchor. It derives anchors from the create
+receipt and verifies pane metadata before returning. Its serialized `attest`,
+`inspect` and `inspectProgram` methods query only that private server and do
+not establish process-tree liveness. Client failure, cancellation, unexpected
+exit, malformed metadata, persistence failure or a lost receipt permanently
+blocks the context and retains artifacts; no automatic retry or uncertain cleanup
+is performed. `close` is only for this metadata-only context: it requires the
+anchor to be the sole pane with the original root PID and validated nonce-bound
+fixture handshake. The fixture does not read stdin or spawn children; close
+publishes an exclusive atomic nonce/PID-bound release file and sends no terminal
+input. It observes the root exit before removing the exact session and observing
+the direct server exit. The journal records known identities, observed exit and
+bounded unknown category/operation, without arbitrary error text. If persistence
+fails the prior journal may remain stale. This is managed coordination, not OS
+isolation, and is not authority for model-run teardown or descendants. All behavior here has only fake-client evidence; real
+tmux protocol, environment and isolation require the separately authorized
+preflight. Hash checks are not immutable filesystem protection.
+
 ## Scenario and driver APIs
 
 `completionScenario`, `questionScenario`, and `restrictedResumeScenario` in

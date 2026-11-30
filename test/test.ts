@@ -1,6 +1,6 @@
 import { describe, it, before, after, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, appendFileSync, readFileSync, mkdirSync, rmSync, existsSync, readdirSync, symlinkSync, chmodSync, realpathSync } from "node:fs";
+import { mkdtempSync, writeFileSync, appendFileSync, readFileSync, mkdirSync, rmSync, existsSync, readdirSync, symlinkSync, chmodSync, realpathSync, statSync, watch } from "node:fs";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -19,8 +19,201 @@ import { prepareProbe, readProbe, classifyProbeRecord, ProbeLaunchGate, sessionF
 import { assertCompletion, assertQuestion, assertRestrictedResume, assertActiveTools } from "./integration/scenarios.ts";
 import { surfaceScenario } from "./integration/surface-scenarios.ts";
 import { runOwnedDriver } from "./integration/driver-controller.ts";
-import { prepareRouting, buildRoutingEnvironment } from "./integration/routing.ts";
+import { prepareRouting, buildRoutingEnvironment, buildRoutingBootstrapEnvironment } from "./integration/routing.ts";
+import { prepareOwnedTmuxPlan, startOwnedTmuxContext } from "./integration/owned-tmux.ts";
 import { invokeStarted, waitForSession, completionScenario, questionScenario, restrictedResumeScenario } from "./integration/scenario-runner.ts";
+
+describe("owned tmux anchor control", () => {
+  it("ignores stdin, rejects foreign release and exits only on its bound control", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "anchor-")));
+    const run = "anchor-test", nonce = "0123456789abcdef0123456789abcdef";
+    const ready = join(root, "anchor-ready.json"), release = join(root, "anchor-release.json"), invalid = join(root, "anchor-invalid.json");
+    const waitFile = (file: string) => new Promise<void>((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout>; const watcher = watch(root, () => check());
+      const done = (error?: Error) => { clearTimeout(timer); watcher.close(); error ? reject(error) : resolve(); };
+      const check = () => { if (existsSync(file)) done(); };
+      timer = setTimeout(() => done(new Error("Anchor fixture deadline")), 5000); check();
+    });
+    const child = spawn(process.execPath, [fileURLToPath(new URL("./integration/owned-tmux-anchor.mjs", import.meta.url)), root, run, nonce], { env: {}, stdio: ["pipe", "ignore", "ignore"] });
+    const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => { child.once("error", reject); child.once("exit", (code, signal) => resolve({ code, signal })); });
+    try {
+      await waitFile(ready);
+      const record = JSON.parse(readFileSync(ready, "utf8"));
+      assert.deepEqual(record, { version: 1, runId: run, nonce, pid: child.pid });
+      child.stdin!.write("exit\nexec bash\npartial");
+      writeFileSync(release, JSON.stringify({ version: 1, runId: run, nonce: "foreign", pid: child.pid }), { flag: "wx", mode: 0o600 });
+      await waitFile(invalid); assert.equal(child.exitCode, null);
+      rmSync(release); writeFileSync(release, JSON.stringify({ version: 1, runId: run, nonce, pid: child.pid }), { flag: "wx", mode: 0o600 });
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try { assert.deepEqual(await Promise.race([exited, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("Anchor release deadline")), 5000); })]), { code: 0, signal: null }); }
+      finally { if (timer) clearTimeout(timer); }
+    } finally { if (child.exitCode === null && child.signalCode === null) { child.kill("SIGTERM"); await exited; } rmSync(root, { recursive: true, force: true }); }
+  });
+});
+
+describe("owned tmux component B", () => {
+  it("retains failures, never retries creation and blocks foreign-owner cleanup", async () => {
+    for (const mode of ["foreign", "foreignpid", "client", "malformed", "badpane", "nosocket", "abort", "exit", "replace", "extra", "unexpected", "claim", "control", "journal"] as const) {
+      const parent = realpathSync(mkdtempSync(join(tmpdir(), "of-")));
+      const profile = join(parent, "profile"), client = join(parent, "fake"), ledger = join(parent, "ledger"), release = join(parent, "release"), ended = join(parent, "ended"), log = join(parent, "log"), replacement = join(parent, "replacement");
+      mkdirSync(profile, { mode: 0o700 });
+      const waitFile = (file: string) => new Promise<void>((resolve, reject) => {
+        let timer: ReturnType<typeof setTimeout>; const watcher = watch(parent, () => check());
+        const done = (error?: Error) => { clearTimeout(timer); watcher.close(); error ? reject(error) : resolve(); };
+        const check = () => { if (existsSync(file)) done(); };
+        timer = setTimeout(() => done(new Error(`Fixture did not produce ${file}`)), 12000); check();
+      });
+      try {
+        const script = `#!${process.execPath}\nconst fs=require('fs'); const a=process.argv.slice(2), mode=${JSON.stringify(mode)}, ledger=${JSON.stringify(ledger)}, release=${JSON.stringify(release)}, ended=${JSON.stringify(ended)}, log=${JSON.stringify(log)}, replacement=${JSON.stringify(replacement)}; if(a[0]==='-D'){const socket=a[2], nonce=fs.readFileSync(a[4],'utf8').match(/@owned_nonce '([a-f0-9]+)'/)[1]; fs.writeFileSync(ledger,JSON.stringify({socket,nonce,pid:process.pid,created:false})); const finish=code=>{fs.writeFileSync(ended,'done');process.exit(code)}; if(mode==='exit') finish(8); if(mode!=='nosocket'&&mode!=='abort') fs.writeFileSync(socket,'socket'); const w=fs.watch(require('path').dirname(release),()=>{if(fs.existsSync(release)){w.close();finish(0)}}); if(fs.existsSync(release)){w.close();finish(0)}; setTimeout(()=>finish(9),10000); }else{const d=JSON.parse(fs.readFileSync(ledger)), cmd=a[3]; fs.appendFileSync(log,cmd+'\\n'); if(a[0]!=='-N'||a[1]!=='-S'||a[2]!==d.socket) process.exit(5); if(cmd==='show-options')console.log(mode==='foreign'||(mode==='replace'&&fs.existsSync(replacement))?'foreign':d.nonce); else if(cmd==='display-message')console.log(mode==='foreignpid'?d.pid+1:d.pid); else if(cmd==='new-session'){if(mode==='client'){console.error('FAKE_SECRET_DO_NOT_PERSIST');process.exit(7)} d.created=true;fs.writeFileSync(ledger,JSON.stringify(d));if(mode!=='malformed')fs.writeFileSync(require('path').join(a.at(-3),'anchor-ready.json'),JSON.stringify({version:1,runId:a.at(-2),nonce:a.at(-1),pid:1234}),{mode:0o600,flag:'wx'});console.log(mode==='malformed'?'lost': [d.socket,d.pid,'$1','@1','%1',1234].join('\\t'));}else if(cmd==='list-panes'){console.log(mode==='badpane'?'invalid':['$1','@1','%1',1234,1,200,60,0,'','','node'].join('\\t'));if(mode==='extra'&&fs.existsSync(replacement))console.log(['$1','@1','%2',1235,0,100,60,0,'','','bash'].join('\\t')); }else process.exit(7);}\n`;
+        writeFileSync(client, script, { mode: 0o700 });
+        const hash = (p: string) => createHash("sha256").update(readFileSync(p)).digest("hex");
+        const plan = prepareOwnedTmuxPlan({ contextRoot: join(parent, "ctx"), runId: mode, profile, nodePath: realpathSync(process.execPath), nodeSha256: hash(process.execPath), clientPath: client, clientSha256: hash(client), timeoutMs: 2000 });
+        const controller = new AbortController();
+        const starting = startOwnedTmuxContext(plan, { timeoutMs: mode === "nosocket" ? 300 : 5000, signal: controller.signal });
+        if (mode === "abort") { await waitFile(ledger); controller.abort(); }
+        if (mode === "replace" || mode === "extra" || mode === "claim" || mode === "control" || mode === "journal") {
+          const context = await starting;
+          if (mode === "claim") writeFileSync(join(plan.state, "start.lock"), "foreign"); else if (mode === "journal") writeFileSync(plan.journal, "foreign"); else if (mode === "control") writeFileSync(plan.anchor.ready, "foreign"); else writeFileSync(replacement, "foreign");
+          await assert.rejects(context.close(), (error: any) => { assert.match(String(error), /uncertain/i); assert.ok(String(error).includes(plan.runId)); assert.ok(String(error).includes(plan.contextRoot)); if (mode === "claim" || mode === "journal") { assert.ok(error.cause instanceof AggregateError); assert.equal(error.cause.errors.length, 2); assert.ok(error.cause.errors.every((e: unknown) => e instanceof Error)); } return true; });
+          await assert.rejects(context.inspect(), /unknown/i);
+        } else if (mode === "unexpected") {
+          const context = await starting;
+          const unknown = new Promise<void>((resolve, reject) => {
+            let timer: ReturnType<typeof setTimeout>; const watcher = watch(plan.state, () => check());
+            const done = (error?: Error) => { clearTimeout(timer); watcher.close(); error ? reject(error) : resolve(); };
+            const check = () => { if (JSON.parse(readFileSync(plan.journal, "utf8")).phase === "unknown") done(); };
+            timer = setTimeout(() => done(new Error("Unexpected exit not recorded")), 3000); check();
+          });
+          writeFileSync(release, "release"); await unknown;
+          await assert.rejects(context.inspect(), /unknown/i);
+        } else await assert.rejects(starting, error => { assert.match(String(error), /uncertain/i); assert.ok(String(error).includes(plan.runId)); assert.ok(String(error).includes(plan.contextRoot)); return true; });
+        const journalText = readFileSync(plan.journal, "utf8");
+        const journal = mode === "journal" ? null : JSON.parse(journalText);
+        if (mode === "journal") assert.equal(journalText, "foreign");
+        else assert.equal(journal.phase, mode === "claim" ? "ready" : "unknown");
+        if (mode !== "claim" && mode !== "journal") {
+          const categories: Record<string, string> = { foreign: "ownership", foreignpid: "ownership", client: "client", malformed: "metadata", badpane: "metadata", nosocket: "deadline", abort: "cancellation", exit: "server-exit", replace: "ownership", extra: "ownership", unexpected: "server-exit", control: "ownership" };
+          assert.equal(journal.failure.category, categories[mode]);
+          assert.match(journal.failure.operation, /^(start|verify-server|create-anchor|anchor-ready|close|idle)$/);
+          assert.deepEqual(Object.keys(journal.failure).sort(), ["category", "operation"]);
+          assert.equal(journalText.includes("FAKE_SECRET_DO_NOT_PERSIST"), false);
+          if (mode === "client" || mode === "malformed") assert.equal(journal.failure.operation, "create-anchor");
+        }
+        if (["badpane", "replace", "extra", "claim", "control", "unexpected"].includes(mode)) {
+          assert.deepEqual(journal.anchor, { session: "$1", window: "@1", pane: "%1", rootPid: 1234 });
+          assert.equal(journal.serverPid, JSON.parse(readFileSync(ledger, "utf8")).pid);
+        }
+        if (mode === "unexpected") assert.deepEqual(journal.serverExit, { code: 0, signal: null });
+        await assert.rejects(startOwnedTmuxContext(plan, { timeoutMs: 1000 }), /journal|phase|claimed/i);
+        const calls = existsSync(log) ? readFileSync(log, "utf8").split("\n") : [];
+        assert.equal(calls.filter(v => v === "new-session").length, ["client", "malformed", "badpane", "replace", "extra", "unexpected", "claim", "control", "journal"].includes(mode) ? 1 : 0);
+        assert.equal(calls.includes("kill-session"), false);
+        assert.equal(calls.includes("send-keys"), false);
+        if (["replace", "extra", "claim", "control", "journal"].includes(mode)) assert.equal(existsSync(plan.anchor.release), false);
+      } finally {
+        writeFileSync(release, "release");
+        if (existsSync(ledger) && !existsSync(ended)) await waitFile(ended);
+        rmSync(parent, { recursive: true, force: true });
+      }
+    }
+  });
+  it("records spawn errors without retrying", async () => {
+    const parent = realpathSync(mkdtempSync(join(tmpdir(), "os-")));
+    try {
+      const profile = join(parent, "profile"), client = join(parent, "fake"); mkdirSync(profile, { mode: 0o700 });
+      writeFileSync(client, "#!/no/such/interpreter\n", { mode: 0o700 });
+      const hash = (p: string) => createHash("sha256").update(readFileSync(p)).digest("hex");
+      const plan = prepareOwnedTmuxPlan({ contextRoot: join(parent, "ctx"), runId: "spawn", profile, nodePath: realpathSync(process.execPath), nodeSha256: hash(process.execPath), clientPath: client, clientSha256: hash(client), timeoutMs: 1000 });
+      const config = readFileSync(plan.config, "utf8");
+      writeFileSync(plan.config, `${config}# drift\n`);
+      await assert.rejects(startOwnedTmuxContext(plan, { timeoutMs: 1000 }), /config fingerprint/i);
+      assert.equal(JSON.parse(readFileSync(plan.journal, "utf8")).phase, "prepared");
+      writeFileSync(plan.config, config);
+      await assert.rejects(startOwnedTmuxContext(plan, { timeoutMs: 1000 }), /uncertain/i);
+      assert.equal(JSON.parse(readFileSync(plan.journal, "utf8")).phase, "unknown");
+      await assert.rejects(startOwnedTmuxContext(plan, { timeoutMs: 1000 }), /journal|phase|claimed/i);
+    } finally { rmSync(parent, { recursive: true, force: true }); }
+  });
+  it("owns fake metadata and closes only the verified anchor", async () => {
+    const parent = realpathSync(mkdtempSync(join(tmpdir(), "ob-")));
+    const ledger = join(parent, "ledger"), release = join(parent, "release"), ended = join(parent, "ended");
+    const waitEnded = () => new Promise<void>((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout>; const watcher = watch(parent, () => check());
+      const done = (error?: Error) => { clearTimeout(timer); watcher.close(); error ? reject(error) : resolve(); };
+      const check = () => { if (existsSync(ended)) done(); };
+      timer = setTimeout(() => done(new Error("Fixture exit not observed")), 16000); check();
+    });
+    try {
+      const profile = join(parent, "profile"), client = join(parent, "fake");
+      mkdirSync(profile, { mode: 0o700 });
+      const script = `#!${process.execPath}\nconst fs=require('fs'); const path=require('path'); const a=process.argv.slice(2); const ledger=${JSON.stringify(ledger)}, release=${JSON.stringify(release)}, ended=${JSON.stringify(ended)};\nif(a[0]==='-D'){ const socket=a[2], config=fs.readFileSync(a[4],'utf8'), nonce=config.match(/@owned_nonce '([a-f0-9]+)'/)[1]; fs.writeFileSync(ledger,JSON.stringify({pid:process.pid,nonce,socket,created:false,dead:false,input:'exec bash\\npartial'})); fs.writeFileSync(socket,'socket'); const finish=code=>{fs.writeFileSync(ended,'done');process.exit(code)}; const w=fs.watch(path.dirname(release),()=>{if(fs.existsSync(release)){w.close();finish(0)}}); if(fs.existsSync(release)){w.close();finish(0)} process.on('SIGTERM',()=>finish(0)); setTimeout(()=>finish(2),15000); } else { const d=JSON.parse(fs.readFileSync(ledger)); const cmd=a[3]; const save=()=>fs.writeFileSync(ledger,JSON.stringify(d)); if(a[0]!=='-N'||a[1]!=='-S'||a[2]!==d.socket) process.exit(5); if(cmd==='show-options') console.log(d.nonce); else if(cmd==='display-message') console.log(d.pid); else if(cmd==='new-session'){ if(d.created || a.at(-5)!==${JSON.stringify(realpathSync(process.execPath))} || a.at(-4)!==path.join(a.at(-3),'anchor.mjs')) process.exit(6); d.created=true; d.state=a.at(-3); d.run=a.at(-2); d.anchorNonce=a.at(-1); save(); fs.writeFileSync(path.join(d.state,'anchor-ready.json'),JSON.stringify({version:1,runId:d.run,nonce:d.anchorNonce,pid:1234}),{mode:0o600,flag:'wx'}); console.log([d.socket,d.pid,'$1','@1','%1',1234].join('\\t')); } else if(cmd==='list-panes'){ const release=path.join(d.state,'anchor-release.json'); if(fs.existsSync(release)){const value=JSON.parse(fs.readFileSync(release)); if(value.runId!==d.run||value.nonce!==d.anchorNonce||value.pid!==1234)process.exit(8);d.dead=true;save()} if(d.created) console.log(['$1','@1','%1',1234,1,200,60,d.dead?1:0,d.dead?0:'', '', 'bash'].join('\\t')); } else if(cmd==='send-keys'){ process.exit(9); } else if(cmd==='kill-session'){ d.created=false; save(); } else process.exit(7); }\n`;
+      writeFileSync(client, script, { mode: 0o700 });
+      const hash = (p: string) => createHash("sha256").update(readFileSync(p)).digest("hex");
+      const plan = prepareOwnedTmuxPlan({ contextRoot: join(parent, "ctx"), runId: "one", profile, nodePath: realpathSync(process.execPath), nodeSha256: hash(process.execPath), clientPath: client, clientSha256: hash(client), timeoutMs: 2000 });
+      const context = await startOwnedTmuxContext(plan, { timeoutMs: 5000 });
+      const ready = JSON.parse(readFileSync(plan.journal, "utf8"));
+      assert.equal(ready.serverPid, JSON.parse(readFileSync(ledger, "utf8")).pid);
+      assert.deepEqual(ready.anchor, { session: "$1", window: "@1", pane: "%1", rootPid: 1234 });
+      assert.equal(context.environment.TMUX_PANE, "%1");
+      assert.equal(await context.attest("%1"), true);
+      assert.deepEqual(await context.inspect(), { window: "@1", focus: "%1", anchor: "%1", sizes: [{ pane: "%1", width: 200, height: 60 }] });
+      assert.deepEqual(await context.inspectProgram("%1"), { surface: "%1", state: "running" });
+      await context.close();
+      const closed = JSON.parse(readFileSync(plan.journal, "utf8"));
+      assert.equal(closed.phase, "closed");
+      assert.equal(closed.serverPid, ready.serverPid);
+      assert.deepEqual(closed.anchor, ready.anchor);
+      assert.deepEqual(closed.serverExit, { code: 0, signal: null });
+      assert.equal(JSON.parse(readFileSync(ledger, "utf8")).input, "exec bash\npartial");
+      await assert.rejects(startOwnedTmuxContext(plan, { timeoutMs: 1000 }), /journal|phase/i);
+    } finally {
+      writeFileSync(release, "release");
+      if (existsSync(ledger) && !existsSync(ended)) await waitEnded();
+      rmSync(parent, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("owned tmux component A", () => {
+  it("prepares private inert plans, retains partial attempts and rejects reuse", () => {
+    const parent = realpathSync(mkdtempSync(join(tmpdir(), "ot-")));
+    try {
+      const profile = join(parent, "profile"), client = join(parent, "fake"), log = join(parent, "called");
+      mkdirSync(profile, { mode: 0o700 });
+      writeFileSync(client, `#!${process.execPath}\nrequire('fs').writeFileSync(${JSON.stringify(log)}, 'called')\n`, { mode: 0o700 });
+      const hash = (p: string) => createHash("sha256").update(readFileSync(p)).digest("hex");
+      const opts = { contextRoot: join(parent, "ctx"), runId: "case-1", profile, nodePath: realpathSync(process.execPath), nodeSha256: hash(process.execPath), clientPath: client, clientSha256: hash(client), timeoutMs: 1000 };
+      process.env.HOME_SECRET = "must-not-copy";
+      const plan = prepareOwnedTmuxPlan(opts);
+      assert.equal(existsSync(log), false);
+      assert.equal(plan.foreground.sha256, hash(client));
+      assert.equal(plan.configSha256, hash(plan.config));
+      assert.equal(plan.anchor.sha256, hash(plan.anchor.script));
+      assert.equal(statSync(plan.anchor.script).mode & 0o777, 0o600);
+      assert.deepEqual(plan.node, { path: opts.nodePath, sha256: hash(opts.nodePath) });
+      assert.deepEqual(plan.foreground.args, ["-D", "-S", plan.socket, "-f", plan.config]);
+      assert.equal(plan.foreground.executable, client);
+      assert.equal(plan.environment.PATH, plan.privateBin);
+      for (const key of ["TMUX", "TMUX_PANE", "REX_BLOCK", "HOME_SECRET"]) assert.equal(key in plan.environment, false);
+      for (const p of [opts.contextRoot, plan.privateBin, plan.home, plan.fixture, plan.state]) assert.equal(statSync(p).mode & 0o777, 0o700);
+      for (const p of [plan.journal, plan.config]) assert.equal(statSync(p).mode & 0o777, 0o600);
+      const journal = JSON.parse(readFileSync(plan.journal, "utf8"));
+      assert.deepEqual(journal, { version: 1, phase: "prepared", runId: opts.runId, nonce: plan.nonce });
+      assert.match(plan.nonce, /^[a-f0-9]{32}$/);
+      const config = readFileSync(plan.config, "utf8");
+      assert.ok(config.includes(plan.nonce)); assert.match(config, /exec .*bash --noprofile --norc/);
+      assert.match(config, /update-environment/); assert.match(config, /remain-on-exit/);
+      assert.throws(() => prepareOwnedTmuxPlan(opts), /exist|retain/i);
+      assert.throws(() => prepareOwnedTmuxPlan({ ...opts, contextRoot: join(parent, "bad"), runId: "../bad" }), /run/i);
+      assert.throws(() => prepareOwnedTmuxPlan({ ...opts, contextRoot: join(profile, "inside") }), /profile|isolat/i);
+      const partial = join(parent, "partial");
+      assert.throws(() => prepareOwnedTmuxPlan({ ...opts, contextRoot: partial, clientSha256: "bad" }), /retain/i);
+      assert.ok(existsSync(partial)); assert.equal(existsSync(log), false);
+      assert.equal(JSON.parse(readFileSync(join(partial, "state", "journal.json"), "utf8")).phase, "preparing");
+      assert.throws(() => prepareOwnedTmuxPlan({ ...opts, contextRoot: partial }), /exist|retain/i);
+    } finally { delete process.env.HOME_SECRET; rmSync(parent, { recursive: true, force: true }); }
+  });
+});
 
 describe("private routing", () => {
   it("routes fake clients, rejects overrides and retains command arguments", () => {
@@ -39,6 +232,7 @@ describe("private routing", () => {
       chmodSync(bin, 0o700);
       const prepared = prepareRouting({ ...base, backend: "rex" });
       const env = buildRoutingEnvironment({ home, privateBin: bin, profile, backend: "rex", anchors: { REX_BLOCK: "block:owned" } });
+      assert.deepEqual(buildRoutingBootstrapEnvironment({ home, privateBin: bin, profile, backend: "rex" }), Object.fromEntries(Object.entries(env).filter(([key]) => key !== "REX_BLOCK")));
       execFileSync(prepared.backendPath, ["-s", "block:owned", "split", "-b", "anchor", "--", "-Sbad"], { env });
       assert.deepEqual(JSON.parse(readFileSync(log, "utf8")), ["--server", `unix://${base.socket}`, "--autostart=false", "--timeout", "1000ms", "-s", "block:owned", "split", "-b", "anchor", "--", "-Sbad"]);
       for (const arg of ["-Sbad", "-vSbad", "--server=bad", "--autostart=true"]) {
@@ -116,7 +310,10 @@ describe("private routing", () => {
       const prepared = prepareRouting(o);
       const env = buildRoutingEnvironment({ home, privateBin: bin, profile, backend: "tmux", anchors: { TMUX: `${o.socket},1,0`, TMUX_PANE: "%1" } });
       execFileSync(prepared.backendPath, ["capture-pane", "-S", "-100", "-F", "fmt"], { env });
-      assert.deepEqual(JSON.parse(readFileSync(log, "utf8")), ["-S", o.socket, "capture-pane", "-S", "-100", "-F", "fmt"]);
+      assert.deepEqual(JSON.parse(readFileSync(log, "utf8")), ["-N", "-S", o.socket, "capture-pane", "-S", "-100", "-F", "fmt"]);
+      const bootstrap = buildRoutingBootstrapEnvironment({ home, privateBin: bin, profile, backend: "tmux" });
+      assert.deepEqual(bootstrap, Object.fromEntries(Object.entries(env).filter(([key]) => key !== "TMUX" && key !== "TMUX_PANE")));
+      assert.equal("REX_BLOCK" in bootstrap, false);
       for (const arg of ["-Sbad", "-Lfoo", "-f", "-D", "-N"]) {
         writeFileSync(log, "unchanged");
         assert.throws(() => execFileSync(prepared.backendPath, [arg, "capture-pane"], { env, stdio: "ignore" }));

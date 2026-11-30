@@ -32,7 +32,7 @@ function main() {
   } else if (config.backend === 'tmux') {
     // All leading tmux options are rejected; flags after the command belong to it.
     if (args[0]?.startsWith('-')) throw new Error('Unsupported tmux global option');
-    args.unshift('-S', config.socket);
+    args.unshift('-N', '-S', config.socket);
   } else throw new Error('Invalid backend');
   const result = spawnSync(config.clientPath, args, { stdio: 'inherit', env: process.env, timeout: config.timeoutMs, killSignal: 'SIGKILL' });
   if (result.error || result.signal || result.status !== 0) throw new Error('Backend client failed or timed out; remote mutation may have occurred; retain context');

@@ -7,7 +7,8 @@ import { fileURLToPath } from "node:url";
 const runner = join(dirname(fileURLToPath(import.meta.url)), "routing-runner.mjs");
 type Backend = "rex" | "tmux";
 type Anchors = Record<string, string>;
-type EnvOptions = { home: string; privateBin: string; profile: string; backend: Backend; anchors: Anchors };
+type BootstrapOptions = { home: string; privateBin: string; profile: string; backend: Backend };
+type EnvOptions = BootstrapOptions & { anchors: Anchors };
 type Options = { privateBin: string; home: string; profile: string; socket: string; nodePath: string; nodeSha256: string; clientPath: string; clientSha256: string; timeoutMs: number; backend: Backend };
 const hash = (p: string) => createHash("sha256").update(readFileSync(p)).digest("hex");
 function absolute(p: string, label: string) { if (typeof p !== "string" || !isAbsolute(p) || /[\x00-\x1f\x7f]/.test(p)) throw new Error(`Invalid ${label}: absolute path required`); }
@@ -26,15 +27,19 @@ function isolated(a: string, b: string) {
   const within = (x: string, y: string) => { const r = relative(x, y); return !r || (r !== ".." && !r.startsWith(`..${sep}`) && !isAbsolute(r)); };
   if (within(a, b) || within(b, a)) throw new Error("Private home, bin and profile must be isolated");
 }
-export function buildRoutingEnvironment(o: EnvOptions): Record<string, string> {
+export function buildRoutingBootstrapEnvironment(o: BootstrapOptions): Record<string, string> {
   checkBackend(o.backend);
   if (typeof o.privateBin !== "string" || o.privateBin.includes(":")) throw new Error("privateBin must not contain a PATH separator");
   directory(o.home, "home"); directory(o.privateBin, "privateBin"); directory(o.profile, "profile", false);
   isolated(o.home, o.privateBin); isolated(o.home, o.profile); isolated(o.privateBin, o.profile);
+  verifySetup(o);
+  return { HOME: o.home, XDG_CONFIG_HOME: o.home, XDG_CACHE_HOME: o.home, XDG_DATA_HOME: o.home, XDG_STATE_HOME: o.home, TMPDIR: o.home, PATH: o.privateBin, PI_CODING_AGENT_DIR: o.profile };
+}
+export function buildRoutingEnvironment(o: EnvOptions): Record<string, string> {
+  checkBackend(o.backend);
   const keys = o.backend === "rex" ? ["REX_BLOCK"] : ["TMUX", "TMUX_PANE"];
   if (!o.anchors || Object.keys(o.anchors).sort().join() !== keys.sort().join() || keys.some(k => typeof o.anchors[k] !== "string" || !o.anchors[k] || /[\x00-\x1f\x7f]/.test(o.anchors[k]))) throw new Error("Invalid backend anchors");
-  verifySetup(o);
-  const env: Record<string, string> = { HOME: o.home, XDG_CONFIG_HOME: o.home, XDG_CACHE_HOME: o.home, XDG_DATA_HOME: o.home, XDG_STATE_HOME: o.home, TMPDIR: o.home, PATH: o.privateBin, PI_CODING_AGENT_DIR: o.profile };
+  const env = buildRoutingBootstrapEnvironment(o);
   for (const k of keys) env[k] = o.anchors[k];
   return env;
 }
@@ -50,7 +55,7 @@ const shell = (s: string) => `'${s.replace(/'/g, "'\\''")}'`;
 function wrapper(node: string, config: string, mode: string) {
   return `#!/bin/sh\nexec ${shell(node)} ${shell(runner)} ${mode} ${shell(config)} "$@"\n`;
 }
-function verifySetup(o: EnvOptions) {
+function verifySetup(o: BootstrapOptions) {
   try {
     const manifest = join(o.privateBin, ".routing.json");
     const checkFile = (p: string, mode: number) => {

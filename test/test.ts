@@ -1,6 +1,6 @@
 import { describe, it, before, after, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, appendFileSync, readFileSync, mkdirSync, rmSync, existsSync, readdirSync, symlinkSync, chmodSync, realpathSync, statSync, watch } from "node:fs";
+import { mkdtempSync, writeFileSync, appendFileSync, readFileSync, mkdirSync, rmSync, existsSync, readdirSync, symlinkSync, chmodSync, realpathSync, statSync, renameSync, watch } from "node:fs";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -21,6 +21,7 @@ import { surfaceScenario } from "./integration/surface-scenarios.ts";
 import { runOwnedDriver } from "./integration/driver-controller.ts";
 import { prepareRouting, buildRoutingEnvironment, buildRoutingBootstrapEnvironment } from "./integration/routing.ts";
 import { prepareOwnedTmuxPlan, startOwnedTmuxContext } from "./integration/owned-tmux.ts";
+import { openOwnedClaimJournal } from "./integration/owned-claim-journal.ts";
 import { invokeStarted, waitForSession, completionScenario, questionScenario, restrictedResumeScenario } from "./integration/scenario-runner.ts";
 
 describe("owned Rex preparation", () => {
@@ -308,6 +309,113 @@ describe("owned tmux component B", () => {
       if (existsSync(ledger) && !existsSync(ended)) await waitEnded();
       rmSync(parent, { recursive: true, force: true });
     }
+  });
+});
+
+describe("owned claim journal", () => {
+  function fixture() {
+    const state = realpathSync(mkdtempSync(join(tmpdir(), "ocj-"))), journal = join(state, "journal.json"), lock = join(state, "start.lock");
+    const initial = '{"version":1,"phase":"prepared"}', next = '{"version":1,"phase":"starting"}';
+    writeFileSync(journal, initial, { mode: 0o600 });
+    const open = () => openOwnedClaimJournal({ state, journal, nonce: "nonce", fileMismatch: () => new Error("file mismatch"), validateInitial: bytes => { if (bytes !== initial) throw new Error("initial mismatch"); }, claimFailure: cause => new Error("claim failed", { cause }), claimMismatch: () => new Error("claim mismatch") });
+    return { state, journal, lock, initial, next, open };
+  }
+  it("pins and atomically replaces exact bytes with an exclusive retained claim", () => {
+    const f = fixture();
+    try {
+      const j = f.open(); j.claim();
+      assert.equal(readFileSync(f.lock, "utf8"), "nonce");
+      assert.equal(statSync(f.lock).mode & 0o7777, 0o600);
+      const previous = statSync(f.journal).ino;
+      j.persist(() => f.next);
+      assert.equal(readFileSync(f.journal, "utf8"), f.next);
+      assert.equal(statSync(f.journal).mode & 0o7777, 0o600);
+      assert.notEqual(statSync(f.journal).ino, previous);
+      j.checkJournal(); j.checkClaim();
+      assert.throws(() => j.claim(), /claim failed/);
+      assert.throws(() => f.open(), /initial mismatch/);
+      assert.equal(existsSync(join(f.state, "journal.1.tmp")), false);
+    } finally { rmSync(f.state, { recursive: true, force: true }); }
+  });
+  it("rejects changed content, replacement inode and mode for claim and journal", () => {
+    for (const target of ["lock", "journal"] as const) for (const tamper of ["content", "replacement", "mode"] as const) {
+      const f = fixture();
+      try {
+        const j = f.open(); j.claim(); const path = f[target];
+        if (tamper === "content") writeFileSync(path, "foreign");
+        if (tamper === "replacement") { const other = join(f.state, "replacement"); writeFileSync(other, readFileSync(path), { mode: 0o600 }); renameSync(other, path); }
+        if (tamper === "mode") chmodSync(path, 0o644);
+        assert.throws(() => j.persist(() => f.next), /mismatch/);
+        assert.equal(existsSync(join(f.state, "journal.1.tmp")), false);
+      } finally { rmSync(f.state, { recursive: true, force: true }); }
+    }
+  });
+  it("cannot bypass journal verification with an extra callback", () => {
+    const f = fixture();
+    try {
+      const j = f.open(); j.claim();
+      writeFileSync(f.journal, "foreign");
+      assert.throws(() => Reflect.apply(j.persist, undefined, [() => f.next, () => {}]), /mismatch/);
+      assert.equal(readFileSync(f.journal, "utf8"), "foreign");
+      assert.equal(existsSync(join(f.state, "journal.1.tmp")), false);
+    } finally { rmSync(f.state, { recursive: true, force: true }); }
+  });
+  it("retains colliding temporary and prior bytes and never adopts an existing claim", () => {
+    const f = fixture();
+    try {
+      const j = f.open(); j.claim();
+      const tmp = join(f.state, "journal.1.tmp"); writeFileSync(tmp, "foreign", { mode: 0o600 });
+      assert.throws(() => j.persist(() => f.next), /EEXIST/);
+      assert.equal(readFileSync(f.journal, "utf8"), f.initial);
+      assert.equal(readFileSync(tmp, "utf8"), "foreign");
+      assert.equal(readFileSync(f.lock, "utf8"), "nonce");
+      const other = f.open(); assert.throws(() => other.claim(), /claim failed/);
+      assert.throws(() => other.claim(), /claim failed/);
+      assert.equal(readFileSync(tmp, "utf8"), "foreign");
+    } finally { rmSync(f.state, { recursive: true, force: true }); }
+  });
+});
+
+describe("owned tmux start claim characterization", () => {
+  it("rejects invalid initial journals and retained claims before launch", async () => {
+    for (const mode of ["journal", "journal-before-socket", "claim", "matching-claim", "socket-before-claim"]) {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "otc-")));
+      try {
+        const profile = join(root, "profile"), fake = join(root, "fake"), sentinel = join(root, "spawned");
+        mkdirSync(profile, { mode: 0o700 });
+        writeFileSync(fake, `#!/bin/sh\nprintf spawned > '${sentinel}'\n`, { mode: 0o700 });
+        const hash = createHash("sha256").update(readFileSync(fake)).digest("hex");
+        const plan = prepareOwnedTmuxPlan({ contextRoot: join(root, "ctx"), runId: "test", profile, nodePath: fake, nodeSha256: hash, clientPath: fake, clientSha256: hash, timeoutMs: 1000 });
+        const initial = readFileSync(plan.journal, "utf8"), lock = join(plan.state, "start.lock");
+        if (mode === "journal" || mode === "journal-before-socket") writeFileSync(plan.journal, "foreign");
+        if (mode === "claim" || mode === "matching-claim") writeFileSync(lock, mode === "claim" ? "foreign" : plan.nonce, { mode: 0o600 });
+        if (mode === "socket-before-claim" || mode === "journal-before-socket") writeFileSync(plan.socket, "occupied");
+        await assert.rejects(startOwnedTmuxContext(plan, { timeoutMs: 1000 }), mode.startsWith("journal") ? /journal phase or identity mismatch/ : mode.endsWith("claim") && mode !== "socket-before-claim" ? /start already claimed/ : /socket already exists/);
+        assert.equal(existsSync(sentinel), false);
+        assert.equal(readFileSync(plan.journal, "utf8"), mode.startsWith("journal") ? "foreign" : initial);
+        assert.equal(existsSync(lock), mode === "claim" || mode === "matching-claim");
+        if (mode === "claim" || mode === "matching-claim") assert.equal(readFileSync(lock, "utf8"), mode === "claim" ? "foreign" : plan.nonce);
+      } finally { rmSync(root, { recursive: true, force: true }); }
+    }
+  });
+  it("retains a colliding pre-spawn temporary and claim without retry", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "otc-")));
+    try {
+      const profile = join(root, "profile"), fake = join(root, "fake"), sentinel = join(root, "spawned");
+      mkdirSync(profile, { mode: 0o700 });
+      writeFileSync(fake, `#!/bin/sh\nprintf spawned > '${sentinel}'\n`, { mode: 0o700 });
+      const hash = createHash("sha256").update(readFileSync(fake)).digest("hex");
+      const plan = prepareOwnedTmuxPlan({ contextRoot: join(root, "ctx"), runId: "test", profile, nodePath: fake, nodeSha256: hash, clientPath: fake, clientSha256: hash, timeoutMs: 1000 });
+      const initial = readFileSync(plan.journal, "utf8"), tmp = join(plan.state, "journal.1.tmp"), lock = join(plan.state, "start.lock");
+      writeFileSync(tmp, "foreign temporary", { mode: 0o600 });
+      await assert.rejects(startOwnedTmuxContext(plan, { timeoutMs: 1000 }), /starting persistence failed/);
+      assert.equal(readFileSync(plan.journal, "utf8"), initial);
+      assert.equal(readFileSync(tmp, "utf8"), "foreign temporary");
+      assert.equal(readFileSync(lock, "utf8"), plan.nonce);
+      await assert.rejects(startOwnedTmuxContext(plan, { timeoutMs: 1000 }), /start already claimed/);
+      assert.equal(existsSync(sentinel), false);
+      assert.equal(readFileSync(plan.journal, "utf8"), initial);
+    } finally { rmSync(root, { recursive: true, force: true }); }
   });
 });
 

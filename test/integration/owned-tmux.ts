@@ -5,6 +5,7 @@ import { accessSync, chmodSync, constants, copyFileSync, linkSync, lstatSync, mk
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildRoutingBootstrapEnvironment, buildRoutingEnvironment, prepareRouting } from "./routing.ts";
+import { openOwnedClaimJournal } from "./owned-claim-journal.ts";
 
 const digest = (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex");
 const anchorSource = fileURLToPath(new URL("./owned-tmux-anchor.mjs", import.meta.url));
@@ -117,21 +118,19 @@ async function startOwnedTmuxContextInternal(plan: OwnedTmuxPlan, options: { tim
   const routing = JSON.parse(Buffer.from(manifest.config, "base64").toString());
   if (routing.backend !== "tmux" || routing.socket !== plan.socket || routing.nodePath !== plan.node.path || routing.nodeSha256 !== plan.node.sha256 || routing.clientPath !== plan.foreground.executable || routing.clientSha256 !== plan.foreground.sha256) throw new Error("Owned tmux routing and plan mismatch");
   const initial = JSON.stringify({ version: 1, phase: "prepared", runId: plan.runId, nonce: plan.nonce });
-  let journalStat = checkFile(plan.journal);
-  let saved = readFileSync(plan.journal, "utf8");
-  if (saved !== initial || !/^[a-f0-9]{32}$/.test(plan.nonce)) throw new Error("Owned tmux journal phase or identity mismatch");
+  const journal = openOwnedClaimJournal({
+    journal: plan.journal, state: plan.state, nonce: plan.nonce,
+    fileMismatch: () => new Error("Owned tmux file ownership or mode mismatch"),
+    validateInitial: saved => { if (saved !== initial || !/^[a-f0-9]{32}$/.test(plan.nonce)) throw new Error("Owned tmux journal phase or identity mismatch"); },
+    claimFailure: cause => new Error("Owned tmux start already claimed; retain context", { cause }),
+    claimMismatch: () => new Error("Owned tmux start claim replaced or modified"),
+    journalFailure: cause => new ContextFault("persistence", "Owned tmux journal replaced or modified", cause),
+  });
   try { lstatSync(plan.socket); throw new Error("Owned tmux socket already exists; retain context"); }
   catch (error: any) { if (error?.code !== "ENOENT") throw error; }
   // A permanently retained exclusive start claim prevents a second attempt, including after crash.
-  const lock = join(plan.state, "start.lock");
-  try { writeFileSync(lock, plan.nonce, { flag: "wx", mode: 0o600 }); }
-  catch (cause) { throw new Error("Owned tmux start already claimed; retain context", { cause }); }
-  const lockStat = checkFile(lock);
-  function checkClaim() {
-    const current = checkFile(lock);
-    if (current.dev !== lockStat.dev || current.ino !== lockStat.ino || readFileSync(lock, "utf8") !== plan.nonce) throw new Error("Owned tmux start claim replaced or modified");
-  }
-  let sequence = 0;
+  journal.claim();
+  const checkClaim = journal.checkClaim;
   let currentOperation = "start";
   let failureInfo: { category: Category; operation: string } | undefined;
   let serverPid: number | undefined;
@@ -139,17 +138,12 @@ async function startOwnedTmuxContextInternal(plan: OwnedTmuxPlan, options: { tim
   let exit: { code: number | null; signal: NodeJS.Signals | null } | undefined;
   function checkJournal() {
     try {
-      const current = checkFile(plan.journal);
-      if (current.dev !== journalStat.dev || current.ino !== journalStat.ino || readFileSync(plan.journal, "utf8") !== saved) throw new Error("Journal identity mismatch");
+      journal.checkJournal();
     } catch (cause) { throw new ContextFault("persistence", "Owned tmux journal replaced or modified", cause); }
   }
   function persist(phase: string) {
     try {
-    checkClaim(); checkJournal();
-    const next = JSON.stringify({ version: 1, phase, runId: plan.runId, nonce: plan.nonce, ...(serverPid === undefined ? {} : { serverPid }), ...(anchor ? { anchor: { session, window, pane: anchor, rootPid } } : {}), ...(exit ? { serverExit: exit } : {}), ...(phase === "unknown" && failureInfo ? { failure: failureInfo } : {}) });
-    const tmp = join(plan.state, `journal.${++sequence}.tmp`);
-    writeFileSync(tmp, next, { flag: "wx", mode: 0o600 });
-    renameSync(tmp, plan.journal); saved = next; journalStat = checkFile(plan.journal);
+    journal.persist(() => JSON.stringify({ version: 1, phase, runId: plan.runId, nonce: plan.nonce, ...(serverPid === undefined ? {} : { serverPid }), ...(anchor ? { anchor: { session, window, pane: anchor, rootPid } } : {}), ...(exit ? { serverExit: exit } : {}), ...(phase === "unknown" && failureInfo ? { failure: failureInfo } : {}) }));
     } catch (cause) { throw new ContextFault("persistence", "Owned tmux journal persistence failed", cause); }
   }
   try { persist("starting"); } catch (cause) { throw new Error("Owned tmux starting persistence failed; retain context", { cause }); }

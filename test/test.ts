@@ -1358,6 +1358,37 @@ describe("subagent discovery", () => {
     });
   });
 
+  it("applySandboxToParts deduplicates extensions and ignores missing extensions", () => {
+    withTempDir((d) => {
+      const extension = join(d, "extension.ts");
+      writeFileSync(extension, "");
+      subagentsModule.registerToolExtension("policy_test_one", extension);
+      subagentsModule.registerToolExtension("policy_test_two", extension);
+      subagentsModule.registerToolExtension("policy_test_missing", join(d, "missing.ts"));
+      const parts: string[] = [];
+      testApi.applySandboxToParts(parts, {
+        agent: null, toolAllowlist: "policy_test_one,policy_test_two,policy_test_missing,unknown_policy_test",
+        model: null, thinking: null, systemPromptMode: null, identity: null,
+        spawnable: null, autoExit: false, cwd: null, agentDir: null,
+      }, { artifactDir: d, name: "worker" });
+      assert.deepEqual(parts, ["--no-extensions", "--tools", shellEscape("policy_test_one,policy_test_two,policy_test_missing,unknown_policy_test"), "-e", shellEscape(extension)]);
+    });
+  });
+
+  it("applySandboxToParts propagates identity artifact write failure", () => {
+    withTempDir((d) => {
+      const blocked = join(d, "file");
+      writeFileSync(blocked, "not a directory");
+      const parts: string[] = [];
+      assert.throws(() => testApi.applySandboxToParts(parts, {
+        agent: null, toolAllowlist: "read", model: "model", thinking: null,
+        systemPromptMode: "replace", identity: "identity", spawnable: null,
+        autoExit: false, cwd: null, agentDir: null,
+      }, { artifactDir: blocked, name: "worker" }));
+      assert.deepEqual(parts, ["--model", shellEscape("model")]);
+    });
+  });
+
   it("applySandboxToParts omits restriction flags when the loadout was unrestricted", () => {
     withTempDir((d) => {
       const parts: string[] = [];

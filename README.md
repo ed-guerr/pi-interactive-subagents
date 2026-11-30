@@ -120,13 +120,15 @@ If the reply arrives while the sub-agent is still mid-turn, it is absorbed into 
 
 ## Bundled agents
 
-| Agent | Model | Tools | Role |
-| ----- | ----- | ----- | ---- |
-| **scout** | `openrouter/z-ai/glm-5.3` | `read`, `grep`, `find`, `ls` | Fast read-only codebase recon |
-| **researcher** | `openrouter/z-ai/glm-5.3` | `web_search`, `web_fetch`, `safe_bash` | Web research, synthesized into a sourced brief |
-| **worker** | `openrouter/z-ai/glm-5.3` | `read`, `write`, `edit`, `bash`, `web_search`, `web_fetch` + spawning | General implementer; may spawn `scout` and `researcher` |
+| Agent | Tools | Role |
+| ----- | ----- | ---- |
+| **scout** | `read`, `grep`, `find`, `ls` | Fast read-only codebase recon |
+| **researcher** | `web_search`, `web_fetch`, `safe_bash` | Web research, synthesized into a sourced brief |
+| **worker** | `read`, `write`, `edit`, `bash` + spawning | General implementer; may spawn `scout` and `researcher` |
 
-All three are autonomous (`auto-exit: true`) and carry their identity in the system prompt (`system-prompt: append`).
+Bundled profiles do not pin a model or thinking level; normal Pi defaults apply unless overridden by a custom profile or a spawn's `model` parameter. All three are autonomous (`auto-exit: true`) and carry their identity in the system prompt (`system-prompt: append`).
+
+The researcher requires compatible providers for `web_search` and `web_fetch`; those tools are not standard Pi built-ins. `safe_bash` is bundled with this repository. The worker itself requires no external web tools, but delegating to the researcher requires those providers to be available in the child.
 
 ## Custom agents
 

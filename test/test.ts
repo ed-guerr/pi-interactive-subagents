@@ -19,7 +19,179 @@ import { prepareProbe, readProbe, classifyProbeRecord, ProbeLaunchGate, sessionF
 import { assertCompletion, assertQuestion, assertRestrictedResume, assertActiveTools } from "./integration/scenarios.ts";
 import { surfaceScenario } from "./integration/surface-scenarios.ts";
 import { runOwnedDriver } from "./integration/driver-controller.ts";
+import { prepareRouting, buildRoutingEnvironment } from "./integration/routing.ts";
 import { invokeStarted, waitForSession, completionScenario, questionScenario, restrictedResumeScenario } from "./integration/scenario-runner.ts";
+
+describe("private routing", () => {
+  it("routes fake clients, rejects overrides and retains command arguments", () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "routing-")));
+    try {
+      const bin = join(root, "bin"), home = join(root, "home"), profile = join(root, "profile"), log = join(root, "log");
+      for (const p of [bin, home, profile]) mkdirSync(p, { mode: 0o700 });
+      const cli = join(root, "fake");
+      writeFileSync(cli, `#!${process.execPath}\nrequire('fs').writeFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv.slice(2)))\n`, { mode: 0o700 });
+      const hash = (p: string) => createHash("sha256").update(readFileSync(p)).digest("hex");
+      const base = { privateBin: bin, home, profile, socket: join(root, "owned.sock"), nodePath: realpathSync(process.execPath), nodeSha256: hash(process.execPath), clientPath: cli, clientSha256: hash(cli), timeoutMs: 1000 };
+      assert.throws(() => buildRoutingEnvironment({ home, privateBin: bin, profile, backend: "rex", anchors: { REX_BLOCK: "block:owned" } }), /routing|setup|manifest/i);
+      assert.throws(() => prepareRouting({ ...base, clientSha256: "bad", backend: "rex" }), /fingerprint/i);
+      chmodSync(bin, 0o755);
+      assert.throws(() => prepareRouting({ ...base, backend: "rex" }), /private/i);
+      chmodSync(bin, 0o700);
+      const prepared = prepareRouting({ ...base, backend: "rex" });
+      const env = buildRoutingEnvironment({ home, privateBin: bin, profile, backend: "rex", anchors: { REX_BLOCK: "block:owned" } });
+      execFileSync(prepared.backendPath, ["-s", "block:owned", "split", "-b", "anchor", "--", "-Sbad"], { env });
+      assert.deepEqual(JSON.parse(readFileSync(log, "utf8")), ["--server", `unix://${base.socket}`, "--autostart=false", "--timeout", "1000ms", "-s", "block:owned", "split", "-b", "anchor", "--", "-Sbad"]);
+      for (const arg of ["-Sbad", "-vSbad", "--server=bad", "--autostart=true"]) {
+        writeFileSync(log, "unchanged");
+        assert.throws(() => execFileSync(prepared.backendPath, ["split", arg], { env, stdio: "ignore" }));
+        assert.equal(readFileSync(log, "utf8"), "unchanged");
+      }
+      assert.throws(() => prepareRouting({ ...base, backend: "rex" }), /exist|partial/i);
+      writeFileSync(cli, "changed");
+      assert.throws(() => execFileSync(prepared.backendPath, ["whoami"], { env, stdio: "ignore" }));
+      assert.throws(() => execFileSync(prepared.nodePath, ["-v"], { env, stdio: "ignore" }));
+      assert.throws(() => buildRoutingEnvironment({ home, privateBin: bin, profile, backend: "rex", anchors: { REX_BLOCK: "x", SECRET: "bad" } } as any), /anchor/i);
+      const partialBin = join(root, "partial"); mkdirSync(partialBin, { mode: 0o700 });
+      writeFileSync(join(partialBin, "node"), "keep");
+      assert.throws(() => prepareRouting({ ...base, clientSha256: hash(cli), privateBin: partialBin, backend: "rex" }), /exist/i);
+      assert.equal(readFileSync(join(partialBin, "node"), "utf8"), "keep");
+      assert.ok(existsSync(join(partialBin, "rex")));
+      assert.throws(() => buildRoutingEnvironment({ home, privateBin: partialBin, profile, backend: "rex", anchors: { REX_BLOCK: "block:owned" } }), /routing|setup|manifest/i);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+  it("uses actual production availability with private fake clients and sh", () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "routing-availability-")));
+    try {
+      for (const backend of ["tmux", "rex"] as const) {
+        const dir = join(root, backend), bin = join(dir, "bin"), home = join(dir, "home"), profile = join(dir, "profile"), log = join(dir, "client-log");
+        mkdirSync(dir, { mode: 0o700 }); for (const p of [bin, home, profile]) mkdirSync(p, { mode: 0o700 });
+        const cli = join(dir, "fake"), hash = (p: string) => createHash("sha256").update(readFileSync(p)).digest("hex");
+        writeFileSync(cli, `#!${process.execPath}\nrequire('fs').writeFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv.slice(2))); console.log(JSON.stringify({block_id:'block:owned'}))\n`, { mode: 0o700 });
+        prepareRouting({ privateBin: bin, home, profile, socket: join(dir, "socket"), nodePath: realpathSync(process.execPath), nodeSha256: hash(process.execPath), clientPath: cli, clientSha256: hash(cli), timeoutMs: 3000, backend });
+        const anchors = backend === "tmux" ? { TMUX: `${dir}/socket,1,0`, TMUX_PANE: "%1" } : { REX_BLOCK: "block:owned" };
+        const env = buildRoutingEnvironment({ home, privateBin: bin, profile, backend, anchors });
+        const moduleUrl = new URL(`../pi-extension/subagents/${backend}.ts`, import.meta.url).href;
+        const functionName = backend === "rex" ? "isRexAvailable" : "isTmuxAvailable";
+        const output = execFileSync(process.execPath, ["--input-type=module", "-e", `const m = await import(${JSON.stringify(moduleUrl)}); console.log(m.${functionName}())`], { env, encoding: "utf8" });
+        assert.equal(output.trim(), "true", `${backend} production availability must find private sh`);
+        if (backend === "rex") assert.deepEqual(JSON.parse(readFileSync(log, "utf8")).slice(-2), ["whoami", "--json"]);
+        assert.equal(execFileSync("sh", ["-c", "printf '%s' \"$0\""], { env, encoding: "utf8" }), "/bin/sh");
+        const alternate = join(dir, "alternate"), marker = join(dir, "fallback"); mkdirSync(alternate, { mode: 0o700 });
+        writeFileSync(join(alternate, "sh"), `#!/bin/sh\nprintf fallback > '${marker}'\n`, { mode: 0o700 });
+        assert.equal(env.PATH, bin); assert.ok(!env.PATH.split(":").includes(alternate));
+        chmodSync(join(bin, "sh"), 0o600);
+        assert.throws(() => execFileSync("sh", ["-c", "true"], { env, stdio: "ignore" }), /EACCES|ENOENT/);
+        assert.throws(() => buildRoutingEnvironment({ home, privateBin: bin, profile, backend, anchors }), /routing|setup|manifest/i);
+        rmSync(join(bin, "sh"));
+        assert.throws(() => execFileSync("sh", ["-c", "true"], { env, stdio: "ignore" }), /ENOENT/);
+        assert.throws(() => buildRoutingEnvironment({ home, privateBin: bin, profile, backend, anchors }), /routing|setup|manifest/i);
+        assert.equal(existsSync(marker), false);
+      }
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+  it("imports without client action and bounds a stalled fake client", () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "routing-timeout-")));
+    try {
+      const bin = join(root, "bin"), home = join(root, "home"), profile = join(root, "profile"), log = join(root, "started");
+      for (const p of [bin, home, profile]) mkdirSync(p, { mode: 0o700 });
+      const cli = join(root, "fake");
+      writeFileSync(cli, `#!${process.execPath}\nrequire('fs').writeFileSync(${JSON.stringify(log)}, 'started'); setTimeout(() => {}, 5000)\n`, { mode: 0o700 });
+      const hash = (p: string) => createHash("sha256").update(readFileSync(p)).digest("hex");
+      const prepared = prepareRouting({ privateBin: bin, home, profile, socket: join(root, "socket"), nodePath: realpathSync(process.execPath), nodeSha256: hash(process.execPath), clientPath: cli, clientSha256: hash(cli), timeoutMs: 500, backend: "tmux" });
+      execFileSync(process.execPath, ["--input-type=module", "-e", `await import(${JSON.stringify(new URL("./integration/routing-runner.mjs", import.meta.url).href)})`], { env: {}, stdio: "ignore" });
+      assert.equal(existsSync(log), false);
+      assert.throws(() => execFileSync(prepared.backendPath, ["capture-pane"], { env: {}, stdio: "ignore", timeout: 3000 }));
+      assert.equal(readFileSync(log, "utf8"), "started");
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+  it("preserves tmux command flags and isolates an owned driver environment", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "routing-tmux-")));
+    try {
+      const bin = join(root, "bin"), home = join(root, "home"), profile = join(root, "profile"), log = join(root, "log");
+      for (const p of [bin, home, profile]) mkdirSync(p, { mode: 0o700 });
+      const cli = join(root, "fake");
+      writeFileSync(cli, `#!${process.execPath}\nrequire('fs').writeFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv.slice(2)))\n`, { mode: 0o700 });
+      const hash = (p: string) => createHash("sha256").update(readFileSync(p)).digest("hex");
+      const o = { privateBin: bin, home, profile, socket: join(root, "socket"), nodePath: realpathSync(process.execPath), nodeSha256: hash(process.execPath), clientPath: cli, clientSha256: hash(cli), timeoutMs: 1000, backend: "tmux" as const };
+      const prepared = prepareRouting(o);
+      const env = buildRoutingEnvironment({ home, privateBin: bin, profile, backend: "tmux", anchors: { TMUX: `${o.socket},1,0`, TMUX_PANE: "%1" } });
+      execFileSync(prepared.backendPath, ["capture-pane", "-S", "-100", "-F", "fmt"], { env });
+      assert.deepEqual(JSON.parse(readFileSync(log, "utf8")), ["-S", o.socket, "capture-pane", "-S", "-100", "-F", "fmt"]);
+      for (const arg of ["-Sbad", "-Lfoo", "-f", "-D", "-N"]) {
+        writeFileSync(log, "unchanged");
+        assert.throws(() => execFileSync(prepared.backendPath, [arg, "capture-pane"], { env, stdio: "ignore" }));
+        assert.equal(readFileSync(log, "utf8"), "unchanged");
+      }
+      assert.equal(execFileSync(prepared.nodePath, ["-p", "process.execPath"], { env, encoding: "utf8" }).trim(), realpathSync(process.execPath));
+      const observe = async (command: string, args: string[]) => {
+        const child = spawn(command, args, { env, stdio: ["ignore", "pipe", "pipe"] });
+        let stdout = ""; child.stdout.setEncoding("utf8"); child.stdout.on("data", chunk => { stdout += chunk; });
+        const pid = child.pid;
+        const [code, signal] = await new Promise<[number | null, NodeJS.Signals | null]>((resolve, reject) => { child.once("error", reject); child.once("close", (code, signal) => resolve([code, signal])); });
+        return { pid, output: Number(stdout.trim()), code, signal };
+      };
+      assert.equal(execFileSync("bash", ["-c", "printf '%s' routing-bash"], { env, encoding: "utf8" }), "routing-bash");
+      const direct = await observe(prepared.nodePath, ["-e", "console.log(process.pid); process.exit(42)"]);
+      assert.equal(direct.output, direct.pid); assert.equal(direct.code, 42); assert.equal(direct.signal, null);
+      const fixture = join(root, "env-node");
+      writeFileSync(fixture, "#!/usr/bin/env node\nconsole.log(process.pid); process.exit(42)\n", { mode: 0o700 });
+      const shebang = await observe(fixture, []);
+      assert.equal(shebang.output, shebang.pid); assert.equal(shebang.code, 42); assert.equal(shebang.signal, null);
+      const signalled = await observe(prepared.nodePath, ["-e", "require('fs').writeSync(1, String(process.pid)); process.kill(process.pid, 'SIGTERM')"]);
+      assert.equal(signalled.output, signalled.pid); assert.equal(signalled.code, null); assert.equal(signalled.signal, "SIGTERM");
+      writeFileSync(join(bin, "pi"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+      const found = execFileSync("bash", ["-c", "command -v pi; command -v node; command -v tmux"], { env, encoding: "utf8" }).trim().split("\n");
+      assert.deepEqual(found, [join(bin, "pi"), prepared.nodePath, prepared.backendPath]);
+      assert.equal(env.PATH, bin);
+      for (const extra of [":", ":.", ":/tmp"]) await assert.rejects(runOwnedDriver({ nodePath: realpathSync(process.execPath), runnerPath: join(root, "unused"), modulePath: join(root, "unused-module"), reportPath: join(root, "unused-report"), controllerPath: join(root, "unused-control"), timeoutMs: 1000, graceMs: 100, environment: { ...env, PATH: env.PATH + extra } }), /environment|privateBin/i);
+      const module = join(root, "scenario.mjs"), output = join(root, "env.json");
+      writeFileSync(module, `import {writeFileSync} from 'node:fs'; export function run(){writeFileSync(${JSON.stringify(output)}, JSON.stringify(process.env))}`);
+      process.env.ROUTING_TEST_SECRET = "not-inherited";
+      const options = { nodePath: realpathSync(process.execPath), runnerPath: fileURLToPath(new URL("./integration/driver.mjs", import.meta.url)), modulePath: module, reportPath: join(root, "report"), controllerPath: join(root, "controller"), timeoutMs: 5000, graceMs: 200, environment: env };
+      const result = await runOwnedDriver(options);
+      assert.equal(result.reportStatus, "completed");
+      const observed = JSON.parse(readFileSync(output, "utf8"));
+      // macOS may inject its own locale marker during process startup.
+      delete observed.__CF_USER_TEXT_ENCODING;
+      assert.deepEqual(observed, env);
+      await assert.rejects(runOwnedDriver({ ...options, environment: { ...env, ROUTING_TEST_SECRET: "x" } }), /environment/i);
+      const metadataPath = join(bin, ".routing.json"), metadata = readFileSync(metadataPath, "utf8");
+      const saved = JSON.parse(metadata), runner = fileURLToPath(new URL("./integration/routing-runner.mjs", import.meta.url));
+      writeFileSync(metadataPath, "{");
+      assert.throws(() => buildRoutingEnvironment({ home, privateBin: bin, profile, backend: "tmux", anchors: { TMUX: env.TMUX, TMUX_PANE: env.TMUX_PANE } }), /routing|setup|manifest/i);
+      writeFileSync(log, "untouched");
+      for (const value of [{ ...saved, version: 2 }, { config: saved.config }, { version: 1, config: "bad" }]) {
+        writeFileSync(metadataPath, JSON.stringify(value));
+        assert.throws(() => buildRoutingEnvironment({ home, privateBin: bin, profile, backend: "tmux", anchors: { TMUX: env.TMUX, TMUX_PANE: env.TMUX_PANE } }), /routing|setup|manifest/i);
+      }
+      const config = JSON.parse(Buffer.from(saved.config, "base64").toString());
+      for (const version of [undefined, 2]) {
+        const altered = { ...config, version };
+        writeFileSync(metadataPath, JSON.stringify({ ...saved, config: Buffer.from(JSON.stringify(altered)).toString("base64") }));
+        assert.throws(() => buildRoutingEnvironment({ home, privateBin: bin, profile, backend: "tmux", anchors: { TMUX: env.TMUX, TMUX_PANE: env.TMUX_PANE } }), /routing|setup|manifest/i);
+        assert.throws(() => execFileSync(process.execPath, [runner, "backend", Buffer.from(JSON.stringify(altered)).toString("base64"), "capture-pane"], { env, stdio: "ignore" }));
+      }
+      assert.equal(readFileSync(log, "utf8"), "untouched");
+      writeFileSync(metadataPath, metadata);
+      const alternate = join(root, "alternate"), marker = join(root, "fallback"); mkdirSync(alternate, { mode: 0o700 });
+      for (const name of ["tmux", "node"]) writeFileSync(join(alternate, name), `#!/bin/sh\nprintf fallback > '${marker}'\n`, { mode: 0o700 });
+      assert.equal(env.PATH, bin); assert.ok(!env.PATH.split(":").includes(alternate));
+      chmodSync(prepared.nodePath, 0o600);
+      assert.throws(() => execFileSync("node", [], { env, stdio: "ignore" }), /EACCES|ENOENT/);
+      assert.equal(existsSync(marker), false);
+      await assert.rejects(runOwnedDriver({ ...options, environment: env }), /routing|setup|manifest/i);
+      chmodSync(prepared.nodePath, 0o700);
+      const original = readFileSync(prepared.nodePath, "utf8");
+      writeFileSync(prepared.nodePath, `${original}# drift\n`);
+      await assert.rejects(runOwnedDriver({ ...options, environment: env }), /routing|setup|manifest/i);
+      writeFileSync(prepared.nodePath, original);
+      rmSync(prepared.backendPath);
+      assert.throws(() => execFileSync("tmux", [], { env, stdio: "ignore" }), /ENOENT/);
+      assert.equal(existsSync(marker), false);
+      await assert.rejects(runOwnedDriver({ ...options, environment: env }), /routing|setup|manifest/i);
+    } finally { delete process.env.ROUTING_TEST_SECRET; rmSync(root, { recursive: true, force: true }); }
+  });
+});
 
 describe("integration component A", () => {
   const event = (name: string, sessionId: string, content: string) => ({ customType: "subagent_result", details: { name, sessionId, task: `task-${sessionId}` }, content });

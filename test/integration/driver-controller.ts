@@ -2,14 +2,16 @@
 import { spawn } from "node:child_process";
 import { accessSync, constants, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { isAbsolute } from "node:path";
+import { validateRoutingEnvironment } from "./routing.ts";
 
-type Options = { nodePath: string; runnerPath: string; modulePath: string; reportPath: string; controllerPath: string; timeoutMs: number; graceMs: number };
+type Options = { nodePath: string; runnerPath: string; modulePath: string; reportPath: string; controllerPath: string; timeoutMs: number; graceMs: number; environment?: Record<string, string> };
 export async function runOwnedDriver(options: Options): Promise<{ phase: string; exitObserved: true; exitCode: number | null; signal: NodeJS.Signals | null; reportStatus: string }> {
   for (const [name, path] of Object.entries({ nodePath: options.nodePath, runnerPath: options.runnerPath, modulePath: options.modulePath, reportPath: options.reportPath, controllerPath: options.controllerPath })) {
     if (typeof path !== "string" || !isAbsolute(path) || /[\x00-\x1f]/.test(path)) throw new Error(`${name} must be an absolute path`);
   }
   if (options.reportPath === options.controllerPath) throw new Error("Driver and controller reports must differ");
   for (const ms of [options.timeoutMs, options.graceMs]) if (!Number.isSafeInteger(ms) || ms < 1 || ms > 60000) throw new Error("Driver deadline and grace must be positive bounded milliseconds");
+  const environment = options.environment === undefined ? {} : validateRoutingEnvironment(options.environment);
   accessSync(options.nodePath, constants.X_OK);
   const path = options.controllerPath;
   const tmp = `${path}.${process.pid}.tmp`;
@@ -21,7 +23,7 @@ export async function runOwnedDriver(options: Options): Promise<{ phase: string;
   return await new Promise((resolve, reject) => {
     let child;
     try {
-      child = spawn(options.nodePath, [options.runnerPath, options.modulePath, options.reportPath, String(options.timeoutMs + options.graceMs * 3)], { stdio: "ignore", env: {} });
+      child = spawn(options.nodePath, [options.runnerPath, options.modulePath, options.reportPath, String(options.timeoutMs + options.graceMs * 3)], { stdio: "ignore", env: environment });
     } catch (cause) { reject(new Error("Driver spawn failed; retain controller evidence", { cause })); return; }
     let finished = false, deadline = false;
     let timer: ReturnType<typeof setTimeout> | undefined;

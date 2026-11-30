@@ -17,6 +17,7 @@ import { SPAWNING_TOOLS, buildSubagentToolAllowlist, applySandboxToParts as appl
 export { buildSubagentEnvParts } from "./launch-policy.ts";
 import { launchSubagent, resolveEffectiveSessionMode, resolveLaunchBehavior, resolveEffectiveInteractive, type AgentDefaults, type SubagentSessionMode, type LaunchDependencies } from "./launch.ts";
 import { resumeSubagent, resolveResumeLaunchBehavior } from "./resume.ts";
+import { createLiveSubagentRuntime } from "./live-runtime.ts";
 import { watchSubagent as watchRuntimeSubagent, type RunningSubagent, type SubagentResult, type WatcherDependencies } from "./runtime.ts";
 import {
   isMuxAvailable,
@@ -538,7 +539,8 @@ function isPlaceholderMessage(message: string | undefined | null): boolean {
  * Result from running a single subagent.
  */
 /** All currently running subagents, keyed by id. */
-const runningSubagents = new Map<string, RunningSubagent>();
+const liveRuntime = createLiveSubagentRuntime({ send: sendCommand, backendLabel: getMuxBackend });
+const { runningSubagents, reservedNames, uniqueRunningName, resolveRunningByName, steerSubagent } = liveRuntime;
 
 // When this extension is loaded inside a subagent that itself spawns children
 // (e.g. a worker delegating to scout/researcher), `subagent-done.ts` runs in the
@@ -733,82 +735,6 @@ function observeRunningSubagent(running: RunningSubagent, observedAt = Date.now(
   }, observedAt);
 }
 
-/**
- * Names claimed by spawns that are mid-launch but not yet registered in
- * `runningSubagents`. Parallel `subagent` tool calls run their synchronous
- * prefix (name defaulting) before any of them finishes `launchSubagent` and
- * registers, so without this they'd all see an empty map and pick the same
- * name. Reserved synchronously when a default name is chosen and released once
- * the subagent registers (or its launch fails).
- */
-const reservedNames = new Set<string>();
-
-/**
- * Return `base`, or `base-2`, `base-3`, … so the result is unique within this
- * spawner session. Considers (a) currently-running subagents, (b) names
- * reserved by parallel in-flight spawns, and (c) every name already recorded in
- * the spawner's persistent registry — so a defaulted name never collides with a
- * finished subagent either. This lets `subagent_message({ name })` address any
- * subagent of this session unambiguously, running or finished.
- *
- * `registryNames` is the set of names already taken in the registry (empty when
- * there is no session file / artifact dir yet).
- */
-function uniqueRunningName(base: string, registryNames?: Set<string>): string {
-  const taken = new Set(Array.from(runningSubagents.values()).map((r) => r.name));
-  for (const reserved of reservedNames) taken.add(reserved);
-  if (registryNames) for (const n of registryNames) taken.add(n);
-  if (!taken.has(base)) return base;
-  let n = 2;
-  while (taken.has(`${base}-${n}`)) n++;
-  return `${base}-${n}`;
-}
-
-function resolveRunningByName(name: string):
-  | { running: RunningSubagent }
-  | { error: string } {
-  const requestedName = name.trim();
-  if (!requestedName) {
-    return { error: "Provide the exact display name of a running subagent." };
-  }
-
-  const matches = Array.from(runningSubagents.values()).filter((running) => running.name === requestedName);
-  if (matches.length === 1) return { running: matches[0] };
-  if (matches.length === 0) {
-    const names = Array.from(runningSubagents.values()).map((r) => r.name);
-    const hint = names.length
-      ? ` Currently running: ${[...new Set(names)].join(", ")}.`
-      : " No subagents are currently running.";
-    return { error: `No running subagent named "${requestedName}".${hint}` };
-  }
-
-  const candidates = matches.map((running) => `${running.name} [${running.id}]`).join(", ");
-  return { error: `Ambiguous subagent name "${requestedName}". Matches: ${candidates}` };
-}
-
-/**
- * Type a follow-up message into a running subagent's live pane. Newlines are
- * collapsed to spaces because each newline submits a turn in the child's TUI
- * editor; a multi-line message would otherwise fire as several partial turns.
- */
-function steerSubagent(
-  running: RunningSubagent,
-  message: string,
-  send: (surface: string, command: string) => void = sendCommand,
-): { ok: true } | { error: string } {
-  const flattened = message.replace(/\s*\n\s*/g, " ").trim();
-  try {
-    send(running.surface, flattened);
-    return { ok: true };
-  } catch (error: any) {
-    return {
-      error:
-        `Failed to deliver message to subagent "${running.name}" via ${getMuxBackend() ?? "mux"}: ` +
-        `${error?.message ?? String(error)}`,
-    };
-  }
-}
-
 function handleSubagentSteer(
   params: { name?: string; message?: string },
   send: (surface: string, command: string) => void = sendCommand,
@@ -973,7 +899,7 @@ const launchDependencies: LaunchDependencies = {
   configuration: { loadAgentDefaults, resolveSubagentPaths, getArtifactDir, getDefaultSessionDirFor, getToolExtensionPath },
   backend: { getMuxBackend, createSurface, sendLongCommand, spawnSurfaceOnePhase },
   waitForShell: () => new Promise<void>((resolve) => setTimeout(resolve, getShellReadyDelayMs())),
-  register: (running) => { runningSubagents.set(running.id, running); },
+  register: liveRuntime.register,
   subagentsDir: SUBAGENTS_DIR,
 };
 
@@ -1048,7 +974,7 @@ function deliverPendingQuestion(running: RunningSubagent): void {
 const watcherDependencies: WatcherDependencies = {
   getExitProbe, pollForExit, getModuleAbortSignal, observeRunningSubagent,
   deliverPendingQuestion, readScreen, copyClaudeSession, closeSurface,
-  remove: (id: string) => runningSubagents.delete(id),
+  remove: liveRuntime.remove,
   release: (id: string) => compactionWatcher.release(id),
 };
 
@@ -1088,7 +1014,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
     for (const [_id, agent] of runningSubagents) {
       agent.abortController?.abort();
     }
-    runningSubagents.clear();
+    liveRuntime.clearRunning();
   });
 
   // The spawning tools are always registered here. Whether a child process can
@@ -1209,7 +1135,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           const registryNames = new Set(Object.keys(readNameRegistry(parentArtifactDir)));
           params.name = uniqueRunningName(params.agent, registryNames);
           reservedName = params.name;
-          reservedNames.add(reservedName);
+          liveRuntime.reserveName(reservedName);
         }
 
         // Launch the subagent (creates pane, sends command). Release the name
@@ -1219,7 +1145,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         try {
           running = await launchSubagent(params, ctx, undefined, launchDependencies);
         } finally {
-          if (reservedName) reservedNames.delete(reservedName);
+          if (reservedName) liveRuntime.releaseName(reservedName);
         }
 
         // Persist name → session so subagent_message({ name }) can resume this

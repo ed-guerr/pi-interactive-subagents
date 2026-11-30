@@ -8,6 +8,7 @@ import { execFileSync } from "node:child_process";
 import { visibleWidth } from "@mariozechner/pi-tui";
 import * as subagentsModule from "../pi-extension/subagents/index.ts";
 import { watchSubagent } from "../pi-extension/subagents/runtime.ts";
+import { createLiveSubagentRuntime } from "../pi-extension/subagents/live-runtime.ts";
 import { launchSubagent } from "../pi-extension/subagents/launch.ts";
 import { resumeSubagent as resume } from "../pi-extension/subagents/resume.ts";
 
@@ -2538,6 +2539,61 @@ describe("subagent activity snapshots", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("live subagent runtime factory", () => {
+  const record = (id: string, name: string) => ({
+    id, name, task: "", surface: `pane-${id}`, startTime: 0, sessionFile: "session",
+    interactive: false, statusState: createStatusState({ source: "pi", startTimeMs: 0 }),
+  });
+
+  it("isolates instances and preserves map and reservation lifecycle semantics", () => {
+    const deps = { send: () => {}, backendLabel: () => "test" };
+    const a = createLiveSubagentRuntime(deps);
+    const b = createLiveSubagentRuntime(deps);
+    const first = record("1", "worker");
+    const replacement = record("1", "scout");
+    a.register(first);
+    assert.equal(a.runningSubagents.get("1"), first);
+    a.register(replacement);
+    assert.equal(a.runningSubagents.size, 1);
+    assert.equal(a.runningSubagents.get("1"), replacement);
+    assert.equal(b.runningSubagents.size, 0);
+    a.reserveName("worker");
+    assert.equal(a.uniqueRunningName("worker", new Set(["worker-2"])), "worker-3");
+    assert.equal(b.uniqueRunningName("worker"), "worker");
+    a.clearRunning();
+    assert.equal(a.runningSubagents.size, 0);
+    assert.equal(a.reservedNames.has("worker"), true);
+    assert.equal(a.releaseName("worker"), true);
+    assert.equal(a.releaseName("worker"), false);
+    assert.equal(a.uniqueRunningName("worker"), "worker");
+    a.register(first);
+    assert.equal(a.remove("1"), true);
+    assert.equal(a.remove("1"), false);
+    assert.equal(a.runningSubagents.size, 0);
+  });
+
+  it("retains name resolution and steering semantics with injected and override sends", () => {
+    const sent: string[][] = [];
+    const runtime = createLiveSubagentRuntime({
+      send: (surface, text) => sent.push([surface, text]),
+      backendLabel: () => "testmux",
+    });
+    const first = record("1", "worker");
+    runtime.register(first);
+    assert.deepEqual(runtime.resolveRunningByName(" worker "), { running: first });
+    assert.deepEqual(runtime.resolveRunningByName(" "), { error: "Provide the exact display name of a running subagent." });
+    assert.deepEqual(runtime.resolveRunningByName("missing"), { error: 'No running subagent named "missing". Currently running: worker.' });
+    runtime.register(record("2", "worker"));
+    assert.deepEqual(runtime.resolveRunningByName("worker"), { error: 'Ambiguous subagent name "worker". Matches: worker [1], worker [2]' });
+    assert.deepEqual(runtime.steerSubagent(first, " one \n  two "), { ok: true });
+    assert.deepEqual(sent, [["pane-1", "one two"]]);
+    assert.deepEqual(runtime.steerSubagent(first, "x", () => { throw new Error("broken"); }),
+      { error: 'Failed to deliver message to subagent "worker" via testmux: broken' });
+    runtime.clearRunning();
+    assert.deepEqual(runtime.resolveRunningByName("missing"), { error: 'No running subagent named "missing". No subagents are currently running.' });
   });
 });
 

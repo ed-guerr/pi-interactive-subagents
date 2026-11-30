@@ -9,6 +9,25 @@ tmux contexts and prove the private shim and pinned executable are used inside
 server-created panes. Host PATH is not proof. No real Pi/backend/model coverage is
 claimed by these fixtures.
 
+## Owned Rex preparation (inert only)
+
+`prepareOwnedRexPlan` exclusively creates a private context with a versioned
+nonce journal, routing wrappers, an empty Lua configuration and empty block
+plugin directory. It returns a frozen foreground `server run` plan and a narrow
+bootstrap environment without `REX_BLOCK` or ambient server selection; it never
+executes Rex, Node or the anchor. The supplied profile is separate and is never
+read, copied or deleted. A failure or duplicate setup retains the context; do
+not replay it or infer cleanup authority. The existing no-input/no-child anchor
+is copied and hash-pinned unchanged; its handshake contains only version, run,
+nonce and PID, not actual backend anchors, PATH or interpreter identity.
+
+The plan is not a server, socket, pane or process ownership attestation. Private
+configuration and network intent do not prove isolation. A later separately
+reviewed lifecycle must revalidate paths, fingerprints and environment, join
+actual process and block metadata to the nonce handshake, and attest pane PATH
+and executable use. Hashes do not freeze files or dynamic dependencies. No Rex
+runtime, Pi model or parent integration coverage is claimed here.
+
 ## Rex metadata decoder limits
 
 `rex-metadata.ts` is a pure test-only selected-field boundary based on exported

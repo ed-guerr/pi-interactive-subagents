@@ -23,6 +23,92 @@ import { prepareRouting, buildRoutingEnvironment, buildRoutingBootstrapEnvironme
 import { prepareOwnedTmuxPlan, startOwnedTmuxContext } from "./integration/owned-tmux.ts";
 import { invokeStarted, waitForSession, completionScenario, questionScenario, restrictedResumeScenario } from "./integration/scenario-runner.ts";
 
+describe("owned Rex preparation", () => {
+  const hash = (p: string) => createHash("sha256").update(readFileSync(p)).digest("hex");
+  function fixture() {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "rexprep-")));
+    const profile = join(root, "profile"), executable = join(root, "fake"), sentinel = join(root, "executed");
+    mkdirSync(profile, { mode: 0o700 });
+    writeFileSync(executable, `#!/bin/sh\nprintf executed > '${sentinel}'\n`, { mode: 0o700 });
+    const options = { contextRoot: join(root, "ctx"), runId: "run-1", profile, nodePath: executable, nodeSha256: hash(executable), clientPath: executable, clientSha256: hash(executable), timeoutMs: 1000 };
+    return { root, profile, executable, sentinel, options };
+  }
+  it("creates a frozen inert private foreground plan and pinned anchor", async () => {
+    const { prepareOwnedRexPlan } = await import("./integration/owned-rex.ts");
+    const f = fixture();
+    try {
+      const p = prepareOwnedRexPlan(f.options);
+      assert.equal(existsSync(f.sentinel), false);
+      assert.equal(p.foreground.executable, f.executable);
+      assert.deepEqual(p.foreground.args, ["server", "run", "--listen", `unix://${p.socket}`, "--state-dir", p.state, "--config", p.config, "--restore=false", "--socket-mode", "0600", "--no-fs", "--tailscale=false", "--block-dir", p.blockDir, "--max-sessions", "2", "--max-blocks", "8", "--max-windows", "4", "--max-panes", "8"]);
+      assert.equal(readFileSync(p.config, "utf8"), "");
+      assert.deepEqual(readdirSync(p.blockDir), []);
+      assert.equal(p.configSha256, hash(p.config));
+      assert.equal(p.anchor.sha256, hash(p.anchor.script));
+      assert.equal(p.anchor.sha256, hash(p.anchor.source));
+      assert.deepEqual(JSON.parse(readFileSync(p.journal, "utf8")), { version: 1, phase: "prepared", runId: p.runId, nonce: p.nonce });
+      assert.match(p.nonce, /^[a-f0-9]{32}$/);
+      for (const path of [p.contextRoot, p.privateBin, p.home, p.fixture, p.state, p.blockDir]) assert.equal(statSync(path).mode & 0o777, 0o700);
+      for (const path of [p.config, p.journal, p.anchor.script]) assert.equal(statSync(path).mode & 0o777, 0o600);
+      for (const name of ["rex", "node", "bash", "sh"]) assert.equal(statSync(join(p.privateBin, name)).mode & 0o777, 0o700);
+      const routing = JSON.parse(Buffer.from(JSON.parse(readFileSync(join(p.privateBin, ".routing.json"), "utf8")).config, "base64").toString());
+      assert.equal(routing.backend, "rex"); assert.equal(routing.socket, p.socket); assert.equal(routing.timeoutMs, f.options.timeoutMs);
+      assert.equal(routing.nodeSha256, f.options.nodeSha256); assert.equal(routing.clientSha256, f.options.clientSha256);
+      assert.equal(p.environment.PATH, p.privateBin);
+      assert.equal(p.environment.PI_CODING_AGENT_DIR, f.profile);
+      assert.equal(Object.hasOwn(p.environment, "REX_BLOCK"), false);
+      assert.equal(Object.hasOwn(p.environment, "REX_SERVER"), false);
+      for (const obj of [p, p.foreground, p.foreground.args, p.environment, p.node, p.anchor]) assert.equal(Object.isFrozen(obj), true);
+      assert.throws(() => prepareOwnedRexPlan(f.options), /exclusiv|retain/i);
+      assert.equal(existsSync(f.sentinel), false);
+    } finally { rmSync(f.root, { recursive: true, force: true }); }
+  });
+  it("rejects invalid paths, permissions, hashes and timeouts without executing", async () => {
+    const { prepareOwnedRexPlan } = await import("./integration/owned-rex.ts");
+    const f = fixture();
+    try {
+      const cases = [{ runId: "../bad" }, { contextRoot: "relative" }, { contextRoot: join(f.root, "x".repeat(100)) }, { profile: f.root }, { nodePath: "relative" }, { clientSha256: "bad" }, { timeoutMs: 0 }, { timeoutMs: 60001 }];
+      cases.forEach((change, i) => assert.throws(() => prepareOwnedRexPlan({ ...f.options, contextRoot: join(f.root, `ctx${i}`), ...change })));
+      const nested = join(f.profile, "ctx");
+      assert.throws(() => prepareOwnedRexPlan({ ...f.options, contextRoot: nested }), /isolated/i);
+      assert.equal(existsSync(f.sentinel), false);
+    } finally { rmSync(f.root, { recursive: true, force: true }); }
+    const g = fixture();
+    try { chmodSync(g.root, 0o755); assert.throws(() => prepareOwnedRexPlan(g.options), /private|owned/i); assert.equal(existsSync(g.options.contextRoot), false); }
+    finally { chmodSync(g.root, 0o700); rmSync(g.root, { recursive: true, force: true }); }
+  });
+  for (const missing of ["parent", "profile"] as const) it(`contextualizes missing ${missing} before creating anything`, async () => {
+    const { prepareOwnedRexPlan } = await import("./integration/owned-rex.ts");
+    const f = fixture();
+    try {
+      const options = missing === "parent" ? { ...f.options, contextRoot: join(f.root, "absent", "ctx") } : { ...f.options, profile: join(f.root, "private-secret-profile") };
+      assert.throws(() => prepareOwnedRexPlan(options), e => {
+        const error = e as Error & { cause?: NodeJS.ErrnoException };
+        assert.match(error.message, new RegExp(missing === "parent" ? "validate context parent" : "validate profile"));
+        assert.ok(error.message.includes(options.runId));
+        assert.ok(error.message.includes(options.contextRoot));
+        assert.match(error.message, /nothing created or modified/i);
+        assert.doesNotMatch(error.message, /private-secret-profile/);
+        assert.equal(error.cause?.code, "ENOENT");
+        return true;
+      });
+      assert.equal(existsSync(options.contextRoot), false);
+      assert.equal(existsSync(f.sentinel), false);
+    } finally { rmSync(f.root, { recursive: true, force: true }); }
+  });
+  it("retains the preparing journal and refuses replay after partial setup failure", async () => {
+    const { prepareOwnedRexPlan } = await import("./integration/owned-rex.ts");
+    const f = fixture();
+    try {
+      assert.throws(() => prepareOwnedRexPlan({ ...f.options, clientSha256: "0".repeat(64) }), e => { assert.match(String(e), /prepare routing.*run-1.*retain partial context/i); assert.ok((e as Error).cause); return true; });
+      const journal = join(f.options.contextRoot, "state", "journal.json");
+      assert.equal(JSON.parse(readFileSync(journal, "utf8")).phase, "preparing");
+      assert.throws(() => prepareOwnedRexPlan(f.options), /exclusiv|retain/i);
+      assert.equal(existsSync(f.sentinel), false);
+    } finally { rmSync(f.root, { recursive: true, force: true }); }
+  });
+});
+
 describe("Rex metadata", () => {
   const identity = { endpoint: "unix:///synthetic/rex.sock", pid: 101, instance_id: "instance", host_id: "host", rex_version: "0.1.0-preview.25", api_revision: 24, principal: { kind: "local", transport: "unix", uid: 42 } };
   const expected = { endpoint: identity.endpoint, pid: 101, instance_id: "instance", host_id: "host" };

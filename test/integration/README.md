@@ -33,8 +33,12 @@ runtime, Pi model or parent integration coverage is claimed here.
 `startOwnedRexServer` claims a plan prepared in the same process, starts its
 foreground root and joins the selected Unix socket and fixed, direct `whoami`
 metadata client to that root PID. It pins the selected instance and host for
-subsequent serialized inspection. It does not create a session or driver
-context, and provides no server shutdown or cleanup authority. Unknown outcomes
+subsequent serialized inspection and guarded idle close. It does not create a session
+or driver context, or delete artifacts. Close revalidates ownership and identity,
+persists intent, and issues at most one fixed `server.stop` with `if_idle: true`.
+An empty acknowledgement, the original foreground root's successful observed exit,
+and persisted completion are all required within the deadline. A repeated successful
+close returns a cached receipt, not a fresh liveness observation. Unknown outcomes
 retain the claim and artifacts; they are not safely retried or adopted.
 Metadata-client records distinguish a spawn failure without a PID (`not-started`),
 an observed direct-root `exit` (`exited`), and an unconfirmed root (`unknown`).
@@ -42,9 +46,12 @@ Stream close alone is not exit evidence; neither a root exit nor client signalli
 proves descendant exit. The prepared plan is process-local and cannot be adopted
 or resumed after a restart.
 
-This partial controller has only synthetic fixture evidence and must not be used
-for a live backend run until separately reviewed safe shutdown exists. Direct
-metadata queries do not attest the private client shim, peer process tree,
+The documented atomic idle guard checks sessions (including pending creation and
+closure) and other connected clients and refuses later connections once stopping;
+this is a backend contract, not live proof or OS isolation against same-UID actors.
+Use assumes a managed private context without unrelated work. This partial controller
+has only synthetic fixture evidence; live use requires separate review and a frozen,
+explicitly authorized preflight. Direct metadata queries do not attest the private client shim, peer process tree,
 no-fallback behavior, pane environment or frozen dynamic dependencies. The
 profile is neither copied nor cleaned. Live Rex, Pi, model, and parent evidence
 remain separate gates.

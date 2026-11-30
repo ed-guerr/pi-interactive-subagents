@@ -1,10 +1,10 @@
-/** Inert Rex preparation. No process is started and no ownership is established. */
+/** Test-only private Rex preparation and same-process foreground controller. */
 import { createHash, randomBytes } from "node:crypto";
 import { accessSync, chmodSync, constants, copyFileSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { openOwnedClaimJournal } from "./owned-claim-journal.ts";
 import { decodeRexIdentity } from "./rex-metadata.ts";
-import { requestRexIdentity, RexClientFault } from "./rex-identity-client.ts";
+import { requestRexIdentity, requestRexIdleStop, RexClientFault } from "./rex-identity-client.ts";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildRoutingBootstrapEnvironment, prepareRouting } from "./routing.ts";
@@ -138,7 +138,9 @@ async function startRex(plan: OwnedRexPlan, options: Bounds) {
   });
   missing(plan.socket); missing(plan.anchor.ready); missing(plan.anchor.release);
   journal.claim();
-  let phase: "starting" | "server-ready" | "unknown" = "starting";
+  let phase: "starting" | "server-ready" | "closing" | "closed" | "unknown" = "starting";
+  let dispatched = false;
+  let exitWaiter: (() => void) | undefined;
   let operation = "start", failure: unknown, serverPid: number | undefined, identity: RexIdentity | undefined;
   let serverExit: { code: number | null; signal: NodeJS.Signals | null } | undefined;
   let failureInfo: { category: RexFailureCategory; operation: string } | undefined;
@@ -163,10 +165,14 @@ async function startRex(plan: OwnedRexPlan, options: Bounds) {
   try { child = spawn(plan.foreground.executable, [...plan.foreground.args], { env, stdio: "ignore" }); }
   catch (cause) { unknown(new RexFault("server-exit", "Foreground spawn failed", cause)); throw failure; }
   serverPid = child.pid;
-  child.on("error", cause => unknown(new RexFault("server-exit", "Foreground spawn failed", cause)));
+  child.on("error", cause => { if (!serverExit) unknown(new RexFault("server-exit", "Foreground spawn failed", cause)); });
   child.on("exit", (code, signal) => {
+    // The first actual root exit is terminal evidence; duplicate events must not
+    // overwrite it or reverse a completed/unknown outcome.
+    if (serverExit) return;
     serverExit = { code, signal };
-    if (phase !== "unknown") unknown(new RexFault("server-exit", "Foreground server exited unexpectedly"));
+    if (phase === "closing" && dispatched) { exitWaiter?.(); }
+    else if (phase !== "unknown") unknown(new RexFault("server-exit", "Foreground server exited unexpectedly"));
     else { try { persist(); } catch (cause) { failure = new AggregateError([failure, cause], "Owned Rex exit persistence failed"); } }
   });
   child.unref();
@@ -207,7 +213,8 @@ async function startRex(plan: OwnedRexPlan, options: Bounds) {
   const run = async (op: "start" | "inspect", options: Bounds, initialDeadline?: number) => {
     const budget = timeout(options), until = initialDeadline ?? Date.now() + budget;
     if (busy) throw new Error("Owned Rex operation already in progress");
-    check(); busy = true; operation = op;
+    check(); if (phase === "closed") throw new Error("Owned Rex server is already closed");
+    busy = true; operation = op;
     try {
       if (options.signal?.aborted) throw new RexFault("cancellation", "Owned Rex operation cancelled");
       if (op === "start") {
@@ -236,5 +243,52 @@ async function startRex(plan: OwnedRexPlan, options: Bounds) {
     finally { busy = false; }
   };
   const selected = await run("start", { timeoutMs: ms, signal: options.signal }, startDeadline);
-  return Object.freeze({ identity: selected, inspect: (o: Bounds) => run("inspect", o) });
+  let receipt: Readonly<{ serverExit: Readonly<{ code: number; signal: null }>; cached: true }> | undefined;
+  const close = async (o: Bounds) => {
+    const until = Date.now() + timeout(o);
+    if (busy) throw new Error("Owned Rex operation already in progress");
+    if (receipt) return receipt;
+    check(); busy = true; operation = "close";
+    const bound = () => {
+      check();
+      if (o.signal?.aborted) throw new RexFault("cancellation", "Owned Rex close cancelled");
+      if (Date.now() >= until) throw new RexFault("deadline", "Owned Rex close deadline exceeded");
+    };
+    try {
+      bound(); await readIdentity(until, o.signal); bound(); verify(); bound();
+      phase = "closing"; persist(); bound(); verify(); bound();
+      dispatched = true; clientRoot = "unknown";
+      try {
+        const result = await requestRexIdleStop({ executable: plan.foreground.executable, endpoint: `unix://${plan.socket}`, env, clientTimeout, until, signal: o.signal, stopSignal: stopClient.signal });
+        clientRoot = result.root;
+      } catch (cause) {
+        if (cause instanceof RexClientFault) { clientRoot = cause.root; throw new RexFault(cause.category, cause.message, cause); }
+        throw cause;
+      }
+      bound();
+      if (!serverExit) await new Promise<void>((resolve, reject) => {
+        const done = (error?: Error) => { clearTimeout(timer); o.signal?.removeEventListener("abort", abort); exitWaiter = undefined; error ? reject(error) : resolve(); };
+        const abort = () => done(new RexFault("cancellation", "Owned Rex close cancelled while waiting for exit"));
+        const timer = setTimeout(() => done(new RexFault("deadline", "Owned Rex server exit deadline exceeded")), Math.max(0, until - Date.now()));
+        exitWaiter = () => done();
+        o.signal?.addEventListener("abort", abort, { once: true });
+        if (o.signal?.aborted) abort(); else if (serverExit) done();
+      });
+      bound();
+      if (!serverExit || serverExit.code !== 0 || serverExit.signal !== null) throw new RexFault("server-exit", "Foreground server did not exit successfully");
+      journal.checkClaim(); journal.checkJournal(); validatePlan(plan); bound();
+      phase = "closed"; persist(); bound();
+      receipt = Object.freeze({ serverExit: Object.freeze({ code: 0, signal: null }), cached: true });
+      return receipt;
+    } catch (cause) {
+      const wasUnknown = phase === "unknown";
+      unknown(cause);
+      if (wasUnknown) {
+        failure = new AggregateError([failure, cause], "Owned Rex server and close failures");
+        try { persist(); } catch (error) { failure = new AggregateError([failure, error], "Owned Rex close-state persistence failed"); }
+      }
+      throw new Error(`Owned Rex close failed (run ${plan.runId}, context ${plan.contextRoot}); retain context`, { cause: failure });
+    } finally { busy = false; }
+  };
+  return Object.freeze({ identity: selected, inspect: (o: Bounds) => run("inspect", o), close });
 }

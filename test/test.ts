@@ -124,6 +124,61 @@ describe("owned Rex server metadata client lifecycle", () => {
   });
 });
 
+describe("owned Rex server guarded idle-stop client", () => {
+  function setup(overrides: Record<string, unknown> = {}) {
+    const child = new EventEmitter() as any;
+    child.pid = 42; child.stdout = new PassThrough(); child.unref = () => {}; child.kill = () => true;
+    const calls: any[] = [];
+    const abort = new AbortController();
+    const options = { executable: "/synthetic/client", endpoint: "unix:///synthetic/socket", env: { HOME: "/synthetic" }, clientTimeout: 1000, until: Date.now() + 2000, signal: abort.signal, stopSignal: new AbortController().signal, ...overrides };
+    const launch = (...args: any[]) => { calls.push(args); return child; };
+    return { child, calls, abort, options, launch };
+  }
+  async function request(f: ReturnType<typeof setup>) {
+    const client = await import("./integration/rex-identity-client.ts");
+    return (client as any).requestRexIdleStop(f.options, f.launch);
+  }
+  function reply(f: ReturnType<typeof setup>, output: string, code = 0, signal: string | null = null) {
+    f.child.stdout.write(output); f.child.emit("exit", code, signal); f.child.emit("close", code, signal);
+  }
+  it("sends only the fixed guarded operation and accepts an empty object", async () => {
+    const f = setup({ if_idle: false, method: "other", args: ["unsafe"] });
+    const pending = request(f); await new Promise(r => setImmediate(r));
+    assert.equal(f.calls.length, 1);
+    const [exe, args, opts] = f.calls[0];
+    assert.equal(exe, "/synthetic/client");
+    assert.deepEqual(args.slice(0, 4), ["--server", "unix:///synthetic/socket", "--autostart=false", "--timeout"]);
+    assert.match(args[4], /^[1-9][0-9]*ms$/); assert.ok(parseInt(args[4]) <= 1000);
+    assert.deepEqual(args.slice(5), ["api", "call", "server.stop", '{"if_idle":true}']);
+    assert.deepEqual(opts.env, { HOME: "/synthetic" });
+    reply(f, "{}"); assert.deepEqual(await pending, { data: {}, root: "exited" });
+  });
+  for (const output of ['null', '[]', '{"extra":1}', '"text"', '{']) it(`rejects invalid stop acknowledgement ${output}`, async () => {
+    const f = setup(), pending = request(f); await new Promise(r => setImmediate(r)); reply(f, output);
+    await assert.rejects(pending, (e: any) => { assert.equal(e.category, "metadata"); assert.equal(e.root, "exited"); return true; });
+  });
+  it("does not launch after pre-cancellation or insufficient deadline", async () => {
+    const a = setup(); a.abort.abort();
+    await assert.rejects(request(a), (e: any) => e.category === "cancellation" && e.root === "not-started"); assert.equal(a.calls.length, 0);
+    const b = setup({ until: Date.now() });
+    await assert.rejects(request(b), (e: any) => e.category === "deadline" && e.root === "not-started"); assert.equal(b.calls.length, 0);
+  });
+  it("preserves cancellation after dispatch without implying remote rollback", async () => {
+    const f = setup(), pending = request(f); await new Promise(r => setImmediate(r));
+    assert.equal(f.calls.length, 1); f.abort.abort(); f.child.emit("exit", null, "SIGTERM");
+    await assert.rejects(pending, (e: any) => e.category === "cancellation" && e.root === "exited");
+    assert.equal(getEventListeners(f.abort.signal, "abort").length, 0);
+  });
+  for (const [code, signal] of [[7, null], [null, "SIGTERM"]] as const) it(`reports safe unsuccessful stop exit ${code ?? signal}`, async () => {
+    const f = setup(), pending = request(f); await new Promise(r => setImmediate(r));
+    f.child.emit("exit", code, signal); f.child.emit("close", code, signal);
+    await assert.rejects(pending, (e: any) => {
+      assert.equal(e.category, "client"); assert.equal(e.root, "exited");
+      assert.match(e.message, code === null ? /SIGTERM/ : /7/); return true;
+    });
+  });
+});
+
 describe("owned Rex server", () => {
   const hash = (p: string) => createHash("sha256").update(readFileSync(p)).digest("hex");
   async function fixture(badInterpreter = false) {
@@ -145,7 +200,7 @@ if (a[0] === 'server') {
   process.on('SIGTERM', () => fs.writeFileSync(path.join(fixture,'server-signal'), 'signal'));
   process.umask(0o177); const s = net.createServer(); s.listen(sock);
   const timer = setInterval(() => {
-    try { const v=JSON.parse(fs.readFileSync(path.join(fixture,'release.json'))); if(v.pid===process.pid && v.nonce===j.nonce) { clearInterval(timer); s.close(); fs.writeFileSync(path.join(fixture,'server-exit'),'exit'); } } catch(e) { if(e.code!=='ENOENT') throw e; }
+    try { const v=JSON.parse(fs.readFileSync(path.join(fixture,'release.json'))); if(v.pid===process.pid && v.nonce===j.nonce) { clearInterval(timer); const m=JSON.parse(fs.readFileSync(path.join(fixture,'mode.json'))); s.close(() => { fs.writeFileSync(path.join(fixture,'server-exit'),'exit'); if(m.exitCode) process.exit(m.exitCode); }); } } catch(e) { if(e.code!=='ENOENT') throw e; }
   }, 10);
   setTimeout(() => { clearInterval(timer); s.close(); }, 15000).unref();
 } else {
@@ -153,6 +208,29 @@ if (a[0] === 'server') {
   const mode=JSON.parse(fs.readFileSync(path.join(fixture,'mode.json'))), server=JSON.parse(fs.readFileSync(path.join(fixture,'server.json')));
   fs.appendFileSync(path.join(fixture,'requests'),JSON.stringify({args:a,keys:Object.keys(process.env).sort(),pid:process.pid})+'\\n');
   if(mode.stall) { process.on('SIGTERM', () => { fs.writeFileSync(path.join(fixture,'client-term'),'term'); if(!mode.ignoreTerm) process.exit(0); }); setTimeout(()=>process.exit(0),10000); }
+  else if(a[5] === 'api') {
+    if (a[6] !== 'call' || a[7] !== 'server.stop' || a[8] !== '{"if_idle":true}') process.exit(4);
+    if (mode.guardBarrier) {
+      const workFile = path.join(fixture,'work.json');
+      const work = () => JSON.parse(fs.readFileSync(workFile)).work;
+      fs.writeFileSync(path.join(fixture,'guard-arrived'), work());
+      const timer = setInterval(() => {
+        if (!fs.existsSync(path.join(fixture,'guard-continue'))) return;
+        clearInterval(timer);
+        const current = work(); fs.writeFileSync(path.join(fixture,'guard-checked'), current);
+        if (current !== 'idle') process.exit(5);
+        fs.writeFileSync(path.join(fixture,'release.json'), JSON.stringify({pid:server.pid,nonce:server.nonce}));
+        process.stdout.write('{}');
+      }, 10);
+    } else if (mode.busy) process.exit(5);
+    else if (!mode.noExit && (!mode.idleStall || mode.exitNoAck)) fs.writeFileSync(path.join(fixture,'release.json'), JSON.stringify({pid:server.pid,nonce:server.nonce}));
+    if (mode.guardBarrier) { /* barrier owns the response */ }
+    else if (mode.idleStall) { process.on('SIGTERM', () => process.exit(0)); setTimeout(() => process.exit(0), 10000); }
+    else if (mode.delayedAck) {
+      const timer = setInterval(() => { if(fs.existsSync(path.join(fixture,'server-exit'))) { clearInterval(timer); process.stdout.write('{}'); } }, 10);
+      setTimeout(() => { clearInterval(timer); process.exit(8); }, 3000).unref();
+    } else process.stdout.write(mode.badAck ? '{' : '{}');
+  }
   else if(mode.malformed) process.stdout.write('{');
   else process.stdout.write(JSON.stringify({ endpoint: mode.endpoint || endpoint, pid: mode.pid || server.pid, instance_id: mode.instance || 'synthetic-instance', host_id: mode.host || 'synthetic-host', rex_version: mode.version || '0.1.0-preview.25', api_revision: 24 }));
 }
@@ -185,6 +263,313 @@ if (a[0] === 'server') {
     }
     return { plan, startOwnedRexServer, release, root };
   }
+  async function withSuccessfulFixture(f: Awaited<ReturnType<typeof fixture>>, run: () => Promise<void>) {
+    let failure: unknown, failed = false;
+    try { await run(); } catch (error) { failed = true; failure = error; }
+    try { await f.release(false, failed); }
+    catch (cleanup) {
+      if (failed) throw new AggregateError([failure, cleanup], "Fixture test and teardown failed; retain context");
+      throw cleanup;
+    }
+    if (failed) throw failure;
+  }
+  it("retains successful-close evidence when a later assertion fails", async () => {
+    const f = await fixture();
+    const injected = new Error("injected assertion failure");
+    await assert.rejects(withSuccessfulFixture(f, async () => {
+      const c = await f.startOwnedRexServer(f.plan, { timeoutMs: 2500 });
+      await c.close({ timeoutMs: 2500 });
+      throw injected;
+    }), (e: any) => { assert.strictEqual(e, injected); return true; });
+    assert.equal(JSON.parse(readFileSync(f.plan.journal, "utf8")).phase, "closed");
+    assert.match(readFileSync(join(f.plan.fixture, "requests"), "utf8"), /server.stop/);
+    assert.equal(existsSync(join(f.plan.fixture, "server-exit")), true);
+  });
+  for (const work of ["session", "pending-creation", "pending-closure", "other-client"]) it(`refuses guarded close when ${work} appears after preflight`, async () => {
+    const f = await fixture();
+    const abort = new AbortController(); let pending: Promise<unknown> | undefined;
+    try {
+      const c = await f.startOwnedRexServer(f.plan, { timeoutMs: 2500 });
+      const state = join(f.plan.fixture, "work.json"), arrived = join(f.plan.fixture, "guard-arrived"), checked = join(f.plan.fixture, "guard-checked");
+      writeFileSync(state, JSON.stringify({ work: "idle" }));
+      writeFileSync(join(f.plan.fixture, "mode.json"), JSON.stringify({ guardBarrier: true }));
+      pending = c.close({ timeoutMs: 4000, signal: abort.signal });
+      // Attach a handler immediately, even if a barrier assertion fails.
+      pending.catch(() => {});
+      const until = Date.now() + 2500;
+      while (!existsSync(arrived) && Date.now() < until) await new Promise(r => setTimeout(r, 10));
+      assert.equal(readFileSync(arrived, "utf8"), "idle");
+      const before = readFileSync(join(f.plan.fixture, "requests"), "utf8").trim().split("\n").map(s => JSON.parse(s).args.slice(5));
+      assert.deepEqual(before, [["whoami", "--json"], ["whoami", "--json"], ["api", "call", "server.stop", '{"if_idle":true}']]);
+      assert.equal(JSON.parse(readFileSync(f.plan.journal, "utf8")).phase, "closing");
+      writeFileSync(state, JSON.stringify({ work }));
+      writeFileSync(join(f.plan.fixture, "guard-continue"), "continue");
+      await assert.rejects(pending, (e: any) => {
+        assert.equal(e.cause?.category, "client");
+        assert.match(e.cause.message, /Idle-stop client exited unsuccessfully \(code 5, signal null\)/);
+        assert.equal(e.cause.cause?.root, "exited"); return true;
+      });
+      assert.equal(readFileSync(checked, "utf8"), work);
+      const record = JSON.parse(readFileSync(f.plan.journal, "utf8"));
+      assert.equal(record.phase, "unknown"); assert.equal(record.failure.category, "client");
+      assert.equal(record.clientRoot, "exited"); assert.equal(record.serverExit, undefined);
+      await assert.rejects(c.close({ timeoutMs: 2500 }));
+      const calls = readFileSync(join(f.plan.fixture, "requests"), "utf8").trim().split("\n").map(s => JSON.parse(s));
+      const stops = calls.filter((x: any) => x.args[5] === "api");
+      assert.equal(stops.length, 1);
+      assert.deepEqual(stops[0].args.slice(5), ["api", "call", "server.stop", '{"if_idle":true}']);
+      assert.equal(existsSync(join(f.plan.fixture, "server-signal")), false);
+    } finally { abort.abort(); if (pending) await pending.catch(() => {}); await f.release(false, true); }
+  });
+  it("closes only after guarded acknowledgement and observed original server exit", async () => {
+    const f = await fixture();
+    await withSuccessfulFixture(f, async () => {
+      const c = await f.startOwnedRexServer(f.plan, { timeoutMs: 2500 });
+      const result = await c.close({ timeoutMs: 2500 });
+      assert.equal(result.serverExit.code, 0);
+      assert.equal(JSON.parse(readFileSync(f.plan.journal, "utf8")).phase, "closed");
+      const calls = readFileSync(join(f.plan.fixture, "requests"), "utf8").trim().split("\n").map(s => JSON.parse(s));
+      assert.deepEqual(calls.at(-1).args.slice(5), ["api", "call", "server.stop", '{"if_idle":true}']);
+      assert.deepEqual(await c.close({ timeoutMs: 2500 }), result);
+    });
+  });
+  it("ignores a duplicate root exit and late error after successful close", async () => {
+    if (process.env.REX_TEST_DUPLICATE_EXIT !== "1") {
+      execFileSync(process.execPath, ["--test", "--test-name-pattern=ignores a duplicate root exit", fileURLToPath(import.meta.url)], { env: { REX_TEST_DUPLICATE_EXIT: "1" }, timeout: 15000, stdio: "pipe" });
+      return;
+    }
+    const { createRequire, syncBuiltinESMExports } = await import("node:module");
+    const cp = createRequire(import.meta.url)("node:child_process"), originalSpawn = cp.spawn;
+    cp.spawn = function(executable: string, args: string[], ...rest: any[]) {
+      const child = originalSpawn.call(this, executable, args, ...rest);
+      if (args?.[0] === "server" && args?.[1] === "run") child.once("exit", () => queueMicrotask(() => queueMicrotask(() => { child.emit("exit", 7, null); child.emit("error", new Error("synthetic late error")); })));
+      return child;
+    };
+    syncBuiltinESMExports();
+    const f = await fixture();
+    try {
+      const c = await f.startOwnedRexServer(f.plan, { timeoutMs: 2500 });
+      const result = await c.close({ timeoutMs: 2500 });
+      await new Promise<void>(resolve => setImmediate(resolve));
+      const record = JSON.parse(readFileSync(f.plan.journal, "utf8"));
+      assert.equal(record.phase, "closed"); assert.deepEqual(record.serverExit, { code: 0, signal: null });
+      assert.strictEqual(await c.close({ timeoutMs: 2500 }), result);
+    } finally { cp.spawn = originalSpawn; syncBuiltinESMExports(); await f.release(false, true); }
+  });
+  for (const mode of [{ busy: "session" }, { busy: "pending-session" }, { busy: "other-client" }, { noExit: true }, { badAck: true }]) it(`retains unknown guarded close ${JSON.stringify(mode)} without retry`, async () => {
+    const f = await fixture();
+    try {
+      const c = await f.startOwnedRexServer(f.plan, { timeoutMs: 2500 });
+      writeFileSync(join(f.plan.fixture, "mode.json"), JSON.stringify(mode));
+      // The deadline covers synchronous executable rehashes and identity preflight,
+      // not just the stop RPC. These cases must reach the intended stop outcome.
+      await assert.rejects(c.close({ timeoutMs: 4000 }), (e: any) => {
+        const fault = e.cause;
+        if (mode.busy) {
+          assert.equal(fault?.category, "client");
+          assert.match(fault.message, /Idle-stop client exited unsuccessfully \(code 5, signal null\)/);
+          assert.equal(fault.cause?.root, "exited");
+        } else if (mode.badAck) {
+          assert.equal(fault?.category, "metadata");
+          assert.match(fault.message, /Malformed idle-stop acknowledgement/);
+          assert.equal(fault.cause?.root, "exited");
+        } else {
+          assert.equal(fault?.category, "deadline");
+          assert.equal(fault.message, "Owned Rex server exit deadline exceeded");
+        }
+        return true;
+      });
+      const record = JSON.parse(readFileSync(f.plan.journal, "utf8"));
+      assert.equal(record.phase, "unknown");
+      assert.equal(record.failure.category, mode.busy ? "client" : mode.badAck ? "metadata" : "deadline");
+      assert.equal(record.clientRoot, "exited");
+      if (!mode.badAck) assert.equal(record.serverExit, undefined);
+      await assert.rejects(c.close({ timeoutMs: 2500 }));
+      const calls = readFileSync(join(f.plan.fixture, "requests"), "utf8").trim().split("\n").map(s => JSON.parse(s));
+      const stops = calls.filter((x: any) => x.args[5] === "api");
+      assert.equal(stops.length, 1);
+      assert.deepEqual(stops[0].args.slice(5), ["api", "call", "server.stop", '{"if_idle":true}']);
+    } finally { await f.release(false, true); }
+  });
+  it("accepts an observed root exit before the acknowledgement arrives", async () => {
+    const f = await fixture();
+    await withSuccessfulFixture(f, async () => {
+      const c = await f.startOwnedRexServer(f.plan, { timeoutMs: 2500 });
+      writeFileSync(join(f.plan.fixture, "mode.json"), JSON.stringify({ delayedAck: true }));
+      const result = await c.close({ timeoutMs: 2500 });
+      assert.equal(result.serverExit.code, 0);
+      await assert.rejects(c.inspect({ timeoutMs: 2500 }), /already closed/);
+    });
+  });
+  it("does not treat a nonzero original server exit as closed", async () => {
+    const f = await fixture();
+    try {
+      const c = await f.startOwnedRexServer(f.plan, { timeoutMs: 2500 });
+      writeFileSync(join(f.plan.fixture, "mode.json"), JSON.stringify({ exitCode: 7 }));
+      await assert.rejects(c.close({ timeoutMs: 2500 }));
+      const record = JSON.parse(readFileSync(f.plan.journal, "utf8"));
+      assert.equal(record.phase, "unknown"); assert.equal(record.serverExit.code, 7);
+    } finally { await f.release(false, true); }
+  });
+  for (const seq of [4, 5]) it(`retains unknown when close journal write ${seq} collides`, async () => {
+    const f = await fixture();
+    try {
+      const c = await f.startOwnedRexServer(f.plan, { timeoutMs: 2500 });
+      writeFileSync(join(f.plan.state, `journal.${seq}.tmp`), "foreign", { mode: 0o600 });
+      await assert.rejects(c.close({ timeoutMs: 2500 }));
+      assert.equal(JSON.parse(readFileSync(f.plan.journal, "utf8")).phase, "unknown");
+      const calls = readFileSync(join(f.plan.fixture, "requests"), "utf8").trim().split("\n").map(s => JSON.parse(s));
+      assert.equal(calls.filter((x: any) => x.args[5] === "api").length, seq === 4 ? 0 : 1);
+    } finally { await f.release(false, true); }
+  });
+  for (const changed of ["claim", "journal", "socket", "identity"]) it(`blocks close on replaced ${changed} before guarded dispatch`, async () => {
+    const f = await fixture();
+    try {
+      const c = await f.startOwnedRexServer(f.plan, { timeoutMs: 2500 });
+      if (changed === "claim") writeFileSync(join(f.plan.state, "start.lock"), "foreign");
+      if (changed === "journal") writeFileSync(f.plan.journal, "foreign");
+      if (changed === "socket") { unlinkSync(f.plan.socket); writeFileSync(f.plan.socket, "foreign"); }
+      if (changed === "identity") writeFileSync(join(f.plan.fixture, "mode.json"), JSON.stringify({ host: "foreign" }));
+      await assert.rejects(c.close({ timeoutMs: 2500 }));
+      const calls = readFileSync(join(f.plan.fixture, "requests"), "utf8").trim().split("\n").map(s => JSON.parse(s));
+      assert.equal(calls.filter((x: any) => x.args[5] === "api").length, 0);
+      await assert.rejects(c.close({ timeoutMs: 2500 }));
+    } finally { await f.release(false, true); }
+  });
+  it("preserves both close-intent and unknown persistence failures", async () => {
+    const f = await fixture();
+    try {
+      const c = await f.startOwnedRexServer(f.plan, { timeoutMs: 2500 });
+      for (const seq of [4, 5]) writeFileSync(join(f.plan.state, `journal.${seq}.tmp`), "foreign", { mode: 0o600 });
+      await assert.rejects(c.close({ timeoutMs: 2500 }), (e: any) => {
+        assert.ok(e.cause instanceof AggregateError); assert.equal(e.cause.errors.length, 2);
+        assert.equal(e.cause.errors[0].category, "persistence"); assert.equal(e.cause.errors[1].category, "persistence"); return true;
+      });
+      const calls = readFileSync(join(f.plan.fixture, "requests"), "utf8"); assert.doesNotMatch(calls, /server.stop/);
+    } finally { await f.release(false, true); }
+  });
+  it("records a late root exit without reversing unknown", async () => {
+    const f = await fixture();
+    try {
+      const c = await f.startOwnedRexServer(f.plan, { timeoutMs: 2500 });
+      writeFileSync(join(f.plan.fixture, "mode.json"), JSON.stringify({ noExit: true }));
+      await assert.rejects(c.close({ timeoutMs: 1000 }));
+      await f.release(false, true);
+      const until = Date.now() + 2000; let record: any;
+      do {
+        record = JSON.parse(readFileSync(f.plan.journal, "utf8"));
+        if (record.serverExit) break;
+        await new Promise(r => setTimeout(r, 10));
+      } while (Date.now() < until);
+      assert.equal(record.phase, "unknown"); assert.deepEqual(record.serverExit, { code: 0, signal: null });
+      await assert.rejects(c.close({ timeoutMs: 2500 }));
+    } finally { await f.release(false, true); }
+  });
+  it("retains an exit without acknowledgement and never retries", async () => {
+    const f = await fixture();
+    try {
+      const c = await f.startOwnedRexServer(f.plan, { timeoutMs: 2500 });
+      writeFileSync(join(f.plan.fixture, "mode.json"), JSON.stringify({ idleStall: true, exitNoAck: true }));
+      await assert.rejects(c.close({ timeoutMs: 1200 }));
+      const record = JSON.parse(readFileSync(f.plan.journal, "utf8"));
+      assert.equal(record.phase, "unknown"); assert.deepEqual(record.serverExit, { code: 0, signal: null });
+      await assert.rejects(c.close({ timeoutMs: 2500 }));
+    } finally { await f.release(false, true); }
+  });
+  it("cancels before dispatch without a guarded request", async () => {
+    const f = await fixture();
+    try {
+      const c = await f.startOwnedRexServer(f.plan, { timeoutMs: 2500 });
+      const abort = new AbortController(); abort.abort();
+      await assert.rejects(c.close({ timeoutMs: 2500, signal: abort.signal }));
+      assert.equal(JSON.parse(readFileSync(f.plan.journal, "utf8")).phase, "unknown");
+      assert.doesNotMatch(readFileSync(join(f.plan.fixture, "requests"), "utf8"), /server.stop/);
+    } finally { await f.release(false, true); }
+  });
+  it("serializes close with inspection and retains cancellation after dispatch", async () => {
+    const f = await fixture();
+    try {
+      const c = await f.startOwnedRexServer(f.plan, { timeoutMs: 2500 });
+      writeFileSync(join(f.plan.fixture, "mode.json"), JSON.stringify({ idleStall: true }));
+      const abort = new AbortController();
+      const pending = c.close({ timeoutMs: 2500, signal: abort.signal });
+      const requests = join(f.plan.fixture, "requests"), until = Date.now() + 1800;
+      while (Date.now() < until && !readFileSync(requests, "utf8").includes('server.stop')) await new Promise(r => setTimeout(r, 10));
+      assert.match(readFileSync(requests, "utf8"), /server.stop/);
+      await assert.rejects(c.inspect({ timeoutMs: 2500 }), /already in progress/);
+      await assert.rejects(c.close({ timeoutMs: 2500 }), /already in progress/);
+      abort.abort(); await assert.rejects(pending);
+      assert.equal(JSON.parse(readFileSync(f.plan.journal, "utf8")).phase, "unknown");
+    } finally { await f.release(false, true); }
+  });
+  it("retains a genuine foreground exit during close preflight without dispatch", async () => {
+    const f = await fixture();
+    try {
+      const c = await f.startOwnedRexServer(f.plan, { timeoutMs: 2500 });
+      writeFileSync(join(f.plan.fixture, "mode.json"), JSON.stringify({ stall: true }));
+      const pending = c.close({ timeoutMs: 2500 });
+      const requests = join(f.plan.fixture, "requests"), until = Date.now() + 1800;
+      while (Date.now() < until && readFileSync(requests, "utf8").trim().split("\n").length < 2) await new Promise(r => setTimeout(r, 10));
+      assert.equal(readFileSync(requests, "utf8").trim().split("\n").length, 2);
+      const { pid, nonce } = JSON.parse(readFileSync(join(f.plan.fixture, "server.json"), "utf8"));
+      writeFileSync(join(f.plan.fixture, "release.json"), JSON.stringify({ pid, nonce }));
+      await assert.rejects(pending);
+      const record = JSON.parse(readFileSync(f.plan.journal, "utf8"));
+      assert.equal(record.phase, "unknown"); assert.deepEqual(record.serverExit, { code: 0, signal: null });
+      assert.equal(record.failure.category, "server-exit");
+      assert.doesNotMatch(readFileSync(requests, "utf8"), /server.stop/);
+      await assert.rejects(c.close({ timeoutMs: 2500 }));
+    } finally { await f.release(false, true); }
+  });
+  for (const stage of ["identity verification", "closing intent", "final validation", "closed persistence"]) for (const kind of ["deadline", "cancellation"]) it(`rejects close ${kind} during ${stage}`, async () => {
+    const caseId = `${kind}:${stage}`;
+    if (process.env.REX_TEST_CLOSE_BOUNDARY !== caseId) {
+      execFileSync(process.execPath, ["--test", `--test-name-pattern=rejects close ${kind} during ${stage}`, fileURLToPath(import.meta.url)], { env: { REX_TEST_CLOSE_BOUNDARY: caseId }, timeout: 15000, stdio: "pipe" });
+      return;
+    }
+    const f = await fixture();
+    const { createRequire, syncBuiltinESMExports } = await import("node:module");
+    const fs = createRequire(import.meta.url)("node:fs");
+    const originalRead = fs.readFileSync, originalRename = fs.renameSync, originalNow = Date.now;
+    const abort = new AbortController(); let injected = false;
+    const trigger = () => { injected = true; if (kind === "deadline") Date.now = () => originalNow() + 10000; else abort.abort(); };
+    try {
+      const c = await f.startOwnedRexServer(f.plan, { timeoutMs: 2500 });
+      fs.readFileSync = function(path: any, ...args: any[]) {
+        const result = originalRead.call(this, path, ...args);
+        if (!injected && path === join(f.plan.privateBin, ".routing.json")) {
+          const requestPath = join(f.plan.fixture, "requests");
+          const calls = originalRead(requestPath, "utf8").trim().split("\n").length;
+          if ((stage === "identity verification" && calls === 2) || (stage === "final validation" && existsSync(join(f.plan.fixture, "server-exit")))) trigger();
+        }
+        return result;
+      };
+      fs.renameSync = function(from: any, to: any) {
+        const result = originalRename.call(this, from, to);
+        if (!injected && to === f.plan.journal) {
+          const phase = JSON.parse(originalRead(to, "utf8")).phase;
+          if ((stage === "closing intent" && phase === "closing") || (stage === "closed persistence" && phase === "closed")) trigger();
+        }
+        return result;
+      };
+      syncBuiltinESMExports();
+      await assert.rejects(c.close({ timeoutMs: 2500, signal: abort.signal }), (e: any) => {
+        const text = (x: any): string => !x ? "" : `${x.message} ${text(x.cause)} ${(x.errors || []).map(text).join(" ")}`;
+        assert.match(text(e), kind === "deadline" ? /deadline/i : /cancel/i); return true;
+      });
+      assert.equal(injected, true);
+      const record = JSON.parse(originalRead(f.plan.journal, "utf8"));
+      assert.equal(record.phase, "unknown"); assert.equal(record.failure.category, kind);
+      const calls = originalRead(join(f.plan.fixture, "requests"), "utf8").trim().split("\n").map((s: string) => JSON.parse(s));
+      const afterDispatch = stage === "final validation" || stage === "closed persistence";
+      assert.equal(calls.filter((x: any) => x.args[5] === "api").length, afterDispatch ? 1 : 0);
+      if (afterDispatch) assert.deepEqual(record.serverExit, { code: 0, signal: null });
+      await assert.rejects(c.close({ timeoutMs: 2500 }));
+    } finally {
+      fs.readFileSync = originalRead; fs.renameSync = originalRename; syncBuiltinESMExports(); Date.now = originalNow;
+      await f.release(false, true);
+    }
+  });
   for (const stage of ["final synchronous verification", "ready persistence"]) it(`rejects a deadline crossed during ${stage}`, async () => {
     if (process.env.REX_TEST_FINAL_CLOCK !== stage) {
       execFileSync(process.execPath, ["--test", `--test-name-pattern=rejects a deadline crossed during ${stage}`, fileURLToPath(import.meta.url)], { env: { REX_TEST_FINAL_CLOCK: stage }, timeout: 15000, stdio: "pipe" });

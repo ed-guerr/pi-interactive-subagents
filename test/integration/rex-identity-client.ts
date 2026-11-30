@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 
-// Internal fixed whoami transport. An exit observation says nothing about descendants.
+// Internal fixed-operation transport. An exit observation says nothing about descendants.
 type Root = "not-started" | "exited" | "unknown";
 type Category = "client" | "metadata" | "deadline" | "cancellation";
 export class RexClientFault extends Error {
@@ -13,6 +13,15 @@ export class RexClientFault extends Error {
 type Options = { executable: string; endpoint: string; env: Record<string, string>; clientTimeout: number; until: number; signal?: AbortSignal; stopSignal: AbortSignal };
 // Only a process adapter is injectable; the command and its arguments are fixed here.
 export function requestRexIdentity(options: Options, launch: typeof spawn = spawn): Promise<{ data: unknown; root: "exited" }> {
+  return requestFixed("identity", options, launch);
+}
+
+/** Sends only the documented atomic idle guard; acknowledgement is not server-exit evidence. */
+export function requestRexIdleStop(options: Options, launch: typeof spawn = spawn): Promise<{ data: unknown; root: "exited" }> {
+  return requestFixed("idle-stop", options, launch);
+}
+
+function requestFixed(operation: "identity" | "idle-stop", options: Options, launch: typeof spawn): Promise<{ data: unknown; root: "exited" }> {
   return new Promise((resolve, reject) => {
     const remaining = options.until - Date.now() - 250;
     if (remaining <= 0) return reject(new RexClientFault("deadline", "No time for Rex metadata request", "not-started"));
@@ -20,7 +29,8 @@ export function requestRexIdentity(options: Options, launch: typeof spawn = spaw
     const requestMs = Math.max(1, Math.min(options.clientTimeout, remaining));
     let cli: ReturnType<typeof spawn>;
     try {
-      cli = launch(options.executable, ["--server", options.endpoint, "--autostart=false", "--timeout", `${requestMs}ms`, "whoami", "--json"], { env: options.env, stdio: ["ignore", "pipe", "ignore"] });
+      const command = operation === "identity" ? ["whoami", "--json"] : ["api", "call", "server.stop", '{"if_idle":true}'];
+      cli = launch(options.executable, ["--server", options.endpoint, "--autostart=false", "--timeout", `${requestMs}ms`, ...command], { env: options.env, stdio: ["ignore", "pipe", "ignore"] });
     } catch (cause) { return reject(new RexClientFault("client", "Metadata client spawn failed", "not-started", cause)); }
     let done = false, exited = false, closed = false, launchFailed = false;
     let exitCode: number | null = null, exitSignal: NodeJS.Signals | null = null;
@@ -49,9 +59,17 @@ export function requestRexIdentity(options: Options, launch: typeof spawn = spaw
         const cause = secondary.length ? new AggregateError([...(primary.cause === undefined ? [] : [primary.cause]), ...secondary], "Metadata client operation and termination errors") : primary.cause;
         reject(new RexClientFault(primary.category, primary.message, root(), cause)); return;
       }
-      if (!exited || exitCode !== 0 || exitSignal) { reject(new RexClientFault("client", "Metadata client exited unsuccessfully", root())); return; }
-      try { resolve({ data: JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks, bytes))), root: "exited" }); }
-      catch (cause) { reject(new RexClientFault("metadata", "Malformed metadata", "exited", cause)); }
+      if (!exited || exitCode !== 0 || exitSignal) {
+        const message = operation === "identity" ? "Metadata client exited unsuccessfully" : `Idle-stop client exited unsuccessfully (code ${exitCode}, signal ${exitSignal})`;
+        reject(new RexClientFault("client", message, root())); return;
+      }
+      let data: unknown;
+      try { data = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks, bytes))); }
+      catch (cause) { reject(new RexClientFault("metadata", operation === "identity" ? "Malformed metadata" : "Malformed idle-stop acknowledgement", "exited", operation === "identity" ? cause : undefined)); return; }
+      if (operation === "idle-stop" && (data === null || typeof data !== "object" || Array.isArray(data) || Object.keys(data).length !== 0)) {
+        reject(new RexClientFault("metadata", "Invalid idle-stop acknowledgement", "exited")); return;
+      }
+      resolve({ data, root: "exited" });
     };
     const signalClient = (signal: NodeJS.Signals) => {
       try { if (!cli.kill(signal)) noteSecondary(new Error(`Metadata client ${signal} was not accepted`)); }

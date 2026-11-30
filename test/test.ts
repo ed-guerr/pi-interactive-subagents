@@ -23,6 +23,57 @@ import { prepareRouting, buildRoutingEnvironment, buildRoutingBootstrapEnvironme
 import { prepareOwnedTmuxPlan, startOwnedTmuxContext } from "./integration/owned-tmux.ts";
 import { invokeStarted, waitForSession, completionScenario, questionScenario, restrictedResumeScenario } from "./integration/scenario-runner.ts";
 
+describe("Rex metadata", () => {
+  const identity = { endpoint: "unix:///synthetic/rex.sock", pid: 101, instance_id: "instance", host_id: "host", rex_version: "0.1.0-preview.25", api_revision: 24, principal: { kind: "local", transport: "unix", uid: 42 } };
+  const expected = { endpoint: identity.endpoint, pid: 101, instance_id: "instance", host_id: "host" };
+  const receipt = { session_id: "session", initial_windows: [{ window_id: "window", block_ids: ["block"], revision: 0 }] };
+  const block = { block: { block_id: "block", window_id: "window", host_id: "host", creator_name: "com.superlogical.terminal", placement: "placed", label: "SECRET" }, api: { secret: "SECRET" } };
+  it("validates the exact synthetic server identity and expectations", async () => {
+    const { decodeRexIdentity } = await import("./integration/rex-metadata.ts");
+    assert.deepEqual(decodeRexIdentity(identity, expected), expected);
+    for (const changed of [{ pid: 0 }, { pid: Number.MAX_SAFE_INTEGER + 1 }, { api_revision: 25 }, { rex_version: "preview.26" }, { host_id: "other" }, { instance_id: "" }, { endpoint: "unix:///synthetic/../rex.sock" }])
+      assert.throws(() => decodeRexIdentity({ ...identity, ...changed }, expected));
+    for (const changed of [{ pid: -1 }, { host_id: "" }, { endpoint: "http://example" }, { instance_id: "x".repeat(1025) }])
+      assert.throws(() => decodeRexIdentity(identity, { ...expected, ...changed }));
+  });
+  it("accepts a synthetic escaped-space endpoint only on an exact validated match", async () => {
+    const { decodeRexIdentity } = await import("./integration/rex-metadata.ts");
+    const endpoint = "unix:///synthetic/with%20space/rex.sock";
+    assert.deepEqual(decodeRexIdentity({ ...identity, endpoint }, { ...expected, endpoint }), { ...expected, endpoint });
+    assert.throws(() => decodeRexIdentity({ ...identity, endpoint }, expected));
+    for (const bad of ["unix://host/path", "unix:///x?secret", "unix:///x#secret", "unix:///x%", "unix:///x%2G", "unix:///x%FF", "unix:///x%00", "unix:///x%0A", "unix:///x/%2e%2e/y", "unix:///x%2f..%2fy", "unix:////x", "unix:///x//y", "unix:///x/./y", "unix:///x\\\\y"]) {
+      for (const side of ["actual", "expectation"]) {
+        assert.throws(() => decodeRexIdentity({ ...identity, endpoint: side === "actual" ? bad : endpoint }, { ...expected, endpoint: side === "expectation" ? bad : endpoint }), e => { assert.doesNotMatch(String(e), /secret/); return true; });
+      }
+    }
+    const trailing = "unix:///synthetic/rex.sock/";
+    assert.throws(() => decodeRexIdentity({ ...identity, endpoint: trailing }, { ...expected, endpoint: trailing }));
+    assert.throws(() => decodeRexIdentity({ ...identity, endpoint: trailing }, { ...expected, endpoint }), /endpoint/);
+    assert.throws(() => decodeRexIdentity({ ...identity, endpoint }, { ...expected, endpoint: trailing }), /endpoint/);
+    assert.throws(() => decodeRexIdentity({ ...identity, rex_version: "preview.25" }, expected));
+  });
+  it("requires one anchor and joins only exact placed terminal metadata", async () => {
+    const { decodeRexReceipt, joinRexBlock } = await import("./integration/rex-metadata.ts");
+    const anchor = decodeRexReceipt(receipt);
+    assert.deepEqual(anchor, { sessionId: "session", windowId: "window", blockId: "block", revision: 0 });
+    assert.deepEqual(joinRexBlock(block, anchor, "host"), { blockId: "block", windowId: "window", hostId: "host" });
+    for (const value of [{}, { ...receipt, session_id: "" }, { ...receipt, initial_windows: null }, { ...receipt, initial_windows: [] }, { ...receipt, initial_windows: [...receipt.initial_windows, ...receipt.initial_windows] }, ...[[], ["block", "other"], [null]].map(block_ids => ({ ...receipt, initial_windows: [{ ...receipt.initial_windows[0], block_ids }] })), { ...receipt, initial_windows: [{ ...receipt.initial_windows[0], revision: -1 }] }, { ...receipt, initial_windows: [{ ...receipt.initial_windows[0], revision: Number.MAX_SAFE_INTEGER + 1 }] }]) assert.throws(() => decodeRexReceipt(value));
+    for (const changed of [{ block_id: null }, { block_id: "other" }, { window_id: null }, { window_id: "other" }, { host_id: "other" }, { creator_name: "other" }, { placement: "detached" }]) assert.throws(() => joinRexBlock({ block: { ...block.block, ...changed } }, anchor, "host"));
+    assert.throws(() => joinRexBlock(block, { ...anchor, blockId: "" }, "host"));
+    assert.throws(() => joinRexBlock(block, anchor, ""));
+  });
+  it("reports only original child evidence and honest exit states", async () => {
+    const { decodeRexProcess } = await import("./integration/rex-metadata.ts");
+    const proc = { pid: 123, user_id: 42, name: "synthetic", cwd: "SECRET" };
+    assert.deepEqual(decodeRexProcess({ last_exit: null, child: proc, home: "SECRET" }, 123), { state: "reported-running", childPid: 123 });
+    for (const childField of [{}, { child: null }]) assert.deepEqual(decodeRexProcess({ last_exit: null, ...childField, foreground: proc, ancestors: [proc] }, 123), { state: "unknown" });
+    for (const code of [0, 7, -1]) assert.deepEqual(decodeRexProcess({ last_exit: { exit_code: code, error: "SECRET" } }, 123), { state: "reported-exit", exitCode: code });
+    assert.deepEqual(decodeRexProcess({ last_exit: { exit_code: 0 }, child: proc }, 123), { state: "reported-exit", exitCode: 0, childPid: 123 });
+    for (const value of [{}, { last_exit: {} }, { last_exit: { exit_code: 1.5 } }, { last_exit: { exit_code: Number.MAX_SAFE_INTEGER + 1 } }, { last_exit: null, child: {} }, { last_exit: null, child: undefined }, { last_exit: null, child: { ...proc, pid: 124 } }, { last_exit: { exit_code: 0 }, child: { ...proc, pid: 124 } }]) assert.throws(() => decodeRexProcess(value, 123), e => { assert.doesNotMatch(String(e), /SECRET/); return true; });
+    for (const pid of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) assert.throws(() => decodeRexProcess({ last_exit: null }, pid));
+  });
+});
+
 describe("owned tmux anchor control", () => {
   it("ignores stdin, rejects foreign release and exits only on its bound control", async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "anchor-")));

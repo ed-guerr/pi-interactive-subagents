@@ -9,6 +9,22 @@ tmux contexts and prove the private shim and pinned executable are used inside
 server-created panes. Host PATH is not proof. No real Pi/backend/model coverage is
 claimed by these fixtures.
 
+## Rex metadata decoder limits
+
+`rex-metadata.ts` is a pure test-only selected-field boundary based on exported
+Rex `0.1.0-preview.25`/API 24 schemas and the CLI `whoami` envelope; only that exact
+version is supported, not general Rex compatibility. Fixtures are synthetic.
+It checks an explicitly expected canonical Unix endpoint and server identity,
+one-anchor create receipt, placed terminal block join and original child PID.
+It does not perform I/O, attest the Unix peer or establish server, session or
+process ownership. Session membership depends on the caller's separately scoped
+request. Missing child with null `last_exit` is unknown; a matching child is only
+reported running, and a reported exit (including -1, no code or specific signal)
+is neither agent success nor cleanup authority. Foreground and ancestor data
+are not substitutes or descendant proof. Future preflight must separately join a
+nonce handshake and actual root/server observations. Exported layout rectangles
+are normalized fractions, not cell sizes; no geometry conversion is attempted.
+
 ## Static configuration API
 
 `validateIntegrationConfig(config, env)` accepts an explicitly supplied parsed

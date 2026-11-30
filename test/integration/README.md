@@ -149,8 +149,11 @@ not establish process-tree liveness. Client failure, cancellation, unexpected
 exit, malformed metadata, persistence failure or a lost receipt permanently
 blocks the context and retains artifacts; no automatic retry or uncertain cleanup
 is performed. `close` is only for this metadata-only context: it requires the
-anchor to be the sole pane with the original root PID and validated nonce-bound
-fixture handshake. The fixture does not read stdin or spawn children; close
+anchor to be the sole running pane with the original root PID and validated nonce-bound
+fixture handshake. Metadata uses a printable `|` separator with exact field counts;
+without a running PID it fails closed. After release, a dead pane may have an empty
+PID; the create receipt and unchanged handshake retain the original root identity,
+and a conflicting reported PID is rejected. The fixture does not read stdin or spawn children; close
 publishes an exclusive atomic nonce/PID-bound release file and sends no terminal
 input. It observes the root exit before removing the exact session and observing
 the direct server exit. The journal records known identities, observed exit and

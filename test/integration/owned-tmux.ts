@@ -64,18 +64,21 @@ export function prepareOwnedTmuxPlan(o: Options): OwnedTmuxPlan {
   }
 }
 
-type Pane = { session: string; window: string; pane: string; pid: number; active: boolean; width: number; height: number; dead: boolean; status: number | null; signal: number | null; command: string };
-const paneFormat = ["#{session_id}", "#{window_id}", "#{pane_id}", "#{pane_pid}", "#{pane_active}", "#{pane_width}", "#{pane_height}", "#{pane_dead}", "#{pane_dead_status}", "#{pane_dead_signal}", "#{pane_current_command}"].join("\t");
-const createFormat = ["#{socket_path}", "#{pid}", "#{session_id}", "#{window_id}", "#{pane_id}", "#{pane_pid}"].join("\t");
+type Pane = { session: string; window: string; pane: string; pid: number | null; active: boolean; width: number; height: number; dead: boolean; status: number | null; signal: number | null; command: string };
+const paneFormat = ["#{session_id}", "#{window_id}", "#{pane_id}", "#{pane_pid}", "#{pane_active}", "#{pane_width}", "#{pane_height}", "#{pane_dead}", "#{pane_dead_status}", "#{pane_dead_signal}", "#{pane_current_command}"].join("|");
+const createFormat = ["#{socket_path}", "#{pid}", "#{session_id}", "#{window_id}", "#{pane_id}", "#{pane_pid}"].join("|");
 const positive = (s: string) => /^[1-9][0-9]*$/.test(s) && Number.isSafeInteger(Number(s));
+const identity = (s: string, prefix: string) => s?.startsWith(prefix) && /^(?:0|[1-9][0-9]*)$/.test(s.slice(1)) && Number.isSafeInteger(Number(s.slice(1)));
+const optionalNumber = (s: string) => s === "" || (/^(?:0|[1-9][0-9]*)$/.test(s) && Number.isSafeInteger(Number(s)));
 function parsePanes(output: string): Pane[] {
   if (!output.endsWith("\n")) throw new Error("Incomplete pane metadata");
   const ids = new Set<string>();
   return output.slice(0, -1).split("\n").map(line => {
-    const [session, window, pane, pid, active, width, height, dead, status, signal, command, ...extra] = line.split("\t");
-    if (extra.length || !/^\$[0-9]+$/.test(session) || !/^@[0-9]+$/.test(window) || !/^%[0-9]+$/.test(pane) || ids.has(pane) || !positive(pid) || !positive(width) || !positive(height) || !["0", "1"].includes(active) || !["0", "1"].includes(dead) || !/^(?:|0|[1-9][0-9]*)$/.test(status) || !/^(?:|0|[1-9][0-9]*)$/.test(signal) || (dead === "0" && (status !== "" || signal !== "")) || typeof command !== "string" || !/^[A-Za-z0-9._+-]{0,128}$/.test(command)) throw new Error("Malformed pane metadata");
+    const fields = line.split("|");
+    const [session, window, pane, pid, active, width, height, dead, status, signal, command] = fields;
+    if (fields.length !== 11 || !identity(session, "$") || !identity(window, "@") || !identity(pane, "%") || ids.has(pane) || !(positive(pid) || (dead === "1" && pid === "")) || !positive(width) || !positive(height) || !["0", "1"].includes(active) || !["0", "1"].includes(dead) || !optionalNumber(status) || !optionalNumber(signal) || (dead === "0" && (status !== "" || signal !== "")) || !/^[A-Za-z0-9._+-]{0,128}$/.test(command)) throw new Error("Malformed pane metadata");
     ids.add(pane);
-    return { session, window, pane, pid: Number(pid), active: active === "1", width: Number(width), height: Number(height), dead: dead === "1", status: status === "" ? null : Number(status), signal: signal === "" ? null : Number(signal), command };
+    return { session, window, pane, pid: pid === "" ? null : Number(pid), active: active === "1", width: Number(width), height: Number(height), dead: dead === "1", status: status === "" ? null : Number(status), signal: signal === "" ? null : Number(signal), command };
   });
 }
 
@@ -215,7 +218,7 @@ async function startOwnedTmuxContextInternal(plan: OwnedTmuxPlan, options: { tim
   const panes = async (until: number) => {
     await owner(until);
     const result = parsePanes(await rpc(["list-panes", "-a", "-F", paneFormat], until));
-    if (!result.length || result.some(p => p.session !== session || p.window !== window) || result.filter(p => p.active).length !== 1 || !result.some(p => p.pane === anchor && p.pid === rootPid)) throw new ContextFault("ownership", "Owned tmux pane ownership mismatch");
+    if (!result.length || result.some(p => p.session !== session || p.window !== window) || result.filter(p => p.active).length !== 1 || !result.some(p => p.pane === anchor && (p.pid === rootPid || (p.dead && p.pid === null)))) throw new ContextFault("ownership", "Owned tmux pane ownership mismatch");
     return result;
   };
   let busy = false;
@@ -239,8 +242,9 @@ async function startOwnedTmuxContextInternal(plan: OwnedTmuxPlan, options: { tim
     currentOperation = "create-anchor";
     const out = await rpc(["new-session", "-d", "-s", `owned_${plan.nonce}`, "-x", "200", "-y", "60", "-c", plan.fixture, "-P", "-F", createFormat, plan.node.path, plan.anchor.script, plan.state, plan.runId, plan.nonce], until);
     if (!out.endsWith("\n")) throw new Error("Incomplete create receipt");
-    const [socket, pid, s, w, p, root, ...extra] = out.slice(0, -1).split("\t");
-    if (extra.length || socket !== plan.socket || pid !== String(child.pid) || !/^\$[0-9]+$/.test(s) || !/^@[0-9]+$/.test(w) || !/^%[0-9]+$/.test(p) || !positive(root)) throw new Error("Invalid create receipt");
+    const fields = out.slice(0, -1).split("|");
+    const [socket, pid, s, w, p, root] = fields;
+    if (fields.length !== 6 || socket !== plan.socket || pid !== String(child.pid) || !identity(s, "$") || !identity(w, "@") || !identity(p, "%") || !positive(root)) throw new Error("Invalid create receipt");
     session = s; window = w; anchor = p; rootPid = Number(root);
     persist("starting");
     currentOperation = "anchor-ready";

@@ -1,12 +1,13 @@
 import { describe, it, before, after, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, readFileSync, mkdirSync, rmSync, existsSync } from "node:fs";
+import { mkdtempSync, writeFileSync, readFileSync, mkdirSync, rmSync, existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { visibleWidth } from "@mariozechner/pi-tui";
 import * as subagentsModule from "../pi-extension/subagents/index.ts";
 import { watchSubagent } from "../pi-extension/subagents/runtime.ts";
+import { launchSubagent } from "../pi-extension/subagents/launch.ts";
 
 import {
   getLeafId,
@@ -65,6 +66,151 @@ import {
 } from "../pi-extension/subagents/subagent-done.ts";
 import subagentDoneExtension from "../pi-extension/subagents/subagent-done.ts";
 import { __pollForExitTest__ } from "../pi-extension/subagents/tmux.ts";
+
+describe("launchSubagent characterization", () => {
+  function fixture(defs: any = {}, backend = "rex") {
+    const dir = mkdtempSync(join(tmpdir(), "launch-characterization-"));
+    const agentDir = join(dir, "config");
+    const sessions = join(dir, "sessions");
+    const artifacts = join(dir, "artifacts");
+    const root = join(dir, "extension");
+    for (const path of [agentDir, sessions, root]) mkdirSync(path, { recursive: true });
+    const parent = join(dir, "parent.jsonl");
+    writeFileSync(parent, JSON.stringify({ type: "session", version: 3, id: "parent", cwd: dir }) + "\n" + JSON.stringify({ type: "message", id: "m1", parentId: null, message: { role: "assistant", content: "parent message" } }) + "\n" + JSON.stringify({ type: "message", id: "m2", parentId: "m1", message: { role: "user", content: "launch request" } }) + "\n");
+    const events: string[] = [];
+    let command = "";
+    let dispatchedSurface = "";
+    let registered: Parameters<Parameters<typeof launchSubagent>[3]["register"]>[0] | undefined;
+    const deps: Parameters<typeof launchSubagent>[3] = {
+      configuration: {
+        loadAgentDefaults: () => { events.push("defaults"); return defs; },
+        resolveSubagentPaths: () => { events.push("paths"); return { effectiveCwd: dir, localAgentDir: agentDir, effectiveAgentDir: agentDir }; },
+        getArtifactDir: () => { events.push("artifact-dir"); return artifacts; },
+        getDefaultSessionDirFor: () => { events.push("session-dir"); return sessions; },
+        getToolExtensionPath: (tool) => tool === "custom" ? join(root, "custom.ts") : undefined,
+      },
+      backend: {
+        getMuxBackend: () => { events.push("backend"); return backend as any; },
+        createSurface: () => { events.push("create"); return "shell-surface"; },
+        sendLongCommand: (surface, cmd) => { events.push("send"); dispatchedSurface = surface; command = cmd; },
+        spawnSurfaceOnePhase: (_name, cmd) => { events.push("spawn"); command = cmd; dispatchedSurface = "rex-surface"; return dispatchedSurface; },
+      },
+      waitForShell: async () => { events.push("wait"); },
+      register: (running) => { events.push("register"); registered = running; },
+      subagentsDir: root,
+    };
+    const params = { agent: "fixture", name: "Test worker", task: "do the task" };
+    const ctx = { cwd: dir, sessionManager: { getSessionFile: () => parent, getSessionId: () => "parent", getSessionDir: () => dir } };
+    return { dir, agentDir, sessions, artifacts, root, parent, events, deps, params, ctx, command: () => command, surface: () => dispatchedSurface, registered: () => registered, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+  }
+
+  it("captures restricted Pi loadout, exact environment, and task/skills on Rex", async () => {
+    const f = fixture({ tools: "read,custom", skills: "alpha,beta", model: "model", thinking: "high", body: "identity", systemPromptMode: "append", subagentAgents: ["scout"], autoExit: true });
+    try {
+      writeFileSync(join(f.root, "custom.ts"), "");
+      const r = await launchSubagent(f.params, f.ctx, undefined, f.deps);
+      assert.deepEqual(f.events, ["defaults", "artifact-dir", "paths", "session-dir", "backend", "spawn", "register"]);
+      assert.equal(r.onePhase, true);
+      assert.strictEqual(f.registered(), r);
+      const loadout = readSubagentLoadout(r.sessionFile);
+      assert.deepEqual(loadout, { agent: "fixture", toolAllowlist: "read,custom,subagent,subagent_message,subagents_list,ask_question", model: "model", thinking: "high", systemPromptMode: "append", identity: "identity", spawnable: ["scout"], autoExit: true, cwd: f.dir, agentDir: f.agentDir });
+      const env = [`PI_CODING_AGENT_DIR=${shellEscape(f.agentDir)}`, `PI_SUBAGENT_ALLOWED=${shellEscape("scout")}`, "PI_SUBAGENT=1", `PI_SUBAGENT_NAME=${shellEscape(f.params.name)}`, `PI_SUBAGENT_AGENT=${shellEscape("fixture")}`, "PI_SUBAGENT_AUTO_EXIT=1", `PI_SUBAGENT_SESSION=${shellEscape(r.sessionFile)}`, `PI_SUBAGENT_ID=${shellEscape(r.id)}`, `PI_SUBAGENT_ACTIVITY_FILE=${shellEscape(r.activityFile!)}`, 'PI_SUBAGENT_SURFACE="$REX_BLOCK"'].join(" ");
+      const cmd = f.command();
+      assert.ok(cmd.startsWith(`cd ${shellEscape(f.dir)} && ${env} pi `));
+      assert.ok(cmd.includes(`--no-extensions --tools ${shellEscape(loadout!.toolAllowlist!)} -e ${shellEscape(join(f.root, "custom.ts"))}`));
+      assert.ok(cmd.includes(`${shellEscape("")} ${shellEscape("/skill:alpha")} ${shellEscape("/skill:beta")}`));
+      assert.ok(cmd.endsWith("; code=$?; echo '__SUBAGENT_DONE_'$code'__'; exit $code"));
+      const context = readdirSync(join(f.artifacts, "context"));
+      const task = context.find((name) => !name.includes("sysprompt"))!;
+      assert.match(readFileSync(join(f.artifacts, "context", task), "utf8"), /do the task/);
+      assert.equal(readFileSync(join(f.artifacts, "context", context.find((name) => name.includes("sysprompt"))!), "utf8"), "identity");
+      assert.ok(cmd.includes(shellEscape(`@${join(f.artifacts, "context", task)}`)));
+    } finally { f.cleanup(); }
+  });
+
+  for (const mode of ["fork", "lineage-only"] as const) {
+    it(`seeds ${mode} and preserves task delivery and skills`, async () => {
+      const f = fixture({ sessionMode: mode, skills: "alpha" });
+      try {
+        const r = await launchSubagent(f.params, f.ctx, undefined, f.deps);
+        const lines = readFileSync(r.sessionFile, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+        assert.equal(lines[0].parentSession, f.parent);
+        assert.equal(lines[0].cwd, f.dir);
+        assert.equal(lines.length, mode === "fork" ? 2 : 1);
+        assert.equal(readSubagentLoadout(r.sessionFile)!.toolAllowlist, null);
+        assert.ok(!f.command().includes("--no-extensions"));
+        assert.ok(f.command().includes(shellEscape("/skill:alpha")));
+        if (mode === "fork") {
+          assert.ok(f.command().includes(shellEscape(f.params.task)));
+          assert.equal(existsSync(join(f.artifacts, "context")), false);
+        } else {
+          const task = readdirSync(join(f.artifacts, "context"))[0];
+          assert.match(readFileSync(join(f.artifacts, "context", task), "utf8"), /do the task/);
+          assert.ok(f.command().includes(shellEscape(`@${join(f.artifacts, "context", task)}`)));
+        }
+      } finally { f.cleanup(); }
+    });
+  }
+
+  it("uses shell delay only for newly created surfaces, and registers after send", async () => {
+    for (const precreated of [false, true]) {
+      const f = fixture({}, "tmux");
+      try {
+        const r = await launchSubagent(f.params, f.ctx, precreated ? { surface: "existing" } : undefined, f.deps);
+        assert.deepEqual(f.events, precreated ? ["defaults", "artifact-dir", "paths", "session-dir", "send", "register"] : ["defaults", "artifact-dir", "paths", "session-dir", "backend", "create", "wait", "send", "register"]);
+        assert.equal(r.surface, precreated ? "existing" : "shell-surface");
+        assert.equal(f.surface(), r.surface);
+        assert.equal(r.onePhase, false);
+        assert.ok(f.command().includes(`PI_SUBAGENT_SURFACE=${shellEscape(r.surface)}`));
+        assert.ok(f.command().endsWith("; echo '__SUBAGENT_DONE_'$?'__'"));
+      } finally { f.cleanup(); }
+    }
+  });
+
+  it("retains inherited Claude command and sentinel", async () => {
+    const f = fixture({ cli: "claude", model: "claude-model", body: "claude identity" });
+    try {
+      mkdirSync(join(f.root, "plugin"));
+      const r = await launchSubagent(f.params, f.ctx, undefined, f.deps);
+      assert.equal(r.cli, "claude");
+      assert.equal(r.sentinelFile, `/tmp/pi-claude-${r.id}-done`);
+      assert.equal(f.command(), `cd ${shellEscape(f.dir)} && PI_CLAUDE_SENTINEL=${shellEscape(r.sentinelFile!)} claude --dangerously-skip-permissions --plugin-dir ${shellEscape(join(f.root, "plugin"))} --model ${shellEscape("claude-model")} --append-system-prompt ${shellEscape("claude identity")} ${shellEscape(f.params.task)}; code=$?; echo '__SUBAGENT_DONE_'$code'__'; exit $code`);
+      assert.deepEqual(f.events, ["defaults", "artifact-dir", "paths", "session-dir", "backend", "spawn", "register"]);
+      assert.equal(existsSync(loadoutSidecarPath(r.sessionFile)), false);
+    } finally { f.cleanup(); }
+  });
+
+  it("preserves seeding, Rex dispatch, and post-dispatch registration failures", async () => {
+    for (const failure of ["seed", "rex", "register"] as const) {
+      const f = fixture(failure === "seed" ? { sessionMode: "fork" } : {}, failure === "seed" ? "tmux" : "rex");
+      try {
+        const error = new Error(`${failure} failed`);
+        if (failure === "seed") rmSync(f.parent);
+        if (failure === "rex") f.deps.backend.spawnSurfaceOnePhase = () => { f.events.push("spawn"); throw error; };
+        if (failure === "register") f.deps.register = () => { f.events.push("register"); throw error; };
+        await assert.rejects(launchSubagent(f.params, f.ctx, undefined, f.deps), failure === "seed" ? /ENOENT/ : (err: unknown) => err === error);
+        assert.deepEqual(f.events, failure === "seed" ? ["defaults", "artifact-dir", "paths", "session-dir", "backend", "create", "wait"] : failure === "rex" ? ["defaults", "artifact-dir", "paths", "session-dir", "backend", "spawn"] : ["defaults", "artifact-dir", "paths", "session-dir", "backend", "spawn", "register"]);
+        assert.equal(existsSync(f.artifacts), failure !== "seed");
+        if (failure === "register") assert.equal(f.surface(), "rex-surface");
+        assert.equal(f.registered(), undefined);
+      } finally { f.cleanup(); }
+    }
+  });
+
+  it("propagates failures in order without registering or cleaning allocated surfaces", async () => {
+    for (const failure of ["session", "wait", "dispatch"] as const) {
+      const f = fixture({}, "tmux");
+      try {
+        if (failure === "session") f.ctx.sessionManager.getSessionFile = () => null as any;
+        if (failure === "wait") f.deps.waitForShell = async () => { f.events.push("wait"); throw new Error("wait failed"); };
+        if (failure === "dispatch") f.deps.backend.sendLongCommand = () => { f.events.push("send"); throw new Error("send failed"); };
+        await assert.rejects(launchSubagent(f.params, f.ctx, undefined, f.deps), failure === "session" ? /No session file/ : failure === "wait" ? /wait failed/ : /send failed/);
+        assert.deepEqual(f.events, failure === "session" ? ["defaults"] : failure === "wait" ? ["defaults", "artifact-dir", "paths", "session-dir", "backend", "create", "wait"] : ["defaults", "artifact-dir", "paths", "session-dir", "backend", "create", "wait", "send"]);
+        assert.equal(existsSync(f.artifacts), failure === "dispatch");
+      } finally { f.cleanup(); }
+    }
+  });
+});
 
 // --- Helpers ---
 

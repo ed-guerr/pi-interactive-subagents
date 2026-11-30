@@ -1,16 +1,540 @@
 import { describe, it, before, after, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, appendFileSync, readFileSync, mkdirSync, rmSync, existsSync, readdirSync } from "node:fs";
+import { mkdtempSync, writeFileSync, appendFileSync, readFileSync, mkdirSync, rmSync, existsSync, readdirSync, symlinkSync, chmodSync, realpathSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { visibleWidth } from "@mariozechner/pi-tui";
 import * as subagentsModule from "../pi-extension/subagents/index.ts";
 import { watchSubagent } from "../pi-extension/subagents/runtime.ts";
 import { createLiveSubagentRuntime } from "../pi-extension/subagents/live-runtime.ts";
 import { launchSubagent } from "../pi-extension/subagents/launch.ts";
 import { resumeSubagent as resume } from "../pi-extension/subagents/resume.ts";
+import { getAvailableBackends } from "./integration/harness.ts";
+import { EventMailbox, createTestHost, createFrozenTestHost } from "./integration/host.ts";
+import { validateIntegrationConfig } from "./integration/config.ts";
+import { prepareProbe, readProbe, classifyProbeRecord, ProbeLaunchGate, sessionFingerprint } from "./integration/probe.ts";
+import { assertCompletion, assertQuestion, assertRestrictedResume, assertActiveTools } from "./integration/scenarios.ts";
+import { surfaceScenario } from "./integration/surface-scenarios.ts";
+import { runOwnedDriver } from "./integration/driver-controller.ts";
+import { invokeStarted, waitForSession, completionScenario, questionScenario, restrictedResumeScenario } from "./integration/scenario-runner.ts";
+
+describe("integration component A", () => {
+  const event = (name: string, sessionId: string, content: string) => ({ customType: "subagent_result", details: { name, sessionId, task: `task-${sessionId}` }, content });
+  it("buffers early events and correlates duplicate names and sessions", async () => {
+    const box = new EventMailbox(4);
+    box.publish(event("A", "1", "first"));
+    box.publish(event("A", "1", "duplicate"));
+    await assert.rejects(box.waitFor({ customType: "subagent_result", name: "A", sessionId: "1" }, 100), /task/i);
+    const waiting = box.waitFor({ customType: "subagent_result", name: "B", sessionId: "2", task: "task-2" }, 1000);
+    box.publish(event("B", "2", "second"));
+    assert.equal((await waiting).content, "second");
+    assert.equal((await box.waitFor({ customType: "subagent_result", name: "A", sessionId: "1", task: "task-1" }, 100)).content, "first");
+    box.close();
+  });
+  it("fails closed on overflow and closure", async () => {
+    const box = new EventMailbox(1);
+    box.publish(event("A", "1", "one"));
+    assert.throws(() => box.publish(event("A", "1", "two")), /overflow/i);
+    await assert.rejects(box.waitFor({ customType: "subagent_result", name: "A", sessionId: "1", task: "task-1" }, 100), /overflow/i);
+    const other = new EventMailbox(1);
+    const pending = other.waitFor({ customType: "subagent_result", name: "A", sessionId: "1", task: "task-1" }, 1000);
+    other.close();
+    await assert.rejects(pending, /closed/i);
+  });
+  it("bounds deadlines, rejects invalid timeouts and removes abort listeners", async () => {
+    const box = new EventMailbox(2);
+    const match = { customType: "subagent_result", name: "A", sessionId: "1", task: "task-1" };
+    await assert.rejects(box.waitFor(match, Infinity), /timeout/i);
+    const controller = new AbortController();
+    let listeners = 0;
+    const add = controller.signal.addEventListener.bind(controller.signal);
+    const remove = controller.signal.removeEventListener.bind(controller.signal);
+    controller.signal.addEventListener = ((...args: any[]) => { listeners++; return add(...args); }) as any;
+    controller.signal.removeEventListener = ((...args: any[]) => { listeners--; return remove(...args); }) as any;
+    const cancelled = box.waitFor(match, 1000, controller.signal);
+    controller.abort();
+    await assert.rejects(cancelled, /abort/i);
+    assert.equal(listeners, 0);
+    await assert.rejects(box.waitFor(match, 5, controller.signal), /abort/i);
+    const timeoutController = new AbortController();
+    let timeoutListeners = 0;
+    const addTimeout = timeoutController.signal.addEventListener.bind(timeoutController.signal);
+    const removeTimeout = timeoutController.signal.removeEventListener.bind(timeoutController.signal);
+    timeoutController.signal.addEventListener = ((...args: any[]) => { timeoutListeners++; return addTimeout(...args); }) as any;
+    timeoutController.signal.removeEventListener = ((...args: any[]) => { timeoutListeners--; return removeTimeout(...args); }) as any;
+    await assert.rejects(box.waitFor(match, 5, timeoutController.signal), /timeout/i);
+    assert.equal(timeoutListeners, 0);
+    const ready = box.waitFor(match, 1000, timeoutController.signal);
+    box.publish(event("A", "1", "ok"));
+    assert.equal((await ready).content, "ok");
+    assert.equal(timeoutListeners, 0);
+    box.close();
+  });
+  it("routes registered status and denies mutating tools by default", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "host-fixture-"));
+    const previous = process.env.PI_SUBAGENT;
+    try {
+      delete process.env.PI_SUBAGENT;
+      const host = await createTestHost({ fixtureDir: dir, sessionId: "host-parent", initializer: subagentsModule.default });
+      assert.ok(host.toolNames().includes("subagent_status"));
+      const result = await host.invoke("subagent_status", { name: "unknown" });
+      assert.equal(result.details.trackingState, "not-tracked");
+      const records = (subagentsModule.__test__ as any).runningSubagents as Map<string, any>;
+      records.set("host-test", { id: "host-test", name: "owned", parentSessionId: "host-parent", surface: "%fixture" });
+      try {
+        assert.equal((await host.invoke("subagent_status", { name: "owned" })).details.records[0].trackingState, "tracked");
+      } finally { records.delete("host-test"); }
+      assert.equal(JSON.parse(readFileSync(host.sessionFile, "utf8")).id, "host-parent");
+      await assert.rejects(host.invoke("subagent", { agent: "example", task: "test" }), /guard/i);
+      await assert.rejects(host.invoke("subagent_message", { name: "example", message: "test" }), /guard/i);
+      host.close();
+    } finally { restoreEnvVar("PI_SUBAGENT", previous); rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
+describe("integration component B", () => {
+  function fixture() {
+    const root = mkdtempSync(join(tmpdir(), "integration-config-"));
+    const source = join(root, "source"), profile = join(root, "profile"), artifacts = join(root, "artifacts"), fixtures = join(root, "fixtures");
+    for (const dir of [source, profile, artifacts, fixtures, join(source, "pi-extension", "subagents")]) mkdirSync(dir, { recursive: true });
+    const entry = join(source, "pi-extension", "subagents", "index.ts");
+    writeFileSync(entry, `globalThis.__integrationFixtureImported = true; export function registerToolExtension(name,path) { globalThis.__integrationToolRegistration = { name, path }; } export default function(api) { api.registerTool({name:'subagent',execute: async () => { throw new Error('must not execute'); }}); api.on('session_start', (_e, ctx) => { api.registerTool({name:'subagent_status', execute: async () => ({details: {source: 'frozen', session: ctx.sessionManager.getSessionId()}})}); }); }`);
+    const cli = join(root, "fake-cli"); writeFileSync(cli, "fixture binary"); chmodSync(cli, 0o700);
+    const hash = (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex");
+    const manifest = join(root, "source.json");
+    writeFileSync(manifest, JSON.stringify({ version: 1, revision: "fixture-revision", files: { "pi-extension/subagents/index.ts": hash(entry) } }));
+    const context = join(root, "context.json");
+    writeFileSync(context, JSON.stringify({ version: 1, backend: "rex", runId: "run-a", anchors: { REX_BLOCK: "owned-block" } }));
+    const config = { version: 1, backend: "rex", runId: "run-a", cli: { path: cli, sha256: hash(cli) }, model: "fixture/model", profile, source: { root: source, revision: "fixture-revision", manifest }, artifactDir: artifacts, fixtureDir: fixtures, contextManifest: context };
+    return { root, entry, cli, manifest, context, config, env: { REX_BLOCK: "owned-block" } };
+  }
+  it("ignores ambient contexts when unconfigured and rejects malformed configuration", () => {
+    assert.equal(validateIntegrationConfig(undefined, { REX_BLOCK: "ambient", TMUX: "ambient" }), null);
+    assert.throws(() => validateIntegrationConfig({}, {}), /version/i);
+    const f = fixture();
+    try {
+      assert.ok(validateIntegrationConfig(f.config, f.env));
+      const configPath = join(f.root, "integration.json"); writeFileSync(configPath, JSON.stringify(f.config));
+      assert.throws(() => getAvailableBackends({ ...f.env, PI_INTEGRATION_CONFIG: configPath }), /adapter/i);
+      assert.throws(() => getAvailableBackends({ PI_INTEGRATION_CONFIG: "relative.json" }), /absolute/i);
+      assert.throws(() => validateIntegrationConfig({ ...f.config, model: "" }, f.env), /model/i);
+      assert.throws(() => validateIntegrationConfig({ ...f.config, profile: join(f.root, "missing") }, f.env), /profile/i);
+      assert.throws(() => validateIntegrationConfig({ ...f.config, backend: "invalid" }, f.env), /backend/i);
+      assert.throws(() => validateIntegrationConfig(f.config, { REX_BLOCK: "other" }), /anchor/i);
+      assert.throws(() => validateIntegrationConfig({ ...f.config, artifactDir: f.config.profile }, f.env), /isolated/i);
+      writeFileSync(f.context, JSON.stringify({ version: 1, backend: "rex", runId: "another", anchors: { REX_BLOCK: "owned-block" } }));
+      assert.throws(() => validateIntegrationConfig(f.config, f.env), /context.*mismatch/i);
+      writeFileSync(f.context, JSON.stringify({ version: 1, backend: "rex", runId: "run-a", anchors: { REX_BLOCK: "owned-block" } }));
+      writeFileSync(f.cli, "changed");
+      assert.throws(() => validateIntegrationConfig(f.config, f.env), /cli.*hash/i);
+    } finally { rmSync(f.root, { recursive: true, force: true }); }
+  });
+  it("rejects source drift, uncovered files, traversal and symlink escapes", () => {
+    const f = fixture();
+    try {
+      const original = readFileSync(f.manifest, "utf8");
+      const originalEntry = readFileSync(f.entry, "utf8");
+      writeFileSync(f.entry, "changed");
+      assert.throws(() => validateIntegrationConfig(f.config, f.env), /source.*hash/i);
+      writeFileSync(f.entry, originalEntry);
+      const manifest = JSON.parse(original); manifest.files["../escape"] = "0".repeat(64);
+      writeFileSync(f.manifest, JSON.stringify(manifest));
+      assert.throws(() => validateIntegrationConfig(f.config, f.env), /path/i);
+      writeFileSync(f.manifest, original);
+      writeFileSync(join(f.config.source.root, "pi-extension/subagents/extra.ts"), "extra");
+      assert.throws(() => validateIntegrationConfig(f.config, f.env), /uncovered/i);
+      rmSync(join(f.config.source.root, "pi-extension/subagents/extra.ts"));
+      symlinkSync(f.cli, join(f.config.source.root, "pi-extension/subagents/link"));
+      assert.throws(() => validateIntegrationConfig(f.config, f.env), /symlink/i);
+    } finally { rmSync(f.root, { recursive: true, force: true }); }
+  });
+  it("loads frozen module only after validation and starts registered session", async () => {
+    const f = fixture();
+    try {
+      delete (globalThis as any).__integrationFixtureImported;
+      await assert.rejects(createFrozenTestHost({ ...f.config, model: "" }, f.env), /model/i);
+      assert.equal((globalThis as any).__integrationFixtureImported, undefined);
+      assert.equal(existsSync(join(f.config.fixtureDir, "parent.jsonl")), false);
+      const host = await createFrozenTestHost(f.config, f.env);
+      assert.equal((globalThis as any).__integrationFixtureImported, true);
+      assert.equal((await host.invoke("subagent_status", {})).details.source, "frozen");
+      assert.equal((await host.invoke("subagent_status", {})).details.session, "run-a");
+      await assert.rejects(host.invoke("subagent", {}), /attestation adapter/i);
+      appendFileSync(f.entry, "\n// changed\n");
+      await assert.rejects(host.invoke("subagent", {}), /source.*hash/i);
+      host.close();
+    } finally { delete (globalThis as any).__integrationFixtureImported; rmSync(f.root, { recursive: true, force: true }); }
+  });
+  it("registers only a manifest-pinned fixture extension on the frozen module", async () => {
+    const f = fixture();
+    try {
+      mkdirSync(join(f.config.source.root, "fixture"));
+      const member = "fixture/active.ts", path = join(f.config.source.root, member);
+      writeFileSync(path, "export default function() {}\n");
+      const manifest = JSON.parse(readFileSync(f.manifest, "utf8"));
+      manifest.files[member] = createHash("sha256").update(readFileSync(path)).digest("hex");
+      writeFileSync(f.manifest, JSON.stringify(manifest));
+      const host = await createFrozenTestHost(f.config, f.env, undefined, member);
+      assert.deepEqual((globalThis as any).__integrationToolRegistration, { name: "integration_active_tools", path: realpathSync(path) });
+      host.close();
+    } finally { delete (globalThis as any).__integrationToolRegistration; delete (globalThis as any).__integrationFixtureImported; rmSync(f.root, { recursive: true, force: true }); }
+  });
+  it("captures startup messages, records overflow and blocks later mutation", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "host-fault-")); let emit: any; let executions = 0;
+    try {
+      const host = await createTestHost({ fixtureDir: dir, sessionId: "parent", mailboxCapacity: 1, validateMutation: () => true, initializer(api: any) {
+        emit = (n: number) => api.sendMessage({ customType: "subagent_result", details: { name: "a", sessionId: "s" }, content: String(n) });
+        api.on("session_start", () => emit(1));
+        api.registerTool({ name: "subagent", execute: async () => { executions++; } });
+      } });
+      emit(2);
+      assert.match(host.fault()!.message, /overflow/i);
+      await assert.rejects(host.invoke("subagent", {}), /overflow/i);
+      host.close(); emit(3);
+      assert.equal(executions, 0);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("records a late callback after close without throwing into it", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "host-late-")); let send: any;
+    try {
+      const host = await createTestHost({ fixtureDir: dir, sessionId: "parent", initializer(api: any) { send = api.sendUserMessage; } });
+      host.close();
+      assert.doesNotThrow(() => send("late"));
+      assert.match(host.fault()!.message, /capture failed/i);
+      await assert.rejects(host.invoke("subagent", {}), /capture failed/i);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("does not execute after close while an asynchronous guard is pending", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "host-guard-")); let allow!: (value: boolean) => void; let executions = 0;
+    try {
+      const host = await createTestHost({ fixtureDir: dir, sessionId: "parent", validateMutation: () => new Promise<boolean>(resolve => { allow = resolve; }), initializer(api: any) { api.registerTool({ name: "subagent", execute: async () => { executions++; } }); } });
+      const result = host.invoke("subagent", {}); host.close(); allow(true);
+      await assert.rejects(result, /closed/i); assert.equal(executions, 0);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
+describe("integration component C", () => {
+  function fixture(cliSource: string) {
+    const root = mkdtempSync(join(tmpdir(), "direct-probe-"));
+    const artifactDir = join(root, "artifacts"), privateBin = join(root, "bin"), profile = join(root, "profile");
+    mkdirSync(artifactDir, { mode: 0o700 }); mkdirSync(privateBin, { mode: 0o700 }); mkdirSync(profile);
+    const cli = join(root, "fixture-cli"); writeFileSync(cli, cliSource); chmodSync(cli, 0o700);
+    const sha256 = createHash("sha256").update(readFileSync(cli)).digest("hex");
+    const probe = prepareProbe({ artifactDir, privateBin, runId: "run-a", nodePath: process.execPath, cliPath: cli, cliSha256: sha256, profile, model: "fixture/model" });
+    const identity = { attemptId: "attempt-a", name: "test-agent", sessionPath: join(root, "session.jsonl") };
+    return { root, cli, profile, probe, identity };
+  }
+  function launch(f: ReturnType<typeof fixture>, identity = f.identity, model = "fixture/model", profile = f.profile, extraEnv: Record<string, string> = {}) {
+    return new Promise<{ code: number | null; signal: string | null }>((resolve, reject) => {
+      const child = spawn(f.probe.shimPath, ["--model", model, "fixture-secret-prompt"], { stdio: "ignore", env: { PI_SUBAGENT_ID: identity.attemptId, PI_SUBAGENT_NAME: identity.name, PI_SUBAGENT_SESSION: identity.sessionPath, PI_CODING_AGENT_DIR: profile, FIXTURE_SECRET: "fixture-secret-env", ...extraEnv } });
+      child.once("error", reject);
+      child.once("exit", (code, signal) => resolve({ code, signal }));
+    });
+  }
+  it("records only the direct child's actual exit for zero and nonzero", { timeout: 5000 }, async () => {
+    const f = fixture(`#!${process.execPath}\nprocess.exit(0);\n`);
+    try {
+      const gate = new ProbeLaunchGate(); gate.reserve("subagent", f.identity.name, "first-task");
+      assert.equal((await launch(f)).code, 0);
+      gate.bindReceipt({ details: { status: "started", id: f.identity.attemptId, name: f.identity.name, sessionFile: f.identity.sessionPath } });
+      const record = gate.reconcile(f.probe);
+      assert.equal(record.phase, "exit-observed"); assert.equal(record.exitCode, 0);
+      assert.doesNotMatch(readFileSync(join(f.probe.runDir, `${f.identity.attemptId}.json`), "utf8"), /fixture-secret|session\.jsonl/);
+      const next = { ...f.identity, attemptId: "attempt-b" };
+      gate.reserve("subagent_message", next.name, "second-task");
+      assert.equal((await launch(f, next)).code, 0);
+      gate.bindReceipt({ details: { status: "started", id: next.attemptId, name: next.name, sessionFile: next.sessionPath } });
+      assert.equal(gate.reconcile(f.probe).exitCode, 0);
+    } finally { rmSync(f.root, { recursive: true, force: true }); }
+    const g = fixture(`#!${process.execPath}\nprocess.exit(23);\n`);
+    try { assert.equal((await launch(g)).code, 23); assert.equal(readProbe(g.probe, g.identity).exitCode, 23); }
+    finally { rmSync(g.root, { recursive: true, force: true }); }
+  });
+  it("preserves spawn failure and blocks another launch or duplicate attempt", { timeout: 5000 }, async () => {
+    const f = fixture("#!/nonexistent/probe-interpreter\n");
+    try {
+      assert.notEqual((await launch(f)).code, 0);
+      assert.equal(readProbe(f.probe, f.identity).phase, "spawn-error");
+      assert.notEqual((await launch(f)).code, 0);
+      assert.notEqual((await launch(f, { ...f.identity, attemptId: "attempt-b" })).code, 0);
+      assert.equal(readProbe(f.probe, f.identity).phase, "spawn-error");
+    } finally { rmSync(f.root, { recursive: true, force: true }); }
+  });
+  it("rejects duplicate completed attempts and a mismatched profile", { timeout: 5000 }, async () => {
+    const f = fixture(`#!${process.execPath}\nprocess.exit(0);\n`);
+    try {
+      assert.equal((await launch(f)).code, 0);
+      assert.notEqual((await launch(f)).code, 0);
+      assert.equal(readProbe(f.probe, f.identity).exitCode, 0);
+    } finally { rmSync(f.root, { recursive: true, force: true }); }
+    const g = fixture(`#!${process.execPath}\nprocess.exit(0);\n`);
+    try {
+      assert.notEqual((await launch(g, g.identity, "fixture/model", g.root)).code, 0);
+      assert.equal(readProbe(g.probe, g.identity).errorCode, "PROFILE_MISMATCH");
+    } finally { rmSync(g.root, { recursive: true, force: true }); }
+  });
+  it("rejects CLI drift before spawning and retains the failed attempt", { timeout: 5000 }, async () => {
+    const f = fixture(`#!${process.execPath}\nprocess.exit(0);\n`);
+    try {
+      writeFileSync(f.cli, `#!${process.execPath}\nprocess.exit(11);\n`);
+      assert.notEqual((await launch(f)).code, 0);
+      assert.equal(readProbe(f.probe, f.identity).errorCode, "CLI_MISMATCH");
+      assert.notEqual((await launch(f, { ...f.identity, attemptId: "next" })).code, 0);
+    } finally { rmSync(f.root, { recursive: true, force: true }); }
+  });
+  it("records a real signalled child exit, not a signal request", { timeout: 5000 }, async () => {
+    const f = fixture(`#!${process.execPath}\nprocess.kill(process.pid, 'SIGTERM');\n`);
+    try {
+      assert.equal((await launch(f)).code, 128);
+      const record = readProbe(f.probe, f.identity);
+      assert.equal(record.phase, "exit-observed"); assert.equal(record.exitCode, null); assert.equal(record.signal, "SIGTERM");
+    } finally { rmSync(f.root, { recursive: true, force: true }); }
+  });
+  it("blocks retries when pre-delivery evidence is absent or malformed", () => {
+    const f = fixture(`#!${process.execPath}\nprocess.exit(0);\n`);
+    try {
+      const gate = new ProbeLaunchGate(); gate.reserve("subagent", f.identity.name, "first-task");
+      gate.bindReceipt({ details: { status: "started", id: f.identity.attemptId, name: f.identity.name, sessionFile: f.identity.sessionPath } });
+      assert.throws(() => gate.reconcile(f.probe), /uncertain/i);
+      assert.throws(() => gate.reserve("subagent", "other", "task"), /blocked/i);
+      writeFileSync(join(f.probe.runDir, `${f.identity.attemptId}.json`), "{invalid");
+      assert.throws(() => readProbe(f.probe, f.identity), /malformed/i);
+    } finally { rmSync(f.root, { recursive: true, force: true }); }
+  });
+  it("blocks invalid or ambiguous receipts and thrown delivery permanently", () => {
+    for (const receipt of [{}, { details: { status: "started", id: "id", name: "wrong", sessionFile: "/tmp/x" } }, { details: { status: "failed", id: "id", name: "child", sessionFile: "/tmp/x" } }]) {
+      const gate = new ProbeLaunchGate(); gate.reserve("subagent", "child", "task");
+      assert.throws(() => gate.bindReceipt(receipt), /receipt/i);
+      assert.throws(() => gate.reserve("subagent", "child", "task"), /blocked/i);
+    }
+    const gate = new ProbeLaunchGate(); gate.reserve("subagent", "child", "task"); gate.deliveryFailed();
+    assert.throws(() => gate.reserve("subagent", "child", "task"), /blocked/i);
+  });
+  it("retains foreign replacement lock and refuses reconciliation", { timeout: 5000 }, async () => {
+    const f = fixture(`#!${process.execPath}\nrequire('node:fs').writeFileSync(process.env.TEST_LOCK, 'foreign');\n`);
+    try {
+      const gate = new ProbeLaunchGate(); gate.reserve("subagent", f.identity.name, "task");
+      assert.equal((await launch(f, f.identity, "fixture/model", f.profile, { TEST_LOCK: join(f.probe.runDir, "active.lock") })).code, 125);
+      gate.bindReceipt({ details: { status: "started", id: f.identity.attemptId, name: f.identity.name, sessionFile: f.identity.sessionPath } });
+      assert.equal(readProbe(f.probe, f.identity).phase, "exit-observed");
+      assert.throws(() => gate.reconcile(f.probe), /uncertain/i);
+      assert.equal(readFileSync(join(f.probe.runDir, "active.lock"), "utf8"), "foreign");
+    } finally { rmSync(f.root, { recursive: true, force: true }); }
+  });
+  it("rejects mismatches and never infers exit from close or signal request", { timeout: 5000 }, async () => {
+    const f = fixture(`#!${process.execPath}\nprocess.exit(0);\n`);
+    try {
+      assert.notEqual((await launch(f, f.identity, "wrong/model")).code, 0);
+      assert.equal(readProbe(f.probe, f.identity).phase, "spawn-error");
+      assert.throws(() => readProbe(f.probe, { ...f.identity, name: "other" }), /identity/i);
+      assert.throws(() => classifyProbeRecord({ phase: "close", exitCode: 0 }), /record/i);
+      assert.throws(() => classifyProbeRecord({ phase: "signal-request", exitCode: 0 }), /record/i);
+      const actual = readProbe(f.probe, f.identity);
+      const pending = { ...actual, phase: "unknown" }; delete pending.errorCode;
+      assert.equal(classifyProbeRecord(pending).phase, "unknown");
+      assert.throws(() => classifyProbeRecord({ ...pending, exitCode: 0 }), /record/i);
+    } finally { rmSync(f.root, { recursive: true, force: true }); }
+  });
+});
+
+describe("integration component D assertions", () => {
+  function evidence() {
+    const receipt = { details: { status: "started", id: "attempt-a", name: "child", sessionFile: "/fixture/child.jsonl" } };
+    const entries = [
+      { type: "session", id: "session-a" },
+      { type: "message", message: { role: "user", content: [{ type: "text", text: "task NOT_FINAL" }] } },
+      { type: "message", message: { role: "assistant", content: [{ type: "text", text: "FINAL_ABC" }], stopReason: "stop" } },
+    ];
+    const result = { customType: "subagent_result", details: { name: "child", task: "fixture-task", sessionId: "session-a", sessionFile: "/fixture/child.jsonl", exitCode: 0 }, content: "FINAL_ABC" };
+    const probe = { version: 1, runId: "run-a", attemptId: "attempt-a", name: "child", sessionSha256: sessionFingerprint("/fixture/child.jsonl"), cliSha256: "a".repeat(64), wrapperPid: 1, rootPid: 2, phase: "exit-observed", exitCode: 0, signal: null };
+    return { receipt, entries, result, probe, marker: "FINAL_ABC", name: "child", task: "fixture-task", runId: "run-a", cliSha256: "a".repeat(64) };
+  }
+  it("blocks on timed-out tool delivery and distinguishes corrupt session records", async () => {
+    const gate = new ProbeLaunchGate();
+    let calls = 0;
+    const host = { invoke: async () => { calls++; return await new Promise<any>(() => {}); }, mailbox: { waitFor: async () => ({}) }, fault: () => undefined };
+    await assert.rejects(invokeStarted(host, gate, "subagent", { name: "child" }, 5), /task.*required/i);
+    assert.equal(calls, 0);
+    await assert.rejects(invokeStarted(host, gate, "subagent", { name: "child", task: "fixture-task" }, 5), /uncertain/i);
+    assert.throws(() => gate.reserve("subagent", "child", "task"), /blocked/i);
+    const dir = mkdtempSync(join(tmpdir(), "session-wait-"));
+    try {
+      const path = join(dir, "child.jsonl");
+      writeFileSync(path, "{broken}\n");
+      await assert.rejects(waitForSession(path, 100), /malformed/i);
+      writeFileSync(path, JSON.stringify({ type: "session", id: "session-a" }) + "\n");
+      assert.equal((await waitForSession(path, 100))[0].id, "session-a");
+      await assert.rejects(waitForSession(join(dir, "missing"), 5), /deadline/i);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("requires started receipt, final assistant text, matching result and actual root exit", () => {
+    const e = evidence(); assert.doesNotThrow(() => assertCompletion(e));
+    assert.throws(() => assertCompletion({ ...e, marker: "NOT_FINAL" }), /assistant/i);
+    assert.throws(() => assertCompletion({ ...e, receipt: { details: { ...e.receipt.details, status: "failed" } } }), /receipt/i);
+    assert.throws(() => assertCompletion({ ...e, result: { ...e.result, details: { ...e.result.details, sessionId: "other" } } }), /result/i);
+    assert.throws(() => assertCompletion({ ...e, result: { ...e.result, details: { ...e.result.details, task: "other-attempt" } } }), /result/i);
+    assert.throws(() => assertCompletion({ ...e, probe: { ...e.probe, exitCode: 1 } }), /probe/i);
+    assert.throws(() => assertCompletion({ ...e, probe: { ...e.probe, phase: "unknown", exitCode: undefined, signal: undefined } }), /probe/i);
+  });
+  it("requires exact correlated question and separately persisted reply", () => {
+    const e = evidence();
+    const question = { customType: "subagent_question", details: { name: "child", sessionId: "session-a", question: "QUESTION_ABC" } };
+    const entries = [e.entries[0], { type: "message", message: { role: "assistant", content: [{ type: "toolCall", name: "ask_question", arguments: { question: "QUESTION_ABC" } }] } }, { type: "message", message: { role: "user", content: [{ type: "text", text: "REPLY_ABC" }] } }, { type: "message", message: { role: "assistant", content: [{ type: "text", text: "FINAL_ABC REPLY_ABC" }], stopReason: "stop" } }];
+    const result = { ...e.result, content: "FINAL_ABC REPLY_ABC" };
+    assert.doesNotThrow(() => assertQuestion({ ...e, entries, result, marker: "FINAL_ABC REPLY_ABC", question, questionText: "QUESTION_ABC", reply: "REPLY_ABC" }));
+    assert.throws(() => assertQuestion({ ...e, entries, question: { ...question, details: { ...question.details, name: "other" } }, questionText: "QUESTION_ABC", reply: "REPLY_ABC" }), /question/i);
+    assert.throws(() => assertQuestion({ ...e, entries: e.entries, question, questionText: "QUESTION_ABC", reply: "REPLY_ABC" }), /transcript/i);
+  });
+  it("requires retained permissions and fresh-session-bound resume summary", () => {
+    const e = evidence();
+    const old = { type: "message", message: { role: "assistant", content: [{ type: "text", text: "OLD_MARKER" }] } };
+    const entries = [e.entries[0], old, e.entries[2]];
+    const input = { ...e, entries, boundary: 2, oldMarker: "OLD_MARKER", previousAttemptId: "attempt-old", previousSessionFile: "/fixture/child.jsonl", beforeAllowlist: "read,bash", afterAllowlist: "read,bash" };
+    assert.doesNotThrow(() => assertRestrictedResume(input));
+    assert.throws(() => assertRestrictedResume({ ...input, afterAllowlist: "read,bash,write" }), /allowlist/i);
+    assert.throws(() => assertRestrictedResume({ ...input, marker: "OLD_MARKER" }), /assistant|new/i);
+    assert.throws(() => assertRestrictedResume({ ...input, result: { ...e.result, content: "OLD_MARKER FINAL_ABC" } }), /old/i);
+  });
+});
+
+describe("integration final foundations", () => {
+  it("orchestrates registered host completion, question and restricted resume using owned fixture evidence", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "orchestration-fixture-"));
+    try {
+      for (const kind of ["completion", "question", "resume", "reuse"]) {
+        const root = join(dir, kind); mkdirSync(root); const parent = join(root, "parent"); mkdirSync(parent);
+        const runDir = join(root, "probe"); mkdirSync(runDir);
+        const probe = { runDir, shimPath: "/fixture/pi", runId: "run-a", cliSha256: "a".repeat(64) };
+        const childPath = join(root, "child.jsonl");
+        let api: any, count = 0, entries: any[] = [], task = "";
+        let oldResult: any;
+        const active = () => [
+          { type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: `tool-${count}`, name: "integration_active_tools" }] } },
+          { type: "message", message: { role: "toolResult", toolCallId: `tool-${count}`, toolName: "integration_active_tools", content: [{ type: "text", text: '["integration_active_tools","read"]' }] } },
+        ];
+        const flush = () => writeFileSync(childPath, entries.map(e => JSON.stringify(e)).join("\n") + "\n");
+        const finish = (marker: string) => {
+          entries.push({ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: marker }] } }); flush();
+          const id = `attempt-${count}`;
+          writeFileSync(join(runDir, `${id}.json`), JSON.stringify({ version: 1, runId: "run-a", attemptId: id, name: "child", sessionSha256: sessionFingerprint(childPath), cliSha256: probe.cliSha256, wrapperPid: 1, rootPid: 2, phase: "exit-observed", exitCode: 0, signal: null }));
+          const result = { customType: "subagent_result", details: { name: "child", task, sessionId: "session-a", sessionFile: childPath, exitCode: 0 }, content: marker };
+          if (kind === "resume" && count === 1) { oldResult = { ...result, content: "OLD_MARKER NEW_MARKER" }; api.sendMessage(oldResult); api.sendMessage(oldResult); }
+          else api.sendMessage(result);
+        };
+        const receipt = () => ({ details: { status: "started", name: "child", id: `attempt-${count}`, sessionFile: childPath } });
+        const host = await createTestHost({ fixtureDir: parent, sessionId: "parent", validateMutation: () => true, initializer(pi: any) {
+          api = pi;
+          pi.registerTool({ name: "subagent", async execute(_id: string, params: any) {
+            task = params.task; count++; entries = [{ type: "session", id: "session-a" }];
+            writeFileSync(`${childPath}.loadout.json`, JSON.stringify({ toolAllowlist: "read,integration_active_tools" }));
+            if (kind === "resume" || kind === "reuse") entries.push(...active());
+            if (kind === "question") {
+              entries.push({ type: "message", message: { role: "assistant", content: [{ type: "toolCall", name: "ask_question", arguments: { question: "QUESTION" } }] } }); flush();
+              pi.sendMessage({ customType: "subagent_question", details: { name: "child", sessionId: "session-a", question: "QUESTION" } });
+            } else finish(kind === "resume" || kind === "reuse" ? "OLD_MARKER" : "FINAL_MARKER");
+            return receipt();
+          } });
+          pi.registerTool({ name: "subagent_message", async execute(_id: string, params: any) {
+            if (kind === "question") { entries.push({ type: "message", message: { role: "user", content: [{ type: "text", text: params.message }] } }); finish("FINAL_REPLY"); return { details: { status: "steered", name: "child", id: `attempt-${count}` } }; }
+            if (kind === "resume") pi.sendMessage(oldResult);
+            task = params.message; count++; entries.push(...active()); finish("NEW_MARKER"); return receipt();
+          } });
+        } });
+        const ctx = { host, gate: new ProbeLaunchGate(), probe, timeout: 1000 };
+        const params = { name: "child", agent: "fixture", task: kind === "reuse" ? "same-task" : kind };
+        if (kind === "completion") await completionScenario(ctx, params, "FINAL_MARKER");
+        else if (kind === "question") {
+          const answer = await questionScenario(ctx, params, "QUESTION", "REPLY", "FINAL_REPLY");
+          assert.equal(answer.result.details.task, "question");
+        }
+        else if (kind === "resume") {
+          const output = await restrictedResumeScenario(ctx, params, "resume-followup", "OLD_MARKER", "NEW_MARKER", ["read", "integration_active_tools"]);
+          assert.equal(output.resumed.result.details.task, "resume-followup");
+          assert.equal(output.resumed.result.content, "NEW_MARKER");
+        } else {
+          await assert.rejects(restrictedResumeScenario(ctx, params, "same-task", "OLD_MARKER", "NEW_MARKER", ["read", "integration_active_tools"]), /restricted resume scenario failed/i);
+          assert.equal(count, 1, "indistinguishable attempt must fail before resume delivery");
+        }
+        host.close();
+      }
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("requires correlated runtime tool results rather than sidecar claims", () => {
+    const entries = [
+      { type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "call-a", name: "integration_active_tools" }] } },
+      { type: "message", message: { role: "toolResult", toolCallId: "call-a", toolName: "integration_active_tools", content: [{ type: "text", text: '["read","integration_active_tools"]' }] } },
+    ];
+    assert.doesNotThrow(() => assertActiveTools(entries, ["read", "integration_active_tools"]));
+    assert.throws(() => assertActiveTools(entries, ["read", "write", "integration_active_tools"]), /active tools/i);
+    assert.throws(() => assertActiveTools(entries.slice(1), ["read", "integration_active_tools"]), /correlated/i);
+  });
+  it("uses execution-generated output and own-window focus/layout, retaining surfaces on failure", async () => {
+    let sent = ""; let focus = "anchor"; let exitCode = 0; let state = "exited"; const commands: string[] = [];
+    const mux = { createSurface: () => "surface", createSurfaceSplit: () => "split", sendCommand: (s: string, command: string) => { sent = command; commands.push(`${s}:${command}`); }, readScreenAsync: async () => { const parts = [...sent.matchAll(/'([^']*)'/g)].map(x => x[1]); return `${parts[1]}${parts[2]}\n`; }, pollForExit: async () => ({ reason: "sentinel", exitCode: 0 }) };
+    const owner = { attest: async () => true, inspect: async () => ({ window: "window", anchor: "anchor", focus, sizes: ["anchor", "surface", "split"].map(pane => ({ pane, width: 10, height: 10 })) }), inspectProgram: async (surface: string) => ({ surface, state, exitCode }) };
+    const result = await surfaceScenario(mux, owner, 1000);
+    assert.ok(!commands.some(x => x.includes("__SUBAGENT_DONE_0__"))); assert.ok(result.marker.startsWith("SURFACE_"));
+    assert.ok(commands.some(x => x === "surface:exit")); assert.ok(commands.some(x => x === "split:exit"));
+    focus = "other"; await assert.rejects(surfaceScenario(mux, owner, 1000), /focus/i);
+    focus = "anchor"; exitCode = 1; await assert.rejects(surfaceScenario(mux, owner, 1000), /exit/i);
+    exitCode = 0; state = "running"; await assert.rejects(surfaceScenario(mux, owner, 10), /deadline|exit/i);
+    state = "unknown"; await assert.rejects(surfaceScenario(mux, owner, 1000), /unknown/i);
+    await assert.rejects(surfaceScenario(mux, { ...owner, inspectProgram: async () => ({ surface: "foreign", state: "exited", exitCode: 0 }) }, 1000), /identity/i);
+    let allocations = 0;
+    await assert.rejects(surfaceScenario({ ...mux, createSurface: () => { allocations++; return "surface"; } }, { ...owner, inspectProgram: undefined }, 1000), /inspectProgram/i);
+    assert.equal(allocations, 0);
+  });
+  it("external controller bounds a synchronous stall and reaps its owned driver", { timeout: 5000 }, async () => {
+    const dir = mkdtempSync(join(tmpdir(), "driver-controller-"));
+    try {
+      const runner = fileURLToPath(new URL("./integration/driver.mjs", import.meta.url));
+      for (const [name, body] of [["busy", "while(true) {}"], ["pending", "await new Promise(() => {})"]]) {
+        const fixture = join(dir, `${name}.mjs`), report = join(dir, `${name}.report`), controller = join(dir, `${name}.controller`);
+        writeFileSync(fixture, `export async function run() { ${body} }\n`);
+        const result = await runOwnedDriver({ nodePath: process.execPath, runnerPath: runner, modulePath: fixture, reportPath: report, controllerPath: controller, timeoutMs: 600, graceMs: 250 });
+        assert.equal(result.phase, "deadline");
+        assert.ok(result.exitObserved); assert.notEqual(result.signal, null);
+        assert.equal(JSON.parse(readFileSync(controller, "utf8")).phase, "deadline-exit-observed");
+        assert.equal(JSON.parse(readFileSync(report, "utf8")).phase, "starting");
+        await assert.rejects(runOwnedDriver({ nodePath: process.execPath, runnerPath: runner, modulePath: fixture, reportPath: report, controllerPath: controller, timeoutMs: 600, graceMs: 250 }), /EEXIST/);
+      }
+      const done = join(dir, "done-controller.mjs"), report = join(dir, "done-controller.report"), controller = join(dir, "done-controller.controller");
+      writeFileSync(done, "export async function run() {}\n");
+      const observed = await runOwnedDriver({ nodePath: process.execPath, runnerPath: runner, modulePath: done, reportPath: report, controllerPath: controller, timeoutMs: 1000, graceMs: 250 });
+      assert.equal(observed.phase, "exit-observed"); assert.equal(observed.reportStatus, "completed"); assert.equal(observed.exitCode, 0);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("isolated driver retains deadline and completion reports without claiming agent success", { timeout: 5000 }, async () => {
+    const dir = mkdtempSync(join(tmpdir(), "test-driver-"));
+    const driver = fileURLToPath(new URL("./integration/driver.mjs", import.meta.url));
+    const run = (fixture: string, report: string) => new Promise<number | null>((resolve, reject) => {
+      const child = spawn(process.execPath, [driver, fixture, report, "100"], { stdio: "ignore", env: {} });
+      child.once("error", reject); child.once("exit", code => resolve(code));
+    });
+    try {
+      const done = join(dir, "done.mjs"), pending = join(dir, "pending.mjs");
+      writeFileSync(done, "export async function run() {}\n"); writeFileSync(pending, "export async function run() { await new Promise(() => {}); }\n");
+      const report = join(dir, "done.json"), timeoutReport = join(dir, "timeout.json");
+      assert.equal(await run(done, report), 0); assert.equal(JSON.parse(readFileSync(report, "utf8")).phase, "completed");
+      assert.equal(await run(pending, timeoutReport), 124); assert.equal(JSON.parse(readFileSync(timeoutReport, "utf8")).phase, "deadline");
+      assert.equal(await run(done, report), 125); assert.equal(JSON.parse(readFileSync(report, "utf8")).phase, "completed");
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
+describe("integration prerequisite gate", () => {
+  it("does not infer a backend from ambient terminal context", () => {
+    assert.deepEqual(getAvailableBackends({ TMUX: "ambient", REX_BLOCK: "ambient" }), []);
+  });
+
+  it("rejects explicit configuration until the owned-context adapter exists", () => {
+    assert.throws(() => getAvailableBackends({ PI_TEST_BACKEND: "rex" }), /adapter/i);
+  });
+});
 
 import {
   getLeafId,

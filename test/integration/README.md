@@ -1,0 +1,141 @@
+# Integration foundations (not ready for live execution)
+
+The legacy integration suites have been removed. The live entry files remain
+explicit skips until a separate adapter wires the scenario APIs below. An unconfigured run skips; explicit configuration uses the
+absolute JSON path in `PI_INTEGRATION_CONFIG`, validates it, and then errors
+because the separate adapter is missing. Invalid configuration errors earlier. Do not bypass the gate: a separate
+reviewed owned-context adapter and preflight must create/attest disposable Rex or
+tmux contexts and prove the private shim and pinned executable are used inside
+server-created panes. Host PATH is not proof. No real Pi/backend/model coverage is
+claimed by these fixtures.
+
+## Static configuration API
+
+`validateIntegrationConfig(config, env)` accepts an explicitly supplied parsed
+JSON object and environment map; `undefined` means unconfigured even if ordinary
+terminal environment variables exist. It runs no executables and reads no profile
+contents. Version 1 shape (all paths absolute and already existing):
+
+```json
+{
+  "version": 1,
+  "backend": "rex",
+  "runId": "unique-run-id",
+  "cli": { "path": "/absolute/pinned/executable", "sha256": "64-lowercase-hex-digits" },
+  "model": "provider/exact-model",
+  "profile": "/absolute/operator-supplied-profile-directory",
+  "source": { "root": "/absolute/frozen-snapshot", "revision": "explicit-revision", "manifest": "/absolute/source-manifest.json" },
+  "artifactDir": "/absolute/isolated-artifact-directory",
+  "fixtureDir": "/absolute/isolated-fixture-directory",
+  "contextManifest": "/absolute/owned-context-manifest.json"
+}
+```
+
+The source manifest is `{ "version": 1, "revision": "...", "files":
+{ "pi-extension/subagents/index.ts": "<sha256>", ... } }`. It must hash every
+ordinary file recursively under `pi-extension/subagents`, plus any other source
+members the operator elects to pin. Paths are slash-separated relative paths;
+absolute, dot/traversing and symlink members are rejected. The root must be
+separate from the current checkout. Source, supplied profile, artifact and fixture
+directories must be pairwise non-overlapping, and artifact/fixture directories
+must be outside the active checkout. The CLI and manifests must not be inside
+the supplied profile. The CLI must be executable and match its hash. This does not authenticate revision provenance, freeze files,
+validate dependencies outside this source tree, or prevent TOCTOU mutation. The
+operator must independently freeze and protect the full dependency closure.
+
+Context manifest: `{ "version": 1, "backend": "rex", "runId": "...",
+"anchors": { "REX_BLOCK": "..." } }`. For tmux use `"backend": "tmux"`
+and exactly `"anchors": { "TMUX": "...", "TMUX_PANE": "..." }`.
+Anchors must match the explicit environment map. This is a static consistency
+check, not proof of context ownership or isolation. Do not include credentials or
+full environments in manifests. Supply a dedicated profile yourself; the harness
+must never copy credentials into it or delete it.
+
+## Host
+
+`createTestHost` accepts an explicit initializer and fixture directory, captures
+messages before awaiting `session_start`, and provides actual registered-tool
+invocation and bounded correlated mailbox waits. Backend-mutating calls are denied
+unless an explicit per-invocation guard returns true; a callback is not itself an
+attestation. `createFrozenTestHost(config, env, attestMutation?, fixtureToolMember?)`
+validates first, then imports the snapshot initializer. Mutations remain denied
+without the separate adapter's attestation callback; static validation runs both
+before and after that callback. Optional `fixtureToolMember` must be pinned in
+the source manifest and is registered as `integration_active_tools`. It does not start a Pi parent
+model or prove parent delivery. Message capture failures are recorded as host
+faults and block subsequent invocations. Closing the host does not emit production
+shutdown or dispose uncertain children. Preserve artifacts and stop when launch,
+exit, ownership, capture or cleanup is uncertain. A separate root-child probe,
+preflight, strong lifecycle suites and real-parent smoke remain necessary.
+
+## Direct-child probe (fixture evidence only)
+
+`prepareProbe` takes explicit, existing isolated artifact and private-bin
+directories, a safe run ID, absolute Node and CLI executables, CLI SHA-256,
+operator profile directory, and exact model. It writes a private `pi` shell
+shim which invokes `probe-runner.mjs` with that absolute Node path. It does not
+copy the profile or credentials. The runner requires token-safe (ASCII letters,
+numbers, `_`, `-`, `.`; at most 128 characters) `PI_SUBAGENT_ID` and
+`PI_SUBAGENT_NAME`, an absolute `PI_SUBAGENT_SESSION`, the exact resolved
+`PI_CODING_AGENT_DIR`, and exactly one matching `--model` argument. Unsupported
+names fail closed; they are not silently transformed. It checks the CLI hash
+again before spawning. Records contain a SHA-256 of the session path, not the
+path, arguments, prompts, or environment.
+
+The wrapper exclusively claims a run lock and attempt record before spawning,
+inherits the child's stdio, and records an exit code or signal only on the
+actual direct ChildProcess `exit` event. Spawn errors, unconfirmed exits and
+persistence failures retain the lock and artifacts. It neither forwards signals
+nor kills processes. Its observation does not prove descendant exit; an exit code
+is not an agent outcome. A failed duplicate attempt also leaves the run locked.
+`readProbe` validates structural and expected identities. `ProbeLaunchGate`
+reserves operation, child name and the exact task/follow-up **before command
+delivery**, binds a valid started receipt afterward, and reconciles only once
+actual root exit is observed and the owned lock is absent. Use one gate for the
+entire host lifetime: each same-name attempt must have a distinct nonempty task;
+reuse or unsupported/missing correlation is rejected before delivery. Initial and
+resumed `subagent_result` events are matched by exact name, session and
+`details.task` (the original task remains in effect through question steering).
+Early events remain buffered, including unmatched duplicates. This does not
+provide exactly-once effects or a durable cross-restart deduplication protocol. The shim records a random lock token and verifies
+its file identity and contents before unlinking; this is managed coordination,
+not OS isolation. Missing records, pending
+records or errors permanently block that in-memory gate. Preserve artifacts and
+remaining context on uncertainty; do not retry or manually remove the lock.
+
+This gate is not yet wired to an actual backend adapter or persisted across host
+restarts; a new host must not be used to bypass an unresolved run. The shim and
+runner themselves, Node, dependencies and filesystem need independent freezing
+and ownership controls. Hash checks have a TOCTOU window. A future preflight
+must prove the server-created pane actually resolves this private shim; a host
+PATH change is not sufficient.
+
+## Scenario and driver APIs
+
+`completionScenario`, `questionScenario`, and `restrictedResumeScenario` in
+`scenario-runner.ts` invoke registered host tools, correlate receipts and events,
+and reconcile direct-root evidence. Restricted resume requires unchanged sidecar
+allowlist and correlated `integration_active_tools` tool-call/result evidence in
+both attempts. The operator must include the test-only `active-tools-fixture.ts`
+in the frozen snapshot and hash it in the manifest; it is not a profile edit.
+`frozenSurfaceScenario` loads the pinned mux only after static validation and
+uses a supplied owner-attestation/inspection seam. It verifies generated output
+and owned-window focus and sizes, sends `exit` to both owned shell roots, and
+requires a separate `inspectProgram(surface)` observation with the exact surface,
+`state: "exited"` and `exitCode: 0`. A screen sentinel is not exit evidence.
+Running is polled only until the deadline; unknown, mismatched or nonzero evidence
+fails without closing surfaces. Adapter attestation and isolation are not
+implemented here.
+The unit tests exercise these APIs with fake hosts and muxes, not real backends.
+
+`driver.mjs <absolute-scenario-module> <absolute-report> <timeout-ms>` is an
+isolated Node driver: it creates an exclusive report and records only `starting`,
+`completed`, `failed`, or `deadline`, without shutdown or cleanup.
+`runOwnedDriver` in `driver-controller.ts` adds a wall deadline outside that
+driver. Before signalling its directly owned ChildProcess it persists deadline
+evidence, then uses bounded TERM/KILL escalation on that reference only. It
+retains the driver report and context and never signals descendants or restarts.
+An observed driver exit or completed report is not proof of an agent outcome or
+descendant exit. If persistence or exit observation is uncertain, stop and
+reconcile; never relaunch automatically. Real suite wiring awaits the separate
+adapter, and a separate real-parent smoke remains required.

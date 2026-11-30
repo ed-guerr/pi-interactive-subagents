@@ -12,6 +12,7 @@ export const SPAWNING_TOOLS = [
   "subagent",
   "subagent_message",
   "subagents_list",
+  "subagent_status",
 ] as const;
 
 const SUBAGENT_CONTROL_TOOLS = ["ask_question"] as const;
@@ -144,6 +145,8 @@ export function buildPiPromptArgs(params: {
  *   ask_question (subagent-done.ts) → orchestrator → top-level session, and
  *   must not open human-facing dialogs directly (which would also report
  *   blocked:question → tab badge/notification on the subagent tab).
+ * - PI_SUBAGENT_STATUS_ALLOWED — explicitly 1 only when the captured tool
+ *   allowlist grants status; 0 clears an inherited grant, including null loadouts.
  * - PI_SUBAGENT_AGENT — agent profile name; NOT set for agentless spawns.
  *   Consumers must tolerate absence (subagent-done.ts uses `?? ""`).
  *
@@ -154,6 +157,10 @@ export function buildPiPromptArgs(params: {
  * - surface: pre-escaped shell fragment for PI_SUBAGENT_SURFACE (launch only;
  *   `"$REX_BLOCK"` in one-phase rex, the escaped surface id otherwise).
  */
+export function statusAllowedByLoadout(toolAllowlist: string | null): boolean {
+  return toolAllowlist !== null && toolAllowlist.split(",").some(tool => tool.trim() === "subagent_status");
+}
+
 export function buildSubagentEnvParts(input: {
   agentDir: string | null;
   spawnable: string[] | null;
@@ -164,6 +171,7 @@ export function buildSubagentEnvParts(input: {
   id: string;
   activityFile: string;
   surface?: string;
+  statusAllowed?: boolean;
 }): string[] {
   const parts: string[] = [];
   if (input.agentDir) {
@@ -173,6 +181,7 @@ export function buildSubagentEnvParts(input: {
     parts.push(`PI_SUBAGENT_ALLOWED=${shellEscape(input.spawnable.join(","))}`);
   }
   parts.push("PI_SUBAGENT=1");
+  parts.push(`PI_SUBAGENT_STATUS_ALLOWED=${input.statusAllowed ? 1 : 0}`);
   parts.push(`PI_SUBAGENT_NAME=${shellEscape(input.name)}`);
   if (input.agent) {
     parts.push(`PI_SUBAGENT_AGENT=${shellEscape(input.agent)}`);

@@ -17,6 +17,8 @@ Async subagents for [pi](https://github.com/badlogic/pi-mono), running in tmux o
 
 Spawn several in parallel — they run concurrently and steer results back independently as each finishes.
 
+`subagent_status({name?})` provides on-demand, bounded inspection of cached records owned by the current parent session. Records identify shortened display fields in `truncatedFields`. A missing record means not tracked, not that a child finished or stopped. Cached activity and backend hints do not verify process identity or liveness and do not authorize termination. Results arrive automatically; polling is not required. Terminal steering is unconfirmed injection, not a native inbox or delivery guarantee; native inbox and stop controls are not implemented. Native Pi resume after exit requires a retained loadout; Claude and unknown runners are unsupported for resume. Newly fanout-authorized coordinators receive this tool; older retained resume allowlists are not expanded.
+
 ### Terminal backends
 
 Subagents run in the multiplexer pi itself is running in:
@@ -52,6 +54,7 @@ the subagent; keep the names and invariants stable:
 - `PI_SUBAGENT_AGENT=<profile>` — agent profile name; **not set** for agentless
   spawns. Consumers must tolerate absence (subagent-done.ts uses `?? ""`).
 - `PI_SUBAGENT_ALLOWED=<names>` — nested-spawn allowlist (only when granted).
+- `PI_SUBAGENT_STATUS_ALLOWED=0|1` — explicit status registration capability, derived from the captured tool allowlist; null or old allowlists deny it. Child launches clear inherited grants.
 - `PI_CODING_AGENT_DIR=<dir>` — config dir propagation (a target-local
   `.pi/agent/` wins over the parent's).
 - Bookkeeping: `PI_SUBAGENT_NAME` / `SESSION` / `ID` / `ACTIVITY_FILE` /

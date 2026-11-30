@@ -23,6 +23,7 @@ export interface SubagentResult {
 
 /** State for a launched (but not yet completed) subagent. */
 export interface RunningSubagent {
+  parentSessionId?: string;
   id: string;
   name: string;
   task: string;

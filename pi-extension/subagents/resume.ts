@@ -1,7 +1,7 @@
 import { dirname, join } from "node:path";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { shellEscape } from "./mux.ts";
-import { applySandboxToParts as applyLaunchSandboxToParts, buildSubagentEnvParts } from "./launch-policy.ts";
+import { applySandboxToParts as applyLaunchSandboxToParts, buildSubagentEnvParts, statusAllowedByLoadout } from "./launch-policy.ts";
 import { exitTail, type LaunchDependencies } from "./launch.ts";
 import { countSessionEntryLines, type SubagentLoadout } from "./session.ts";
 import { getSubagentActivityFile } from "./activity.ts";
@@ -89,6 +89,7 @@ export async function resumeSubagent(
   // (single source of truth: buildSubagentEnvParts).
   const resumeAgentDir = loadout.agentDir ?? process.env.PI_CODING_AGENT_DIR ?? null;
   const resumeEnvParts = buildSubagentEnvParts({
+    statusAllowed: statusAllowedByLoadout(loadout.toolAllowlist),
     agentDir: resumeAgentDir,
     spawnable: loadout.spawnable,
     agent: loadout.agent,
@@ -136,6 +137,7 @@ export async function resumeSubagent(
 
   // Register as a running subagent for widget tracking
   const running: RunningSubagent = {
+    parentSessionId: sessionId,
     id,
     name,
     task: message,

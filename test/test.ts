@@ -70,6 +70,86 @@ import {
 import subagentDoneExtension from "../pi-extension/subagents/subagent-done.ts";
 import { __pollForExitTest__ } from "../pi-extension/subagents/tmux.ts";
 
+describe("status inspection feature", () => {
+  it("registers a scoped status tool", async () => {
+    const mock = createMockExtensionApi();
+    const previous = process.env.PI_SUBAGENT;
+    try { delete process.env.PI_SUBAGENT; subagentsModule.default(mock.api); }
+    finally { restoreEnvVar("PI_SUBAGENT", previous); }
+    const tool = mock.registeredTools.find((t) => t.name === "subagent_status");
+    assert.ok(tool, "subagent_status must be registered");
+    const map = (subagentsModule.__test__ as any).runningSubagents as Map<string, any>;
+    map.set("status-test", { id: "status-test", name: "owned", parentSessionId: "parent", task: "secret", surface: "%1" });
+    try {
+      const ctx = { sessionManager: { getSessionId: () => "parent" } };
+      const result = await tool.execute("call", {}, undefined, undefined, ctx);
+      assert.equal(result.details.total, 1);
+      assert.ok(!JSON.stringify(result).includes("secret"));
+      assert.equal((await tool.execute("call", { name: "owned" }, undefined, undefined, { sessionManager: { getSessionId: () => "other" } })).details.trackingState, "not-tracked");
+      await assert.rejects(tool.execute("call", { name: " " }, undefined, undefined, ctx), /non-blank/);
+    } finally { map.delete("status-test"); }
+  });
+  it("registers only for root or an explicitly granted child", () => {
+    const oldChild = process.env.PI_SUBAGENT;
+    const oldGrant = process.env.PI_SUBAGENT_STATUS_ALLOWED;
+    try {
+      for (const [child, grant, expected] of [[undefined, undefined, true], [undefined, "0", true], ["1", undefined, false], ["1", "0", false], ["1", "yes", false], ["1", "1", true]] as const) {
+        restoreEnvVar("PI_SUBAGENT", child); restoreEnvVar("PI_SUBAGENT_STATUS_ALLOWED", grant);
+        const mock = createMockExtensionApi();
+        subagentsModule.default(mock.api);
+        assert.equal(mock.registeredTools.some(t => t.name === "subagent_status"), expected);
+      }
+    } finally { restoreEnvVar("PI_SUBAGENT", oldChild); restoreEnvVar("PI_SUBAGENT_STATUS_ALLOWED", oldGrant); }
+  });
+  it("inspects only owned live records", () => {
+    const runtime = createLiveSubagentRuntime({ send() {}, backendLabel: () => null });
+    const record = { id: "1", name: "child", parentSessionId: "parent", task: "secret", surface: "%1", cli: "pi" } as any;
+    runtime.register(record);
+    const result = (runtime as any).inspect("parent");
+    assert.equal(result.total, 1);
+    assert.equal(result.records[0].processState, "unverified");
+    assert.ok(!JSON.stringify(result).includes("secret"));
+    assert.equal((runtime as any).inspect("other").total, 0);
+  });
+  it("handles ambiguity, bounds, capabilities and missing owners", () => {
+    const runtime = createLiveSubagentRuntime({ send() {}, backendLabel: () => null });
+    const inspect = runtime.inspect;
+    const long = "😀".repeat(120);
+    for (let i = 0; i < 23; i++) runtime.register({ id: String(i), name: i < 2 ? "duplicate" : long + i, parentSessionId: "p", task: "private-task", surface: i === 0 ? "block:abc" : i === 1 ? "%123" : "other", cli: i === 0 ? "claude" : i === 1 ? undefined : "other" } as any);
+    runtime.register({ id: "foreign", name: "foreign", parentSessionId: "q", surface: "%1" } as any);
+    runtime.register({ id: "unowned", name: "unowned", surface: "%1" } as any);
+    assert.equal(inspect(undefined).total, 0);
+    assert.equal(inspect("p", "foreign").trackingState, "not-tracked");
+    assert.equal(inspect("p", "unowned").processState, "unknown");
+    assert.equal(inspect("p", "duplicate").trackingState, "ambiguous");
+    assert.throws(() => inspect("p", "  "), /non-blank/);
+    const list = inspect("p");
+    assert.equal(list.total, 23); assert.equal(list.omitted, 3); assert.equal(list.records?.length, 20);
+    assert.equal(list.records?.[0].backendHint, "rex");
+    assert.equal(list.records?.[0].capabilities.resumeAfterExit, "unsupported");
+    assert.equal(list.records?.[1].backendHint, "tmux");
+    assert.equal(list.records?.[1].capabilities.resumeAfterExit, "requires-retained-loadout");
+    assert.equal(list.records?.[2].runner, "unknown");
+    assert.equal(list.records?.[2].backendHint, "unknown");
+    assert.equal(Array.from(list.records![2].name).length, 80);
+    assert.deepEqual(list.records![2].truncatedFields, ["name"]);
+    assert.deepEqual(list.records![0].truncatedFields, []);
+    assert.equal(inspect("p", long + "2").total, 1);
+    assert.ok(!JSON.stringify(list).includes("private-task"));
+    assert.ok(JSON.stringify(list).length < 20000);
+  });
+  it("reports every truncated field and bounds Unicode JSON bytes across 20 records", () => {
+    const runtime = createLiveSubagentRuntime({ send() {}, backendLabel: () => null });
+    const long = "😀\u0000".repeat(100);
+    for (let i = 0; i < 20; i++) runtime.register({ id: long + i, name: long + i, parentSessionId: "p", surface: long, statusState: { currentKind: long } } as any);
+    const result = runtime.inspect("p");
+    assert.equal(result.records?.length, 20);
+    assert.deepEqual(result.records?.[0].truncatedFields, ["id", "name", "surface", "cachedStatus"]);
+    assert.ok(Buffer.byteLength(JSON.stringify(result), "utf8") < 50000);
+    assert.equal(runtime.inspect("p", long + "19").total, 1);
+  });
+});
+
 describe("resumeSubagent actual tool path", () => {
   it("returns the launch script receipt after native resume dispatch", () => {
     const dir = mkdtempSync(join(tmpdir(), "resume-tool-path-"));
@@ -169,6 +249,8 @@ describe("resumeSubagent characterization", () => {
       assert.equal(countSessionEntryLines(f.session), 3);
       assert.deepEqual(f.events, ["backend", "artifact", "spawn", "register"]);
       assert.strictEqual(f.registered(), running);
+      assert.equal(running.parentSessionId, "parent");
+      assert.ok(!f.command().includes("subagent_status"));
       assert.deepEqual({ id: running.id, name: running.name, task: running.task, startTime: running.startTime, sessionFile: running.sessionFile, surface: running.surface, interactive: running.interactive, onePhase: running.onePhase }, { id: "attempt", name: "Test Worker", task: "follow up task", startTime: 1234, sessionFile: f.session, surface: "rex", interactive: false, onePhase: true });
       const cmd = f.command();
       for (const part of [`cd ${shellEscape(f.dir)} &&`, `PI_CODING_AGENT_DIR=${shellEscape(f.request.loadout.agentDir!)}`, `PI_SUBAGENT_ALLOWED=${shellEscape("scout")}`, `PI_SUBAGENT_AGENT=${shellEscape("worker")}`, "PI_SUBAGENT_AUTO_EXIT=1", `PI_SUBAGENT_SESSION=${shellEscape(f.session)}`, `PI_SUBAGENT_ID=${shellEscape("attempt")}`, `PI_SUBAGENT_ACTIVITY_FILE=${shellEscape(running.activityFile!)}`, `pi --session ${shellEscape(f.session)} -e ${shellEscape(join(f.root, "subagent-done.ts"))}`, `--model ${shellEscape("provider/model:high")}`, `--no-extensions --tools ${shellEscape("read,custom")}`, `-e ${shellEscape(join(f.root, "custom.ts"))}`]) assert.ok(cmd.includes(part), part);
@@ -182,6 +264,36 @@ describe("resumeSubagent characterization", () => {
       assert.ok(cmd.includes(`--system-prompt ${shellEscape(identity)}`));
       assert.equal(f.options().scriptPath, running.launchScriptFile);
       assert.ok(f.options().scriptPreamble.includes(`# Resume message file: ${msg}`));
+    } finally { f.cleanup(); }
+  });
+
+  it("gates registration for retained unrestricted and explicitly granted snapshots", async () => {
+    for (const allowlist of [null, "read,subagent_status"] as const) {
+      const f = fixture();
+      try {
+        f.request.loadout.toolAllowlist = allowlist;
+        await resume(f.request, f.ctx, f.deps);
+        assert.equal(statusRegistrationFromCommand(f.command()), allowlist !== null);
+        assert.match(f.command(), new RegExp(`PI_SUBAGENT_STATUS_ALLOWED=${allowlist ? 1 : 0}(?: |$)`));
+        if (allowlist === null) assert.ok(!f.command().includes("--no-extensions"));
+      } finally { f.cleanup(); }
+    }
+  });
+
+  it("replays an old fanout snapshot without granting status", async () => {
+    const f = fixture();
+    try {
+      const oldTools = "read,subagent,subagent_message,subagents_list,ask_question";
+      f.request.loadout.toolAllowlist = oldTools;
+      writeSubagentLoadout(f.session, f.request.loadout);
+      f.request.loadout = readSubagentLoadout(f.session)!;
+      f.deps.configuration.getToolExtensionPath = (tool) => ["subagent", "subagent_message", "subagents_list", "ask_question"].includes(tool) ? join(f.root, "custom.ts") : undefined;
+      await resume(f.request, f.ctx, f.deps);
+      const cmd = f.command();
+      assert.ok(cmd.includes(`--no-extensions --tools ${shellEscape(oldTools)} `));
+      assert.ok(cmd.includes(`-e ${shellEscape(join(f.root, "custom.ts"))}`));
+      assert.ok(!cmd.includes("subagent_status"));
+      assert.equal(statusRegistrationFromCommand(cmd), false);
     } finally { f.cleanup(); }
   });
 
@@ -282,6 +394,18 @@ describe("launchSubagent characterization", () => {
     return { dir, agentDir, sessions, artifacts, root, parent, events, deps, params, ctx, command: () => command, surface: () => dispatchedSurface, registered: () => registered, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
   }
 
+  it("gates registration from actual fresh leaf and fanout launch environments", async () => {
+    for (const [defs, allowed] of [[{}, false], [{ subagentAgents: ["scout"] }, true], [{ tools: "read,subagent_status" }, true]] as const) {
+      const f = fixture(defs);
+      try {
+        const running = await launchSubagent(f.params, f.ctx, undefined, f.deps);
+        if (!allowed) assert.equal(readSubagentLoadout(running.sessionFile)?.toolAllowlist, null);
+        assert.equal(statusRegistrationFromCommand(f.command()), allowed);
+        assert.match(f.command(), new RegExp(`PI_SUBAGENT_STATUS_ALLOWED=${allowed ? 1 : 0}(?: |$)`));
+      } finally { f.cleanup(); }
+    }
+  });
+
   it("captures restricted Pi loadout, exact environment, and task/skills on Rex", async () => {
     const f = fixture({ tools: "read,custom", skills: "alpha,beta", model: "model", thinking: "high", body: "identity", systemPromptMode: "append", subagentAgents: ["scout"], autoExit: true });
     try {
@@ -289,10 +413,11 @@ describe("launchSubagent characterization", () => {
       const r = await launchSubagent(f.params, f.ctx, undefined, f.deps);
       assert.deepEqual(f.events, ["defaults", "artifact-dir", "paths", "session-dir", "backend", "spawn", "register"]);
       assert.equal(r.onePhase, true);
+      assert.equal(r.parentSessionId, "parent");
       assert.strictEqual(f.registered(), r);
       const loadout = readSubagentLoadout(r.sessionFile);
-      assert.deepEqual(loadout, { agent: "fixture", toolAllowlist: "read,custom,subagent,subagent_message,subagents_list,ask_question", model: "model", thinking: "high", systemPromptMode: "append", identity: "identity", spawnable: ["scout"], autoExit: true, cwd: f.dir, agentDir: f.agentDir });
-      const env = [`PI_CODING_AGENT_DIR=${shellEscape(f.agentDir)}`, `PI_SUBAGENT_ALLOWED=${shellEscape("scout")}`, "PI_SUBAGENT=1", `PI_SUBAGENT_NAME=${shellEscape(f.params.name)}`, `PI_SUBAGENT_AGENT=${shellEscape("fixture")}`, "PI_SUBAGENT_AUTO_EXIT=1", `PI_SUBAGENT_SESSION=${shellEscape(r.sessionFile)}`, `PI_SUBAGENT_ID=${shellEscape(r.id)}`, `PI_SUBAGENT_ACTIVITY_FILE=${shellEscape(r.activityFile!)}`, 'PI_SUBAGENT_SURFACE="$REX_BLOCK"'].join(" ");
+      assert.deepEqual(loadout, { agent: "fixture", toolAllowlist: "read,custom,subagent,subagent_message,subagents_list,subagent_status,ask_question", model: "model", thinking: "high", systemPromptMode: "append", identity: "identity", spawnable: ["scout"], autoExit: true, cwd: f.dir, agentDir: f.agentDir });
+      const env = [`PI_CODING_AGENT_DIR=${shellEscape(f.agentDir)}`, `PI_SUBAGENT_ALLOWED=${shellEscape("scout")}`, "PI_SUBAGENT=1", "PI_SUBAGENT_STATUS_ALLOWED=1", `PI_SUBAGENT_NAME=${shellEscape(f.params.name)}`, `PI_SUBAGENT_AGENT=${shellEscape("fixture")}`, "PI_SUBAGENT_AUTO_EXIT=1", `PI_SUBAGENT_SESSION=${shellEscape(r.sessionFile)}`, `PI_SUBAGENT_ID=${shellEscape(r.id)}`, `PI_SUBAGENT_ACTIVITY_FILE=${shellEscape(r.activityFile!)}`, 'PI_SUBAGENT_SURFACE="$REX_BLOCK"'].join(" ");
       const cmd = f.command();
       assert.ok(cmd.startsWith(`cd ${shellEscape(f.dir)} && ${env} pi `));
       assert.ok(cmd.includes(`--no-extensions --tools ${shellEscape(loadout!.toolAllowlist!)} -e ${shellEscape(join(f.root, "custom.ts"))}`));
@@ -352,7 +477,7 @@ describe("launchSubagent characterization", () => {
       const r = await launchSubagent(f.params, f.ctx, undefined, f.deps);
       assert.equal(r.cli, "claude");
       assert.equal(r.sentinelFile, `/tmp/pi-claude-${r.id}-done`);
-      assert.equal(f.command(), `cd ${shellEscape(f.dir)} && PI_CLAUDE_SENTINEL=${shellEscape(r.sentinelFile!)} claude --dangerously-skip-permissions --plugin-dir ${shellEscape(join(f.root, "plugin"))} --model ${shellEscape("claude-model")} --append-system-prompt ${shellEscape("claude identity")} ${shellEscape(f.params.task)}; code=$?; echo '__SUBAGENT_DONE_'$code'__'; exit $code`);
+      assert.equal(f.command(), `cd ${shellEscape(f.dir)} && PI_SUBAGENT_STATUS_ALLOWED=0 PI_CLAUDE_SENTINEL=${shellEscape(r.sentinelFile!)} claude --dangerously-skip-permissions --plugin-dir ${shellEscape(join(f.root, "plugin"))} --model ${shellEscape("claude-model")} --append-system-prompt ${shellEscape("claude identity")} ${shellEscape(f.params.task)}; code=$?; echo '__SUBAGENT_DONE_'$code'__'; exit $code`);
       assert.deepEqual(f.events, ["defaults", "artifact-dir", "paths", "session-dir", "backend", "spawn", "register"]);
       assert.equal(existsSync(loadoutSidecarPath(r.sessionFile)), false);
     } finally { f.cleanup(); }
@@ -447,6 +572,25 @@ function createMockExtensionApi() {
       },
     } as any,
   };
+}
+
+// Feed the actual generated child capability assignment into the real initializer,
+// starting from an inherited grant to detect a missing explicit deny.
+function statusRegistrationFromCommand(command: string): boolean {
+  const previousChild = process.env.PI_SUBAGENT;
+  const previousGrant = process.env.PI_SUBAGENT_STATUS_ALLOWED;
+  try {
+    process.env.PI_SUBAGENT = "1";
+    process.env.PI_SUBAGENT_STATUS_ALLOWED = "1";
+    const assignment = /(?:^|\s)PI_SUBAGENT_STATUS_ALLOWED=([01])(?:\s|$)/.exec(command);
+    if (assignment) process.env.PI_SUBAGENT_STATUS_ALLOWED = assignment[1];
+    const mock = createMockExtensionApi();
+    subagentsModule.default(mock.api);
+    return mock.registeredTools.some(t => t.name === "subagent_status");
+  } finally {
+    restoreEnvVar("PI_SUBAGENT", previousChild);
+    restoreEnvVar("PI_SUBAGENT_STATUS_ALLOWED", previousGrant);
+  }
 }
 
 function restoreEnvVar(name: string, value: string | undefined) {
@@ -1549,7 +1693,7 @@ describe("subagent discovery", () => {
       const allowlist = testApi.buildSubagentToolAllowlist(worker.tools, { grantSpawning: true });
       assert.ok(allowlist, "expected an allowlist");
       const tools = new Set(allowlist!.split(","));
-      for (const t of ["subagent", "subagent_message", "subagents_list"]) {
+      for (const t of ["subagent", "subagent_message", "subagents_list", "subagent_status"]) {
         assert.ok(tools.has(t), `expected spawning tool ${t} in worker allowlist`);
       }
       assert.ok(tools.has("bash"), "expected worker to keep bash");
@@ -1565,6 +1709,7 @@ describe("subagent discovery", () => {
       const defs = testApi.loadAgentDefaults(name);
       assert.ok(defs, `expected bundled agent ${name} to be discoverable`);
       assert.equal(defs.subagentAgents, undefined, `${name} should not declare subagent_agents`);
+      assert.ok(!(testApi.buildSubagentToolAllowlist(defs.tools, { grantSpawning: false }) ?? "").split(",").includes("subagent_status"));
     }
   });
 
@@ -1574,6 +1719,7 @@ describe("subagent discovery", () => {
     assert.ok(testApi.getToolExtensionPath("safe_bash")?.endsWith("tools/safe-bash.ts"));
     // Spawning tools are registered by this extension itself.
     assert.ok(testApi.getToolExtensionPath("subagent")?.endsWith("index.ts"));
+    assert.ok(testApi.getToolExtensionPath("subagent_status")?.endsWith("index.ts"));
   });
 
   it("ignores invalid session-mode values", async () => {

@@ -40,6 +40,42 @@ export function createLiveSubagentRuntime(deps: {
     return { error: `Ambiguous subagent name "${requestedName}". Matches: ${candidates}` };
   }
 
+  /** Cached records only: neither ownership nor a surface hint verifies a process. */
+  function inspect(parentSessionId: string | undefined, name?: string) {
+    if (name !== undefined && (typeof name !== "string" || !name.trim())) {
+      throw new Error("Provide a non-blank exact subagent name.");
+    }
+    const requested = name?.trim();
+    const owned = typeof parentSessionId === "string" && parentSessionId.length > 0
+      ? Array.from(runningSubagents.values()).filter(r => r.parentSessionId === parentSessionId)
+      : [];
+    const matches = requested === undefined ? owned : owned.filter(r => r.name === requested);
+    if (requested !== undefined && matches.length === 0) return { trackingState: "not-tracked", processState: "unknown" };
+    if (requested !== undefined && matches.length > 1) return { trackingState: "ambiguous", processState: "unknown", total: matches.length };
+    const records = matches.slice(0, 20).map(r => {
+      const truncatedFields: string[] = [];
+      const bounded = (field: string, value: string) => {
+        const chars = Array.from(value);
+        if (chars.length > 80) truncatedFields.push(field);
+        return chars.slice(0, 80).join("");
+      };
+      const runner = r.cli === undefined || r.cli === "pi" ? "pi" : r.cli === "claude" ? "claude" : "unknown";
+      const backendHint = r.surface.startsWith("block:") ? "rex" : /^%\d+$/.test(r.surface) ? "tmux" : "unknown";
+      return {
+        id: bounded("id", r.id), name: bounded("name", r.name), surface: bounded("surface", r.surface), runner, backendHint,
+        trackingState: "tracked", processState: "unverified",
+        cachedStatus: r.statusState?.currentKind ? bounded("cachedStatus", r.statusState.currentKind) : null,
+        truncatedFields,
+        capabilities: {
+          terminalSteering: backendHint === "unknown" ? "unknown" : "unconfirmed-injection",
+          nativeInbox: "not-enabled", stop: "not-implemented",
+          resumeAfterExit: runner === "pi" ? "requires-retained-loadout" : "unsupported",
+        },
+      };
+    });
+    return { total: matches.length, omitted: matches.length - records.length, records };
+  }
+
   /** Flatten newlines to avoid submitting multiple turns to the child's TUI. */
   function steerSubagent(
     running: RunningSubagent,
@@ -68,6 +104,7 @@ export function createLiveSubagentRuntime(deps: {
     reserveName: (name: string) => { reservedNames.add(name); },
     releaseName: (name: string) => reservedNames.delete(name),
     uniqueRunningName,
+    inspect,
     resolveRunningByName,
     steerSubagent,
   };

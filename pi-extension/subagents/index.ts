@@ -1022,6 +1022,17 @@ export default function subagentsExtension(pi: ExtensionAPI) {
   // by which extensions are loaded into the child (default-deny --no-extensions
   // + explicit -e). See launchSubagent().
 
+  if (process.env.PI_SUBAGENT !== "1" || process.env.PI_SUBAGENT_STATUS_ALLOWED === "1") pi.registerTool({
+    name: "subagent_status",
+    label: "Subagent Status",
+    description: "Inspect cached children of this session on demand. This does not verify process liveness or authorize termination; completion is delivered automatically, so do not poll.",
+    parameters: Type.Object({ name: Type.Optional(Type.String({ description: "Exact display name" })) }),
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      const details = liveRuntime.inspect(ctx.sessionManager.getSessionId(), params.name);
+      return { content: [{ type: "text", text: JSON.stringify(details) }], details };
+    },
+  });
+
   // ── subagent tool ──
   pi.registerTool({
       name: "subagent",

@@ -1,7 +1,7 @@
 import { dirname, join } from "node:path";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { shellEscape } from "./mux.ts";
-import { buildSubagentToolAllowlist, applySandboxToParts as applyLaunchSandboxToParts, buildPiPromptArgs, buildSubagentEnvParts } from "./launch-policy.ts";
+import { buildSubagentToolAllowlist, applySandboxToParts as applyLaunchSandboxToParts, buildPiPromptArgs, buildSubagentEnvParts, statusAllowedByLoadout } from "./launch-policy.ts";
 import { seedSubagentSessionFile, writeSubagentLoadout, type SubagentLoadout } from "./session.ts";
 import { getSubagentActivityFile } from "./activity.ts";
 import { createStatusState } from "./status.ts";
@@ -220,6 +220,7 @@ export async function launchSubagent(
     const pluginDir = join(deps.subagentsDir, "plugin");
 
     const cmdParts: string[] = [];
+    cmdParts.push("PI_SUBAGENT_STATUS_ALLOWED=0");
     cmdParts.push(`PI_CLAUDE_SENTINEL=${shellEscape(sentinelFile)}`);
     cmdParts.push("claude");
     cmdParts.push("--dangerously-skip-permissions");
@@ -269,6 +270,7 @@ export async function launchSubagent(
     }
 
     const running: RunningSubagent = {
+      parentSessionId: sessionId,
       id,
       name: params.name,
       task: params.task,
@@ -339,6 +341,7 @@ export async function launchSubagent(
   // allowlist (single source of truth: buildSubagentEnvParts — launch and
   // resume must not drift).
   const envParts = buildSubagentEnvParts({
+    statusAllowed: statusAllowedByLoadout(loadout.toolAllowlist),
     agentDir: resolvedAgentDir,
     spawnable: grantSpawning && agentDefs?.subagentAgents ? agentDefs.subagentAgents : null,
     agent: params.agent,
@@ -415,6 +418,7 @@ export async function launchSubagent(
   }
 
   const running: RunningSubagent = {
+    parentSessionId: sessionId,
     id,
     name: params.name,
     task: params.task,

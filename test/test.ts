@@ -1,4 +1,4 @@
-import { describe, it, before, after, beforeEach } from "node:test";
+import { describe, it, before, after, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync, readFileSync, mkdirSync, rmSync, existsSync } from "node:fs";
 import { join } from "node:path";
@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { visibleWidth } from "@mariozechner/pi-tui";
 import * as subagentsModule from "../pi-extension/subagents/index.ts";
+import { watchSubagent } from "../pi-extension/subagents/runtime.ts";
 
 import {
   getLeafId,
@@ -2903,5 +2904,138 @@ describe("compaction-watch.ts", () => {
     assert.ok(steer.includes("STOP iterating"));
     assert.ok(steer.includes(".tmp/u18-r1/state.md"));
     assert.ok(steer.includes("ask_question"));
+  });
+});
+
+describe("watchSubagent characterization", () => {
+  let dir: string;
+  let dirs: string[];
+  function newDir() { const path = createTestDir(); dirs.push(path); return path; }
+  beforeEach(() => { dirs = []; dir = newDir(); });
+  afterEach(() => { for (const path of dirs) rmSync(path, { recursive: true, force: true }); });
+
+  function fixture() {
+    const events: string[] = [];
+    const moduleAbort = new AbortController();
+    const running: any = { id: "id", name: "name", task: "task", surface: "pane", startTime: Date.now(), sessionFile: join(dir, "session") };
+    const probe = () => 0;
+    const deps: any = {
+      getExitProbe: () => { events.push("probe"); return probe; },
+      getModuleAbortSignal: () => moduleAbort.signal,
+      pollForExit: async (surface: string, _signal: AbortSignal, options: any) => {
+        assert.equal(surface, running.surface);
+        assert.equal(options.interval, 1000);
+        assert.equal(options.sessionFile, running.sessionFile);
+        assert.equal(options.sentinelFile, running.sentinelFile);
+        assert.equal(options.exitProbe, running.onePhase ? probe : undefined);
+        events.push(options.exitProbe === probe ? "one-phase" : "shell");
+        options.onTick();
+        return { exitCode: 0 };
+      },
+      observeRunningSubagent: () => events.push("activity"),
+      deliverPendingQuestion: () => events.push("question"),
+      readScreen: () => "screen __SUBAGENT_DONE_123__\n",
+      copyClaudeSession: () => { events.push("copy"); return "transcript-id"; },
+      closeSurface: (surface: string) => { assert.equal(surface, running.surface); events.push("close"); },
+      remove: (id: string) => { assert.equal(id, running.id); events.push("remove"); },
+      release: (id: string) => { assert.equal(id, running.id); events.push("release"); },
+    };
+    return { running, deps, events, moduleAbort };
+  }
+  async function run(f: ReturnType<typeof fixture>, signal = new AbortController().signal) {
+    return await watchSubagent(f.running, signal, f.deps);
+  }
+
+  it("reads Pi summary, identity and stats; ticks and cleans up in order", async () => {
+    const f = fixture();
+    f.running.onePhase = true;
+    f.running.sessionFile = createSessionFile(dir, [SESSION_HEADER, USER_MSG, ASSISTANT_MSG]);
+    const result = await run(f);
+    assert.equal(result.summary, "Here is my plan...");
+    assert.equal(result.sessionId, "sess-001");
+    assert.equal(result.sessionFile, f.running.sessionFile);
+    assert.equal(result.exitCode, 0);
+    assert.ok(result.stats);
+    assert.deepEqual(f.events, ["probe", "one-phase", "activity", "question", "close", "remove", "release"]);
+  });
+
+  it("uses Pi missing and empty output fallbacks and error message", async () => {
+    for (const [present, exitCode, errorMessage, expected] of [
+      [false, 0, undefined, "Sub-agent exited without output"],
+      [true, 2, undefined, "Sub-agent exited with code 2"],
+      [false, 1, "overload", "Subagent error: overload"],
+    ] as const) {
+      dir = newDir(); const f = fixture();
+      if (present) writeFileSync(f.running.sessionFile, "");
+      f.deps.pollForExit = async () => ({ exitCode, errorMessage });
+      const result = await run(f);
+      assert.equal(result.summary, expected);
+      assert.equal(result.errorMessage, errorMessage);
+    }
+  });
+
+  it("uses Claude sentinel, copies transcript and removes both artifacts", async () => {
+    const f = fixture(); f.running.cli = "claude"; f.running.sentinelFile = join(dir, "done");
+    writeFileSync(f.running.sentinelFile, " answer \n");
+    writeFileSync(f.running.sentinelFile + ".transcript", "path");
+    f.deps.copyClaudeSession = (path: string) => {
+      assert.ok(existsSync(path)); assert.ok(existsSync(path + ".transcript"));
+      f.events.push("copy"); return "transcript-id";
+    };
+    // Inspect cleanup before fixture directory removal.
+    f.deps.closeSurface = (surface: string) => {
+      assert.equal(surface, f.running.surface);
+      assert.equal(existsSync(f.running.sentinelFile), false);
+      assert.equal(existsSync(f.running.sentinelFile + ".transcript"), false);
+      f.events.push("close");
+    };
+    const result = await run(f);
+    assert.equal(result.summary, "answer"); assert.equal(result.claudeSessionId, "transcript-id");
+    assert.deepEqual(f.events, ["shell", "activity", "question", "copy", "close", "remove", "release"]);
+  });
+
+  it("falls back to Claude screen and then exit text", async () => {
+    const f = fixture(); f.running.cli = "claude";
+    assert.equal((await run(f)).summary, "screen");
+    dir = newDir(); const g = fixture(); g.running.cli = "claude";
+    g.deps.readScreen = () => ""; g.deps.pollForExit = async () => ({ exitCode: 3 });
+    assert.equal((await run(g)).summary, "Claude Code exited with code 3");
+    dir = newDir(); const h = fixture(); h.running.cli = "claude";
+    h.deps.readScreen = () => "";
+    assert.equal((await run(h)).summary, "Claude Code exited without output");
+  });
+
+  it("retains Pi exit and provider error metadata when assistant text wins", async () => {
+    const f = fixture();
+    f.running.sessionFile = createSessionFile(dir, [SESSION_HEADER, ASSISTANT_MSG]);
+    f.deps.pollForExit = async () => ({ exitCode: 7, errorMessage: "provider error" });
+    const result = await run(f);
+    assert.equal(result.summary, "Here is my plan...");
+    assert.equal(result.exitCode, 7);
+    assert.equal(result.sessionFile, f.running.sessionFile);
+    assert.equal(result.errorMessage, "provider error");
+  });
+
+  it("classifies caller abort differently from module abort and poll failure", async () => {
+    for (const kind of ["caller", "module", "failure"]) {
+      dir = newDir(); const f = fixture(); const caller = new AbortController();
+      f.deps.pollForExit = async (_surface: string, signal: AbortSignal) => {
+        if (kind === "caller") caller.abort();
+        if (kind === "module") f.moduleAbort.abort();
+        assert.equal(signal.aborted, kind !== "failure");
+        throw new Error("poll failed");
+      };
+      const result = await run(f, caller.signal);
+      assert.equal(result.error, kind === "caller" ? "cancelled" : "poll failed");
+      assert.deepEqual(f.events, ["close", "remove", "release"]);
+    }
+  });
+
+  it("retries close after a close failure and reports the first error", async () => {
+    const f = fixture(); let calls = 0;
+    f.deps.closeSurface = (surface: string) => { assert.equal(surface, f.running.surface); f.events.push("close"); if (++calls === 1) throw new Error("close failed"); };
+    const result = await run(f);
+    assert.equal(result.error, "close failed");
+    assert.deepEqual(f.events, ["shell", "activity", "question", "close", "close", "remove", "release"]);
   });
 });

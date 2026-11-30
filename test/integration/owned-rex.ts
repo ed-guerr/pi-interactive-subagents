@@ -1,12 +1,18 @@
 /** Inert Rex preparation. No process is started and no ownership is established. */
 import { createHash, randomBytes } from "node:crypto";
-import { chmodSync, constants, copyFileSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, constants, copyFileSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { openOwnedClaimJournal } from "./owned-claim-journal.ts";
+import { decodeRexIdentity } from "./rex-metadata.ts";
+import { requestRexIdentity, RexClientFault } from "./rex-identity-client.ts";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildRoutingBootstrapEnvironment, prepareRouting } from "./routing.ts";
 
 const anchorSource = fileURLToPath(new URL("./owned-tmux-anchor.mjs", import.meta.url));
 const digest = (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex");
+// Prepared-plan provenance is deliberately process-local: restart/adoption is unsupported.
+const prepared = new WeakMap<object, string>();
 type Options = { contextRoot: string; runId: string; profile: string; nodePath: string; nodeSha256: string; clientPath: string; clientSha256: string; timeoutMs: number };
 export type OwnedRexPlan = Readonly<{
   contextRoot: string; runId: string; nonce: string; privateBin: string; home: string; fixture: string; state: string; blockDir: string;
@@ -65,8 +71,170 @@ export function prepareOwnedRexPlan(o: Options): OwnedRexPlan {
     const temporary = join(state, "journal.prepared.tmp");
     writeFileSync(temporary, JSON.stringify({ version: 1, phase: "prepared", runId: o.runId, nonce }), { flag: "wx", mode: 0o600 });
     renameSync(temporary, journal);
+    prepared.set(plan, digest(join(privateBin, ".routing.json")));
     return plan;
   } catch (cause) {
     throw new Error(`Owned Rex preparation ${operation} failed for run ${o.runId} at ${o.contextRoot}; ${created ? "retain partial context" : "retain existing context; exclusive creation failed"}`, { cause });
   }
+}
+
+type RexFailureCategory = "cancellation" | "deadline" | "ownership" | "metadata" | "client" | "persistence" | "server-exit";
+class RexFault extends Error {
+  readonly category: RexFailureCategory;
+  constructor(category: RexFailureCategory, message: string, cause?: unknown) { super(message, { cause }); this.category = category; }
+}
+type RexIdentity = ReturnType<typeof decodeRexIdentity>;
+type Bounds = { timeoutMs: number; signal?: AbortSignal };
+function timeout(options: Bounds) {
+  if (!options || !Number.isSafeInteger(options.timeoutMs) || options.timeoutMs < 400 || options.timeoutMs > 60000) throw new Error("Owned Rex timeout must be 400–60000ms, including client exit allowance");
+  return options.timeoutMs;
+}
+function missing(path: string) {
+  try { lstatSync(path); } catch (e: any) { if (e?.code === "ENOENT") return; throw e; }
+  throw new Error("Owned Rex control artifact already exists; retain context");
+}
+function validatePlan(p: OwnedRexPlan) {
+  if (!p || !prepared.has(p) || digest(join(p.privateBin, ".routing.json")) !== prepared.get(p)) throw new Error("Owned Rex prepared plan provenance or routing fingerprint mismatch");
+  if (!p || !/^[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}$/.test(p.runId) || !/^[a-f0-9]{32}$/.test(p.nonce) || !isAbsolute(p.contextRoot) || !/^[A-Za-z0-9/._-]+$/.test(p.contextRoot)) throw new Error("Invalid owned Rex plan identity");
+  for (const path of [p.contextRoot, p.privateBin, p.home, p.fixture, p.state, p.blockDir]) {
+    const st = lstatSync(path);
+    if (realpathSync(path) !== path || !st.isDirectory() || (st.mode & 0o7777) !== 0o700 || (process.getuid && st.uid !== process.getuid())) throw new Error("Owned Rex directory mismatch");
+  }
+  if (p.privateBin !== join(p.contextRoot, "bin") || p.home !== join(p.contextRoot, "home") || p.fixture !== join(p.contextRoot, "fixture") || p.state !== join(p.contextRoot, "state") || p.blockDir !== join(p.contextRoot, "blocks") || p.socket !== join(p.state, "s") || p.config !== join(p.state, "init.lua") || p.journal !== join(p.state, "journal.json") || p.anchor.source !== anchorSource || p.anchor.script !== join(p.state, "anchor.mjs") || p.anchor.ready !== join(p.state, "anchor-ready.json") || p.anchor.release !== join(p.state, "anchor-release.json") || Buffer.byteLength(p.socket) > 100) throw new Error("Owned Rex plan paths mismatch");
+  const args = ["server", "run", "--listen", `unix://${p.socket}`, "--state-dir", p.state, "--config", p.config, "--restore=false", "--socket-mode", "0600", "--no-fs", "--tailscale=false", "--block-dir", p.blockDir, "--max-sessions", "2", "--max-blocks", "8", "--max-windows", "4", "--max-panes", "8"];
+  if (JSON.stringify(p.foreground.args) !== JSON.stringify(args)) throw new Error("Owned Rex foreground arguments mismatch");
+  for (const [path, hash] of [[p.config, p.configSha256], [p.anchor.script, p.anchor.sha256]]) {
+    const st = lstatSync(path); if (!st.isFile() || (st.mode & 0o7777) !== 0o600 || (process.getuid && st.uid !== process.getuid()) || digest(path) !== hash) throw new Error("Owned Rex file fingerprint or ownership mismatch");
+  }
+  if (digest(anchorSource) !== p.anchor.sha256 || overlaps(p.contextRoot, p.environment.PI_CODING_AGENT_DIR)) throw new Error("Owned Rex anchor or profile mismatch");
+  for (const exe of [p.node, { path: p.foreground.executable, sha256: p.foreground.sha256 }]) {
+    if (realpathSync(exe.path) !== exe.path || !statSync(exe.path).isFile() || !/^[a-f0-9]{64}$/.test(exe.sha256) || digest(exe.path) !== exe.sha256) throw new Error("Owned Rex executable mismatch");
+    accessSync(exe.path, constants.X_OK);
+  }
+  const env = buildRoutingBootstrapEnvironment({ home: p.home, privateBin: p.privateBin, profile: p.environment.PI_CODING_AGENT_DIR, backend: "rex" });
+  if (JSON.stringify(env) !== JSON.stringify(p.environment)) throw new Error("Owned Rex environment mismatch");
+  const manifest = JSON.parse(readFileSync(join(p.privateBin, ".routing.json"), "utf8"));
+  const routing = JSON.parse(Buffer.from(manifest.config, "base64").toString());
+  if (routing.backend !== "rex" || routing.socket !== p.socket || routing.nodePath !== p.node.path || routing.nodeSha256 !== p.node.sha256 || routing.clientPath !== p.foreground.executable || routing.clientSha256 !== p.foreground.sha256 || !Number.isSafeInteger(routing.timeoutMs) || routing.timeoutMs < 1 || routing.timeoutMs > 60000) throw new Error("Owned Rex routing mismatch");
+  return { env, clientTimeout: routing.timeoutMs };
+}
+
+/** Starts only the foreground server; no session, driver environment, or shutdown authority. */
+export async function startOwnedRexServer(plan: OwnedRexPlan, options: Bounds) {
+  try { return await startRex(plan, options); }
+  catch (cause) { throw new Error(`Owned Rex start failed (run ${plan?.runId}, context ${plan?.contextRoot}); retain context`, { cause }); }
+}
+async function startRex(plan: OwnedRexPlan, options: Bounds) {
+  const ms = timeout(options), startDeadline = Date.now() + ms;
+  if (options.signal?.aborted) throw new RexFault("cancellation", "Start cancelled before claim");
+  const { env, clientTimeout } = validatePlan(plan);
+  const journal = openOwnedClaimJournal({
+    journal: plan.journal, state: plan.state, nonce: plan.nonce,
+    fileMismatch: () => new Error("Owned Rex journal or claim file mismatch"),
+    validateInitial: saved => { if (saved !== JSON.stringify({ version: 1, phase: "prepared", runId: plan.runId, nonce: plan.nonce })) throw new Error("Owned Rex journal identity or phase mismatch"); },
+    claimFailure: cause => new Error("Owned Rex start claim failed; retain context", { cause }),
+    claimMismatch: () => new Error("Owned Rex claim identity mismatch"),
+    journalFailure: cause => new RexFault("persistence", "Owned Rex journal identity mismatch", cause),
+  });
+  missing(plan.socket); missing(plan.anchor.ready); missing(plan.anchor.release);
+  journal.claim();
+  let phase: "starting" | "server-ready" | "unknown" = "starting";
+  let operation = "start", failure: unknown, serverPid: number | undefined, identity: RexIdentity | undefined;
+  let serverExit: { code: number | null; signal: NodeJS.Signals | null } | undefined;
+  let failureInfo: { category: RexFailureCategory; operation: string } | undefined;
+  let clientRoot: "not-started" | "exited" | "unknown" | undefined;
+  const stopClient = new AbortController();
+  const persist = () => {
+    try { journal.persist(() => JSON.stringify({ version: 1, phase, runId: plan.runId, nonce: plan.nonce, ...(serverPid ? { serverPid } : {}), ...(identity ? { identity } : {}), ...(serverExit ? { serverExit } : {}), ...(clientRoot ? { clientRoot } : {}), ...(failureInfo ? { failure: failureInfo } : {}) })); }
+    catch (cause) { throw new RexFault("persistence", "Owned Rex journal persistence failed", cause); }
+  };
+  const unknown = (cause: unknown) => {
+    if (phase === "unknown") return;
+    phase = "unknown"; failure = cause;
+    failureInfo = { category: cause instanceof RexFault ? cause.category : "ownership", operation };
+    stopClient.abort();
+    try { persist(); } catch (error) { failure = new AggregateError([cause, error], "Owned Rex unknown persistence failed"); }
+  };
+  try { persist(); } catch (cause) { unknown(cause); throw failure; }
+  if (options.signal?.aborted || Date.now() >= startDeadline) {
+    unknown(new RexFault(options.signal?.aborted ? "cancellation" : "deadline", "Owned Rex start ended before spawn")); throw failure;
+  }
+  let child;
+  try { child = spawn(plan.foreground.executable, [...plan.foreground.args], { env, stdio: "ignore" }); }
+  catch (cause) { unknown(new RexFault("server-exit", "Foreground spawn failed", cause)); throw failure; }
+  serverPid = child.pid;
+  child.on("error", cause => unknown(new RexFault("server-exit", "Foreground spawn failed", cause)));
+  child.on("exit", (code, signal) => {
+    serverExit = { code, signal };
+    if (phase !== "unknown") unknown(new RexFault("server-exit", "Foreground server exited unexpectedly"));
+    else { try { persist(); } catch (cause) { failure = new AggregateError([failure, cause], "Owned Rex exit persistence failed"); } }
+  });
+  child.unref();
+  try { persist(); } catch (cause) { unknown(cause); throw failure; }
+  const check = () => { if (phase === "unknown") throw new Error("Owned Rex outcome unknown; retain context", { cause: failure }); };
+  const socket = () => {
+    const s = lstatSync(plan.socket);
+    if (!s.isSocket() || (s.mode & 0o7777) !== 0o600 || (process.getuid && s.uid !== process.getuid())) throw new RexFault("ownership", "Owned Rex socket ownership mismatch");
+    return { dev: s.dev, ino: s.ino };
+  };
+  let socketId: { dev: number; ino: number };
+  const verify = () => {
+    check(); journal.checkClaim(); journal.checkJournal(); validatePlan(plan);
+    const current = socket();
+    if (!socketId || current.dev !== socketId.dev || current.ino !== socketId.ino) throw new RexFault("ownership", "Owned Rex socket replaced");
+  };
+  const request = async (until: number, signal?: AbortSignal): Promise<unknown> => {
+    clientRoot = "unknown";
+    try {
+      const result = await requestRexIdentity({ executable: plan.foreground.executable, endpoint: `unix://${plan.socket}`, env, clientTimeout, until, signal, stopSignal: stopClient.signal });
+      clientRoot = result.root;
+      return result.data;
+    } catch (cause) {
+      if (cause instanceof RexClientFault) { clientRoot = cause.root; throw new RexFault(cause.category, cause.message, cause); }
+      throw cause;
+    }
+  };
+  const readIdentity = async (until: number, signal?: AbortSignal) => {
+    verify();
+    const data: any = await request(until, signal);
+    verify();
+    if (Date.now() >= until) throw new RexFault("deadline", "Owned Rex identity verification deadline exceeded");
+    if (!serverPid) throw new RexFault("server-exit", "Foreground PID unavailable");
+    try { return Object.freeze(decodeRexIdentity(data, identity ?? { endpoint: `unix://${plan.socket}`, pid: serverPid, instance_id: data?.instance_id, host_id: data?.host_id })); }
+    catch (cause) { throw new RexFault("metadata", "Selected Rex identity invalid", cause); }
+  };
+  let busy = false;
+  const run = async (op: "start" | "inspect", options: Bounds, initialDeadline?: number) => {
+    const budget = timeout(options), until = initialDeadline ?? Date.now() + budget;
+    if (busy) throw new Error("Owned Rex operation already in progress");
+    check(); busy = true; operation = op;
+    try {
+      if (options.signal?.aborted) throw new RexFault("cancellation", "Owned Rex operation cancelled");
+      if (op === "start") {
+        while (true) {
+          check(); if (options.signal?.aborted) throw new RexFault("cancellation", "Owned Rex start cancelled");
+          try { socketId = socket(); break; } catch (e: any) { if (e?.code !== "ENOENT") throw e; }
+          if (Date.now() >= until - 250) throw new RexFault("deadline", "Owned Rex socket deadline exceeded");
+          await new Promise(resolve => setTimeout(resolve, Math.min(10, Math.max(1, until - 250 - Date.now()))));
+        }
+      }
+      const selected = await readIdentity(until, options.signal);
+      check();
+      if (Date.now() >= until) throw new RexFault("deadline", "Owned Rex operation deadline exceeded before persistence");
+      identity = selected; phase = "server-ready"; persist();
+      if (Date.now() >= until) throw new RexFault("deadline", "Owned Rex operation deadline exceeded during persistence");
+      return selected;
+    } catch (cause) {
+      const wasUnknown = phase === "unknown";
+      unknown(cause);
+      if (wasUnknown && clientRoot) {
+        failure = new AggregateError([failure, cause], "Owned Rex server and client failures");
+        try { persist(); } catch (error) { failure = new AggregateError([failure, error], "Owned Rex client-state persistence failed"); }
+      }
+      throw new Error(`Owned Rex ${op} failed (run ${plan.runId}, context ${plan.contextRoot}); retain context`, { cause: failure });
+    }
+    finally { busy = false; }
+  };
+  const selected = await run("start", { timeoutMs: ms, signal: options.signal }, startDeadline);
+  return Object.freeze({ identity: selected, inspect: (o: Bounds) => run("inspect", o) });
 }

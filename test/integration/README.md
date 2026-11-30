@@ -28,6 +28,27 @@ actual process and block metadata to the nonce handshake, and attest pane PATH
 and executable use. Hashes do not freeze files or dynamic dependencies. No Rex
 runtime, Pi model or parent integration coverage is claimed here.
 
+## Rex server identity controller (synthetic fixtures only)
+
+`startOwnedRexServer` claims a plan prepared in the same process, starts its
+foreground root and joins the selected Unix socket and fixed, direct `whoami`
+metadata client to that root PID. It pins the selected instance and host for
+subsequent serialized inspection. It does not create a session or driver
+context, and provides no server shutdown or cleanup authority. Unknown outcomes
+retain the claim and artifacts; they are not safely retried or adopted.
+Metadata-client records distinguish a spawn failure without a PID (`not-started`),
+an observed direct-root `exit` (`exited`), and an unconfirmed root (`unknown`).
+Stream close alone is not exit evidence; neither a root exit nor client signalling
+proves descendant exit. The prepared plan is process-local and cannot be adopted
+or resumed after a restart.
+
+This partial controller has only synthetic fixture evidence and must not be used
+for a live backend run until separately reviewed safe shutdown exists. Direct
+metadata queries do not attest the private client shim, peer process tree,
+no-fallback behavior, pane environment or frozen dynamic dependencies. The
+profile is neither copied nor cleaned. Live Rex, Pi, model, and parent evidence
+remain separate gates.
+
 ## Rex metadata decoder limits
 
 `rex-metadata.ts` is a pure test-only selected-field boundary based on exported

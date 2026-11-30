@@ -1,11 +1,13 @@
 import { describe, it, before, after, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, appendFileSync, readFileSync, mkdirSync, rmSync, existsSync, readdirSync, symlinkSync, chmodSync, realpathSync, statSync, renameSync, watch } from "node:fs";
+import { mkdtempSync, writeFileSync, appendFileSync, readFileSync, mkdirSync, rmSync, existsSync, readdirSync, symlinkSync, chmodSync, realpathSync, statSync, renameSync, unlinkSync, watch } from "node:fs";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { execFileSync, spawn } from "node:child_process";
+import { EventEmitter, getEventListeners } from "node:events";
+import { PassThrough } from "node:stream";
 import { visibleWidth } from "@mariozechner/pi-tui";
 import * as subagentsModule from "../pi-extension/subagents/index.ts";
 import { watchSubagent } from "../pi-extension/subagents/runtime.ts";
@@ -23,6 +25,455 @@ import { prepareRouting, buildRoutingEnvironment, buildRoutingBootstrapEnvironme
 import { prepareOwnedTmuxPlan, startOwnedTmuxContext } from "./integration/owned-tmux.ts";
 import { openOwnedClaimJournal } from "./integration/owned-claim-journal.ts";
 import { invokeStarted, waitForSession, completionScenario, questionScenario, restrictedResumeScenario } from "./integration/scenario-runner.ts";
+
+describe("owned Rex server metadata client lifecycle", () => {
+  function fake(pid?: number) {
+    const child = new EventEmitter() as any;
+    child.pid = pid; child.stdout = new PassThrough(); child.unref = () => {};
+    child.kill = () => true;
+    return child;
+  }
+  async function run(child: any, signal?: AbortSignal) {
+    const { requestRexIdentity } = await import("./integration/rex-identity-client.ts");
+    return requestRexIdentity({ executable: "/synthetic/client", endpoint: "unix:///synthetic/socket", env: {}, clientTimeout: 1000, until: Date.now() + 400, signal, stopSignal: new AbortController().signal }, (() => child) as any);
+  }
+  it("decodes UTF-8 split across client output chunks", async () => {
+    const child = fake(17), pending = run(child); await new Promise(r => setImmediate(r));
+    const bytes = Buffer.from(JSON.stringify({ instance: "synthetic-é" }));
+    const split = bytes.indexOf(Buffer.from("é")) + 1;
+    child.stdout.write(bytes.subarray(0, split)); child.stdout.write(bytes.subarray(split));
+    child.emit("exit", 0, null); child.emit("close", 0, null);
+    assert.deepEqual(await pending, { data: { instance: "synthetic-é" }, root: "exited" });
+  });
+  for (const [label, bytes] of [["invalid", Buffer.concat([Buffer.from('{"instance_id":"'), Buffer.from([0xff]), Buffer.from('"}')])], ["incomplete", Buffer.concat([Buffer.from('{"instance_id":"'), Buffer.from([0xc3])])]] as const) it(`rejects malformed UTF-8 metadata ${label}`, async () => {
+    const child = fake(20), pending = run(child); await new Promise(r => setImmediate(r));
+    child.stdout.write(bytes);
+    child.emit("exit", 0, null); child.emit("close", 0, null);
+    await assert.rejects(pending, (e: any) => { assert.equal(e.category, "metadata"); assert.equal(e.root, "exited"); assert.ok(e.cause); return true; });
+  });
+  it("enforces the client output limit in bytes", async () => {
+    const valid = fake(18), first = run(valid); await new Promise(r => setImmediate(r));
+    const payload = Buffer.from(JSON.stringify({ value: "é".repeat(32761) }));
+    assert.equal(payload.length, 65534);
+    valid.stdout.write(payload); valid.emit("exit", 0, null); valid.emit("close", 0, null);
+    assert.equal(((await first).data as any).value.length, 32761);
+    const oversized = fake(19), second = run(oversized); await new Promise(r => setImmediate(r));
+    oversized.stdout.write(Buffer.alloc(65537, 0x20)); oversized.emit("exit", null, "SIGTERM");
+    await assert.rejects(second, (e: any) => { assert.match(e.message, /exceeds limit/); assert.equal(e.root, "exited"); return true; });
+  });
+  it("never equates async spawn error and stream close with observed root exit", async () => {
+    const child = fake(); const promise = run(child);
+    await new Promise(r => setImmediate(r));
+    child.emit("error", new Error("spawn ENOENT")); child.emit("close", -2, null);
+    await assert.rejects(promise, (e: any) => { assert.equal(e.root, "not-started"); assert.match(e.cause.message, /spawn ENOENT/); return true; });
+  });
+  it("retains cancellation and a subsequent no-PID spawn error without asserting exit", async () => {
+    const child = fake(), abort = new AbortController(), pending = run(child, abort.signal);
+    await new Promise(r => setImmediate(r)); abort.abort(); child.emit("error", new Error("late spawn ENOENT"));
+    await assert.rejects(pending, (e: any) => {
+      assert.equal(e.category, "cancellation"); assert.equal(e.root, "not-started");
+      assert.match(e.cause.errors.map((x: Error) => x.message).join(" "), /late spawn ENOENT/); return true;
+    });
+  });
+  it("records exit despite a retained pipe and never treats close alone as exit", async () => {
+    const exited = fake(11), first = run(exited);
+    await new Promise(r => setImmediate(r)); exited.emit("exit", 0, null);
+    await assert.rejects(first, (e: any) => { assert.equal(e.root, "exited"); return true; });
+    const unknown = fake(12), second = run(unknown);
+    await new Promise(r => setImmediate(r)); unknown.emit("close", 0, null);
+    await assert.rejects(second, (e: any) => { assert.equal(e.root, "unknown"); return true; });
+  });
+  it("bounds unconfirmed termination and preserves both signal errors despite late events", async () => {
+    const child = fake(13), abort = new AbortController();
+    child.kill = (signal: string) => { throw new Error(`failed ${signal}`); };
+    const pending = run(child, abort.signal); await new Promise(r => setImmediate(r)); abort.abort();
+    let failure: any;
+    try { await pending; assert.fail("request succeeded"); } catch (e) { failure = e; }
+    assert.equal(failure.root, "unknown");
+    const flatten = (e: any): string => !e ? "" : `${e.message} ${flatten(e.cause)} ${(e.errors || []).map(flatten).join(" ")}`;
+    assert.match(flatten(failure), /failed SIGTERM/); assert.match(flatten(failure), /failed SIGKILL/);
+    child.emit("exit", 0, null); child.emit("close", 0, null); child.emit("error", new Error("late")); abort.abort();
+    assert.equal(failure.root, "unknown");
+    assert.equal(child.listenerCount("exit"), 0); assert.equal(child.listenerCount("close"), 0);
+    assert.equal(getEventListeners(abort.signal, "abort").length, 0);
+  });
+  it("reports rejected signal attempts without claiming exit", async () => {
+    const child = fake(15), abort = new AbortController(); child.kill = () => false;
+    const pending = run(child, abort.signal); await new Promise(r => setImmediate(r)); abort.abort();
+    child.emit("error", new Error("signal emitted error"));
+    await assert.rejects(pending, (e: any) => {
+      assert.equal(e.root, "unknown");
+      const details = e.cause.errors.map((x: Error) => x.message).join(" ");
+      assert.match(details, /SIGTERM.*not accepted.*SIGKILL.*not accepted/);
+      assert.match(details, /signal emitted error/);
+      return true;
+    });
+  });
+  it("does not accept late success when event-loop delay passes the request deadline", async () => {
+    const child = fake(16), pending = run(child); await new Promise(r => setImmediate(r));
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
+    child.stdout.write('{}'); child.emit("exit", 0, null); child.emit("close", 0, null);
+    await assert.rejects(pending, (e: any) => { assert.equal(e.category, "deadline"); assert.equal(e.root, "exited"); return true; });
+  });
+  it("handles duplicate exit and close without changing successful result", async () => {
+    const child = fake(14), pending = run(child); await new Promise(r => setImmediate(r));
+    child.stdout.write('{"ok":true}'); child.emit("exit", 0, null); child.emit("exit", 1, null); child.emit("close", 0, null);
+    assert.deepEqual(await pending, { data: { ok: true }, root: "exited" });
+    child.emit("close", 1, null); child.emit("error", new Error("late"));
+    assert.equal(child.listenerCount("exit"), 0); assert.equal(child.listenerCount("close"), 0);
+  });
+});
+
+describe("owned Rex server", () => {
+  const hash = (p: string) => createHash("sha256").update(readFileSync(p)).digest("hex");
+  async function fixture(badInterpreter = false) {
+    const { prepareOwnedRexPlan, startOwnedRexServer: start } = await import("./integration/owned-rex.ts");
+    let startCalled = false;
+    const startOwnedRexServer: typeof start = (...args) => { startCalled = true; return start(...args); };
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "rsv-"))), profile = join(root, "profile"), executable = join(root, "fake");
+    mkdirSync(profile, { mode: 0o700 });
+    const node = realpathSync(process.execPath);
+    writeFileSync(executable, `#!${badInterpreter ? "/nonexistent-synthetic-interpreter" : node}\n` + `
+const fs = require('node:fs'), net = require('node:net'), path = require('node:path');
+const a = process.argv.slice(2), value = flag => a[a.indexOf(flag)+1];
+if (a[0] === 'server') {
+  const state = value('--state-dir'), root = path.dirname(state), fixture = path.join(root,'fixture');
+  const j = JSON.parse(fs.readFileSync(path.join(state,'journal.json'))), sock = value('--listen').slice(7);
+  fs.writeFileSync(path.join(fixture,'server.json'), JSON.stringify({pid:process.pid,nonce:j.nonce,args:a,keys:Object.keys(process.env).sort()}));
+  const mode = JSON.parse(fs.readFileSync(path.join(fixture,'mode.json')));
+  if (mode.earlyExit) { fs.writeFileSync(path.join(fixture,'server-exit'),'exit'); process.exit(3); }
+  process.on('SIGTERM', () => fs.writeFileSync(path.join(fixture,'server-signal'), 'signal'));
+  process.umask(0o177); const s = net.createServer(); s.listen(sock);
+  const timer = setInterval(() => {
+    try { const v=JSON.parse(fs.readFileSync(path.join(fixture,'release.json'))); if(v.pid===process.pid && v.nonce===j.nonce) { clearInterval(timer); s.close(); fs.writeFileSync(path.join(fixture,'server-exit'),'exit'); } } catch(e) { if(e.code!=='ENOENT') throw e; }
+  }, 10);
+  setTimeout(() => { clearInterval(timer); s.close(); }, 15000).unref();
+} else {
+  const endpoint=value('--server'), state=path.dirname(endpoint.slice(7)), fixture=path.join(path.dirname(state),'fixture');
+  const mode=JSON.parse(fs.readFileSync(path.join(fixture,'mode.json'))), server=JSON.parse(fs.readFileSync(path.join(fixture,'server.json')));
+  fs.appendFileSync(path.join(fixture,'requests'),JSON.stringify({args:a,keys:Object.keys(process.env).sort(),pid:process.pid})+'\\n');
+  if(mode.stall) { process.on('SIGTERM', () => { fs.writeFileSync(path.join(fixture,'client-term'),'term'); if(!mode.ignoreTerm) process.exit(0); }); setTimeout(()=>process.exit(0),10000); }
+  else if(mode.malformed) process.stdout.write('{');
+  else process.stdout.write(JSON.stringify({ endpoint: mode.endpoint || endpoint, pid: mode.pid || server.pid, instance_id: mode.instance || 'synthetic-instance', host_id: mode.host || 'synthetic-host', rex_version: mode.version || '0.1.0-preview.25', api_revision: 24 }));
+}
+`, { mode: 0o700 });
+    const plan = prepareOwnedRexPlan({ contextRoot: join(root, "ctx"), runId: "fixture-run", profile, nodePath: node, nodeSha256: hash(node), clientPath: executable, clientSha256: hash(executable), timeoutMs: 1000 });
+    writeFileSync(join(plan.fixture, "mode.json"), "{}");
+    async function release(noSpawn = false, retain = false) {
+      const server = join(plan.fixture, "server.json");
+      if (startCalled && !noSpawn) {
+        const until = Date.now() + 3000;
+        while (!existsSync(server) && Date.now() < until) await new Promise(r => setTimeout(r, 10));
+        assert.equal(existsSync(server), true, `fixture launch outcome uncertain; retain ${root}`);
+      }
+      if (existsSync(server)) {
+        const { pid, nonce } = JSON.parse(readFileSync(server, "utf8"));
+        writeFileSync(join(plan.fixture, "release.json"), JSON.stringify({ pid, nonce }));
+        const until = Date.now() + 3000;
+        while (!existsSync(join(plan.fixture, "server-exit")) && Date.now() < until) await new Promise(r => setTimeout(r, 10));
+        assert.equal(existsSync(join(plan.fixture, "server-exit")), true, `fixture ownership uncertain; retain ${root}`);
+        // Signal 0 is a liveness observation only for this nonce-bound fixture PID.
+        const end = Date.now() + 3000; let exited = false;
+        while (Date.now() < end) {
+          try { process.kill(pid, 0); } catch (e: any) { if (e.code === "ESRCH") { exited = true; break; } throw e; }
+          await new Promise(r => setTimeout(r, 10));
+        }
+        assert.equal(exited, true, `fixture process exit unconfirmed; retain ${root}`);
+      }
+      if (noSpawn) assert.equal(existsSync(server), false, `unexpected fixture receipt; retain ${root}`);
+      if (!retain) rmSync(root, { recursive: true, force: true });
+    }
+    return { plan, startOwnedRexServer, release, root };
+  }
+  for (const stage of ["final synchronous verification", "ready persistence"]) it(`rejects a deadline crossed during ${stage}`, async () => {
+    if (process.env.REX_TEST_FINAL_CLOCK !== stage) {
+      execFileSync(process.execPath, ["--test", `--test-name-pattern=rejects a deadline crossed during ${stage}`, fileURLToPath(import.meta.url)], { env: { REX_TEST_FINAL_CLOCK: stage }, timeout: 15000, stdio: "pipe" });
+      return;
+    }
+    const f = await fixture();
+    const { createRequire, syncBuiltinESMExports } = await import("node:module");
+    const fs = createRequire(import.meta.url)("node:fs");
+    const originalRead = fs.readFileSync, originalRename = fs.renameSync, originalNow = Date.now;
+    let advanced = false;
+    try {
+      fs.readFileSync = function(path: any, ...args: any[]) {
+        const result = originalRead.call(this, path, ...args);
+        if (stage === "final synchronous verification" && !advanced && path === join(f.plan.privateBin, ".routing.json") && existsSync(join(f.plan.fixture, "requests"))) {
+          advanced = true; Date.now = () => originalNow() + 10000;
+        }
+        return result;
+      };
+      fs.renameSync = function(from: any, to: any) {
+        const result = originalRename.call(this, from, to);
+        if (stage === "ready persistence" && !advanced && to === f.plan.journal && JSON.parse(originalRead(to, "utf8")).phase === "server-ready") {
+          advanced = true; Date.now = () => originalNow() + 10000;
+        }
+        return result;
+      };
+      syncBuiltinESMExports();
+      await assert.rejects(f.startOwnedRexServer(f.plan, { timeoutMs: 2500 }), (e: any) => {
+        const text = (x: any): string => !x ? "" : `${x.message} ${text(x.cause)} ${(x.errors || []).map(text).join(" ")}`;
+        assert.match(text(e), /deadline/i); return true;
+      });
+      assert.equal(advanced, true);
+      const record = JSON.parse(originalRead(f.plan.journal, "utf8"));
+      assert.equal(record.phase, "unknown"); assert.equal(record.failure.category, "deadline");
+      assert.equal(readFileSync(join(f.plan.fixture, "requests"), "utf8").trim().split("\n").length, 1);
+    } finally {
+      fs.readFileSync = originalRead; fs.renameSync = originalRename; syncBuiltinESMExports(); Date.now = originalNow;
+      await f.release();
+    }
+  });
+  it("starts exactly one foreground server and pins direct-client identity", async () => {
+    const f = await fixture();
+    try {
+      const c = await f.startOwnedRexServer(f.plan, { timeoutMs: 2500 });
+      assert.equal(Object.isFrozen(c.identity), true);
+      assert.deepEqual(await c.inspect({ timeoutMs: 2500 }), c.identity);
+      const server = JSON.parse(readFileSync(join(f.plan.fixture, "server.json"), "utf8"));
+      assert.deepEqual(server.args, f.plan.foreground.args);
+      assert.deepEqual(server.keys.filter((k: string) => k !== "__CF_USER_TEXT_ENCODING"), Object.keys(f.plan.environment).sort());
+      const calls = readFileSync(join(f.plan.fixture, "requests"), "utf8").trim().split("\n").map(s => JSON.parse(s));
+      assert.equal(calls.length, 2);
+      for (const call of calls) {
+        assert.deepEqual(call.args.slice(0,4), ["--server", `unix://${f.plan.socket}`, "--autostart=false", "--timeout"]);
+        assert.match(call.args[4], /^[1-9][0-9]*ms$/); assert.ok(parseInt(call.args[4]) <= 1000);
+        assert.deepEqual(call.args.slice(5), ["whoami", "--json"]);
+        assert.deepEqual(call.keys.filter((k: string) => k !== "__CF_USER_TEXT_ENCODING"), Object.keys(f.plan.environment).sort());
+      }
+      assert.equal(JSON.parse(readFileSync(f.plan.journal, "utf8")).phase, "server-ready");
+      await assert.rejects(f.startOwnedRexServer(f.plan, { timeoutMs: 2500 }));
+      assert.equal(existsSync(join(f.plan.fixture, "server-signal")), false);
+    } finally { await f.release(); }
+  });
+  for (const mode of [{ malformed: true }, { pid: 1 }, { endpoint: "unix:///wrong" }, { version: "unsupported" }]) it(`fails closed on ${JSON.stringify(mode)}`, async () => {
+    const f = await fixture();
+    try {
+      writeFileSync(join(f.plan.fixture, "mode.json"), JSON.stringify(mode));
+      await assert.rejects(f.startOwnedRexServer(f.plan, { timeoutMs: 2500 }));
+      assert.equal(JSON.parse(readFileSync(f.plan.journal, "utf8")).phase, "unknown");
+      await assert.rejects(f.startOwnedRexServer(f.plan, { timeoutMs: 2500 }));
+      assert.equal(readFileSync(join(f.plan.fixture, "requests"), "utf8").trim().split("\n").length, 1);
+    } finally { await f.release(); }
+  });
+  for (const mode of [{ host: "other-host" }, { instance: "other-instance" }]) it(`rejects identity drift ${JSON.stringify(mode)} and retains unknown without retry`, async () => {
+    const f = await fixture();
+    try {
+      const c = await f.startOwnedRexServer(f.plan, { timeoutMs: 2500 });
+      writeFileSync(join(f.plan.fixture, "mode.json"), JSON.stringify(mode));
+      await assert.rejects(c.inspect({ timeoutMs: 2500 }));
+      await assert.rejects(c.inspect({ timeoutMs: 2500 }));
+      assert.equal(JSON.parse(readFileSync(f.plan.journal, "utf8")).phase, "unknown");
+      assert.equal(readFileSync(join(f.plan.fixture, "requests"), "utf8").trim().split("\n").length, 2);
+    } finally { await f.release(); }
+  });
+  for (const artifact of ["socket", "ready", "release", "claim"] as const) it(`rejects preexisting ${artifact} before foreground spawn`, async () => {
+    const f = await fixture();
+    try {
+      const path = artifact === "socket" ? f.plan.socket : artifact === "ready" ? f.plan.anchor.ready : artifact === "release" ? f.plan.anchor.release : join(f.plan.state, "start.lock");
+      writeFileSync(path, "foreign", { mode: 0o600 });
+      await assert.rejects(f.startOwnedRexServer(f.plan, { timeoutMs: 2000 }));
+      assert.equal(readFileSync(path, "utf8"), "foreign");
+      assert.equal(existsSync(join(f.plan.fixture, "server.json")), false);
+      assert.equal(existsSync(join(f.plan.fixture, "requests")), false);
+      if (artifact !== "claim") assert.equal(existsSync(join(f.plan.state, "start.lock")), false);
+      assert.equal(JSON.parse(readFileSync(f.plan.journal, "utf8")).phase, "prepared");
+    } finally { await f.release(true); }
+  });
+  it("rejects pre-cancellation and changed prepared configuration before claiming", async () => {
+    const f = await fixture();
+    try {
+      const abort = new AbortController(); abort.abort();
+      await assert.rejects(f.startOwnedRexServer(f.plan, { timeoutMs: 2000, signal: abort.signal }));
+      assert.equal(existsSync(join(f.plan.state, "start.lock")), false);
+      writeFileSync(f.plan.config, "changed");
+      await assert.rejects(f.startOwnedRexServer(f.plan, { timeoutMs: 2000 }));
+      assert.equal(existsSync(join(f.plan.state, "start.lock")), false);
+      assert.equal(existsSync(join(f.plan.fixture, "server.json")), false);
+    } finally { await f.release(true); }
+  });
+  it("rejects forged plans and changed routing manifest before spawn", async () => {
+    const f = await fixture();
+    try {
+      await assert.rejects(f.startOwnedRexServer(Object.freeze({ ...f.plan }), { timeoutMs: 2000 }));
+      appendFileSync(join(f.plan.privateBin, ".routing.json"), " ");
+      await assert.rejects(f.startOwnedRexServer(f.plan, { timeoutMs: 2000 }));
+      assert.equal(existsSync(join(f.plan.state, "start.lock")), false);
+    } finally { await f.release(true); }
+  });
+  it("records asynchronous foreground spawn failure without inventing an exit or retrying", async () => {
+    const f = await fixture(true);
+    try {
+      await assert.rejects(f.startOwnedRexServer(f.plan, { timeoutMs: 2000 }), (e: any) => {
+        assert.match(e.message, /fixture-run/); assert.ok(e.message.includes(f.plan.contextRoot));
+        const text = (x: any): string => !x ? "" : `${x.message} ${text(x.cause)} ${(x.errors || []).map(text).join(" ")}`;
+        assert.match(text(e), /Foreground spawn failed/); assert.match(text(e), /ENOENT/); return true;
+      });
+      const record = JSON.parse(readFileSync(f.plan.journal, "utf8"));
+      assert.equal(record.phase, "unknown"); assert.deepEqual(record.failure, { category: "server-exit", operation: "start" });
+      assert.equal("serverPid" in record, false); assert.equal("serverExit" in record, false);
+      assert.equal(existsSync(join(f.plan.fixture, "requests")), false);
+      assert.equal(existsSync(join(f.plan.fixture, "server.json")), false);
+      await assert.rejects(f.startOwnedRexServer(f.plan, { timeoutMs: 2000 }));
+    } finally { await f.release(true, true); }
+  });
+  for (const both of [false, true]) it(`retains pre-spawn journal collision${both ? " and failed unknown persistence" : ""}`, async () => {
+    const f = await fixture();
+    try {
+      const before = readFileSync(f.plan.journal, "utf8"), first = join(f.plan.state, "journal.1.tmp"), second = join(f.plan.state, "journal.2.tmp");
+      writeFileSync(first, "foreign-first", { mode: 0o600 });
+      if (both) writeFileSync(second, "foreign-second", { mode: 0o600 });
+      await assert.rejects(f.startOwnedRexServer(f.plan, { timeoutMs: 2000 }), (e: any) => {
+        assert.match(e.message, /fixture-run/); assert.ok(e.message.includes(f.plan.contextRoot));
+        if (both) {
+          assert.ok(e.cause instanceof AggregateError); assert.equal(e.cause.errors.length, 2);
+          for (const error of e.cause.errors) { assert.equal(error.category, "persistence"); assert.equal(error.cause.code, "EEXIST"); }
+        } else { assert.equal(e.cause.category, "persistence"); assert.equal(e.cause.cause.code, "EEXIST"); }
+        return true;
+      });
+      assert.equal(readFileSync(first, "utf8"), "foreign-first");
+      if (both) { assert.equal(readFileSync(second, "utf8"), "foreign-second"); assert.equal(readFileSync(f.plan.journal, "utf8"), before); }
+      else { const record = JSON.parse(readFileSync(f.plan.journal, "utf8")); assert.equal(record.phase, "unknown"); assert.deepEqual(record.failure, { category: "persistence", operation: "start" }); }
+      assert.equal(readFileSync(join(f.plan.state, "start.lock"), "utf8"), f.plan.nonce);
+      assert.equal(existsSync(join(f.plan.fixture, "server.json")), false); assert.equal(existsSync(join(f.plan.fixture, "requests")), false);
+      await assert.rejects(f.startOwnedRexServer(f.plan, { timeoutMs: 2000 }));
+    } finally { await f.release(true, true); }
+  });
+  it("retains the directly spawned root when post-spawn journal persistence collides", async () => {
+    const f = await fixture();
+    try {
+      const collision = join(f.plan.state, "journal.2.tmp"); writeFileSync(collision, "foreign-second", { mode: 0o600 });
+      await assert.rejects(f.startOwnedRexServer(f.plan, { timeoutMs: 2000 }), (e: any) => {
+        assert.match(e.message, /fixture-run/); assert.ok(e.message.includes(f.plan.contextRoot));
+        assert.equal(e.cause.category, "persistence"); assert.equal(e.cause.cause.code, "EEXIST"); return true;
+      });
+      const record = JSON.parse(readFileSync(f.plan.journal, "utf8"));
+      assert.equal(record.phase, "unknown"); assert.deepEqual(record.failure, { category: "persistence", operation: "start" });
+      assert.ok(Number.isInteger(record.serverPid) && record.serverPid > 0); assert.equal("serverExit" in record, false);
+      assert.equal(readFileSync(collision, "utf8"), "foreign-second");
+      assert.equal(readFileSync(join(f.plan.state, "start.lock"), "utf8"), f.plan.nonce);
+      assert.equal(existsSync(join(f.plan.fixture, "requests")), false);
+      await assert.rejects(f.startOwnedRexServer(f.plan, { timeoutMs: 2000 }));
+      const end = Date.now() + 3000, receipt = join(f.plan.fixture, "server.json");
+      while (!existsSync(receipt) && Date.now() < end) await new Promise(r => setTimeout(r, 10));
+      assert.equal(existsSync(receipt), true, `fixture launch uncertain; retain ${f.root}`);
+      const server = JSON.parse(readFileSync(receipt, "utf8")); assert.equal(server.pid, record.serverPid); assert.equal(server.nonce, f.plan.nonce);
+      assert.equal(existsSync(join(f.plan.fixture, "server-signal")), false);
+    } finally { await f.release(false, true); }
+  });
+  it("cancels startup client and rejects a concurrent start without another launch", async () => {
+    const f = await fixture();
+    try {
+      writeFileSync(join(f.plan.fixture, "mode.json"), JSON.stringify({ stall: true }));
+      const abort = new AbortController(), first = f.startOwnedRexServer(f.plan, { timeoutMs: 2500, signal: abort.signal });
+      const requests = join(f.plan.fixture, "requests"), end = Date.now() + 1500;
+      while (!existsSync(requests) && Date.now() < end) await new Promise(r => setTimeout(r, 10));
+      assert.equal(existsSync(requests), true);
+      await assert.rejects(f.startOwnedRexServer(f.plan, { timeoutMs: 2500 }));
+      abort.abort(); await assert.rejects(first);
+      const record = JSON.parse(readFileSync(f.plan.journal, "utf8"));
+      assert.equal(record.phase, "unknown"); assert.equal(record.clientRoot, "exited");
+      assert.equal(readFileSync(requests, "utf8").trim().split("\n").length, 1);
+      assert.equal(existsSync(join(f.plan.fixture, "server-signal")), false);
+    } finally { await f.release(); }
+  });
+  it("preserves server-exit and client-cancellation causes when exit interrupts a client", async () => {
+    const f = await fixture();
+    try {
+      const c = await f.startOwnedRexServer(f.plan, { timeoutMs: 2500 });
+      writeFileSync(join(f.plan.fixture, "mode.json"), JSON.stringify({ stall: true }));
+      const pending = c.inspect({ timeoutMs: 2500 });
+      const requests = join(f.plan.fixture, "requests"), end = Date.now() + 1500;
+      while (readFileSync(requests, "utf8").trim().split("\n").length < 2 && Date.now() < end) await new Promise(r => setTimeout(r, 10));
+      assert.equal(readFileSync(requests, "utf8").trim().split("\n").length, 2);
+      const { pid, nonce } = JSON.parse(readFileSync(join(f.plan.fixture, "server.json"), "utf8"));
+      writeFileSync(join(f.plan.fixture, "release.json"), JSON.stringify({ pid, nonce }));
+      await assert.rejects(pending, (e: any) => {
+        const text = (x: any): string => !x ? "" : `${x.message} ${text(x.cause)} ${(x.errors || []).map(text).join(" ")}`;
+        assert.match(text(e), /Foreground server exited unexpectedly/);
+        assert.match(text(e), /Metadata request cancelled/);
+        return true;
+      });
+      const record = JSON.parse(readFileSync(f.plan.journal, "utf8"));
+      assert.equal(record.phase, "unknown"); assert.equal(record.clientRoot, "exited");
+    } finally { await f.release(); }
+  });
+  it("rejects replacement of the pinned socket before another request", async () => {
+    const f = await fixture();
+    try {
+      const c = await f.startOwnedRexServer(f.plan, { timeoutMs: 2500 });
+      unlinkSync(f.plan.socket); writeFileSync(f.plan.socket, "foreign");
+      await assert.rejects(c.inspect({ timeoutMs: 2500 }));
+      assert.equal(JSON.parse(readFileSync(f.plan.journal, "utf8")).phase, "unknown");
+      assert.equal(readFileSync(join(f.plan.fixture, "requests"), "utf8").trim().split("\n").length, 1);
+    } finally { await f.release(); }
+  });
+  it("preserves unexpected foreground exit as unknown", async () => {
+    const f = await fixture();
+    try {
+      writeFileSync(join(f.plan.fixture, "mode.json"), JSON.stringify({ earlyExit: true }));
+      await assert.rejects(f.startOwnedRexServer(f.plan, { timeoutMs: 2000 }));
+      const record = JSON.parse(readFileSync(f.plan.journal, "utf8"));
+      assert.equal(record.phase, "unknown"); assert.equal(record.serverExit.code, 3);
+    } finally { await f.release(); }
+  });
+  it("serializes inspections and aborts only its direct metadata client", async () => {
+    const f = await fixture();
+    try {
+      const c = await f.startOwnedRexServer(f.plan, { timeoutMs: 2500 });
+      writeFileSync(join(f.plan.fixture, "mode.json"), JSON.stringify({ stall: true }));
+      const abort = new AbortController();
+      const pending = c.inspect({ timeoutMs: 2500, signal: abort.signal });
+      const requests = join(f.plan.fixture, "requests"), end = Date.now() + 1500;
+      while (readFileSync(requests, "utf8").trim().split("\n").length < 2 && Date.now() < end) await new Promise(r => setTimeout(r, 10));
+      assert.equal(readFileSync(requests, "utf8").trim().split("\n").length, 2);
+      await assert.rejects(c.inspect({ timeoutMs: 2500 }), /already in progress/);
+      abort.abort(); await assert.rejects(pending);
+      const record = JSON.parse(readFileSync(f.plan.journal, "utf8"));
+      assert.equal(record.phase, "unknown"); assert.equal(record.clientRoot, "exited");
+      assert.equal(existsSync(join(f.plan.fixture, "server-signal")), false);
+      await assert.rejects(c.inspect({ timeoutMs: 2500 }));
+    } finally { await f.release(); }
+  });
+  it("detects journal replacement and retains the replacement without another request", async () => {
+    const f = await fixture();
+    try {
+      const c = await f.startOwnedRexServer(f.plan, { timeoutMs: 2500 });
+      const previous = readFileSync(f.plan.journal);
+      renameSync(f.plan.journal, join(f.plan.state, "old-journal"));
+      writeFileSync(f.plan.journal, previous, { mode: 0o600 });
+      await assert.rejects(c.inspect({ timeoutMs: 2500 }));
+      assert.deepEqual(readFileSync(f.plan.journal), previous);
+      assert.equal(readFileSync(join(f.plan.fixture, "requests"), "utf8").trim().split("\n").length, 1);
+      await assert.rejects(c.inspect({ timeoutMs: 2500 }));
+    } finally { await f.release(); }
+  });
+  it("records claim drift and retains a journal-persistence failure", async () => {
+    const f = await fixture();
+    try {
+      const c = await f.startOwnedRexServer(f.plan, { timeoutMs: 2500 });
+      writeFileSync(join(f.plan.state, "start.lock"), "foreign");
+      await assert.rejects(c.inspect({ timeoutMs: 2500 }), e => {
+        let current: any = e; let aggregate = false;
+        while (current) { if (current instanceof AggregateError) { aggregate = true; break; } current = current.cause; }
+        assert.equal(aggregate, true); return true;
+      });
+      assert.equal(JSON.parse(readFileSync(f.plan.journal, "utf8")).phase, "server-ready");
+      await assert.rejects(c.inspect({ timeoutMs: 2500 }));
+    } finally { await f.release(); }
+  });
+  it("bounds a stalled direct client and never signals the server", async () => {
+    const f = await fixture();
+    try {
+      writeFileSync(join(f.plan.fixture, "mode.json"), JSON.stringify({ stall: true, ignoreTerm: true }));
+      await assert.rejects(f.startOwnedRexServer(f.plan, { timeoutMs: 1200 }));
+      const record = JSON.parse(readFileSync(f.plan.journal, "utf8"));
+      assert.equal(record.phase, "unknown"); assert.equal(record.clientRoot, "exited");
+      assert.equal(existsSync(join(f.plan.fixture, "client-term")), true);
+      assert.equal(existsSync(join(f.plan.fixture, "server-signal")), false);
+    } finally { await f.release(); }
+  });
+});
 
 describe("owned Rex preparation", () => {
   const hash = (p: string) => createHash("sha256").update(readFileSync(p)).digest("hex");

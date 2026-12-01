@@ -172,6 +172,24 @@ export function verifyOwnedRexPlan(plan: OwnedRexPlan): void {
   try { validatePlan(plan); } catch (cause) { throw new Error(`Owned Rex plan verification failed (run ${plan?.runId}, context ${plan?.contextRoot}); retain context`, { cause }); }
 }
 
+/** Build a session.create argument from a verified opt-in plan; this does not execute it. */
+export function buildOwnedRexAnchorSessionRequest(plan: OwnedRexPlan) {
+  verifyOwnedRexPlan(plan);
+  const consumer = plan.anchor.consumer;
+  if (!consumer) throw new Error("Owned Rex anchor consumer requires opt-in during preparation; legacy plans are unsupported");
+  const options = Object.freeze({
+    shell: "none" as const,
+    command: Object.freeze(["node", plan.anchor.script, consumer.config]),
+    cwd: plan.fixture,
+    path_prepend: Object.freeze([consumer.privateBin]),
+    exit: Object.freeze({ on_completion: false }),
+  });
+  const block = Object.freeze({ flavor: "com.superlogical.terminal.shell" as const, options });
+  const layout = Object.freeze({ block });
+  const window = Object.freeze({ window_label: plan.runId, layout });
+  return Object.freeze({ label: plan.runId, initial_windows: Object.freeze([window]) });
+}
+
 /** Starts only the foreground server; no session, driver environment, or shutdown authority. */
 export async function startOwnedRexServer(plan: OwnedRexPlan, options: Bounds) {
   try { return await startRex(plan, options); }

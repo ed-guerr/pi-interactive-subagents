@@ -54,6 +54,49 @@ describe("owned Rex anchor preparation", () => {
       chmodSync(c.config, 0o644); assert.throws(() => verifyOwnedRexPlan(p));
     } finally { rmSync(f.root, { recursive: true, force: true }); }
   });
+  it("builds a deeply frozen exact anchor session request without changing the fixture", async () => {
+    const api = await import("./integration/owned-rex.ts"); const f = fixture();
+    try {
+      const p = api.prepareOwnedRexPlan({ ...f.options, anchorConsumer: { version: 1, lifetimeMs: 1000 } });
+      const snapshot = (dir: string): unknown => readdirSync(dir).sort().map(name => {
+        const path = join(dir, name), st = statSync(path);
+        return [name, st.mode & 0o7777, st.isDirectory() ? snapshot(path) : hash(path)];
+      });
+      const before = snapshot(p.contextRoot);
+      const build = (api as any).buildOwnedRexAnchorSessionRequest;
+      assert.equal(typeof build, "function", "anchor session request builder must be exported");
+      const first = build(p), second = build(p);
+      assert.deepEqual(first, { label: p.runId, initial_windows: [{ window_label: p.runId, layout: { block: {
+        flavor: "com.superlogical.terminal.shell", options: { shell: "none", command: ["node", p.anchor.script, p.anchor.consumer!.config], cwd: p.fixture, path_prepend: [p.anchor.consumer!.privateBin], exit: { on_completion: false } },
+      } } }] });
+      const frozen = (value: any) => { if (value && typeof value === "object") { assert.ok(Object.isFrozen(value)); for (const child of Object.values(value)) frozen(child); } };
+      frozen(first); frozen(second); assert.deepEqual(second, first); assert.notEqual(second, first);
+      assert.notEqual(p.anchor.consumer!.privateBin, p.privateBin);
+      assert.deepEqual(snapshot(p.contextRoot), before);
+      for (const name of ["node-producer.json", "node-producer.tmp", "anchor-ready.json", "anchor-ready.tmp", "anchor-release.json"]) assert.equal(existsSync(join(p.state, name)), false);
+    } finally { rmSync(f.root, { recursive: true, force: true }); }
+  });
+  it("rejects legacy plans only after shared verification", async () => {
+    const api = await import("./integration/owned-rex.ts"); const f = fixture();
+    try {
+      const p = api.prepareOwnedRexPlan(f.options);
+      const build = (api as any).buildOwnedRexAnchorSessionRequest;
+      assert.equal(typeof build, "function", "anchor session request builder must be exported");
+      assert.throws(() => build(p), /anchor consumer.*opt.in/i);
+      assert.throws(() => build({ ...p }), (e: any) => { assert.match(e.message, /plan verification failed/i); assert.match(String(e.cause), /provenance/i); return true; });
+    } finally { rmSync(f.root, { recursive: true, force: true }); }
+  });
+  it("preserves shared verification failure and cause for a tampered consumer", async () => {
+    const api = await import("./integration/owned-rex.ts"); const f = fixture();
+    try {
+      const p = api.prepareOwnedRexPlan({ ...f.options, anchorConsumer: { version: 1, lifetimeMs: 1000 } });
+      const build = (api as any).buildOwnedRexAnchorSessionRequest;
+      assert.equal(typeof build, "function", "anchor session request builder must be exported");
+      assert.throws(() => build({ ...p }), (e: any) => { assert.match(e.message, /plan verification failed/i); assert.match(String(e.cause), /provenance/i); return true; });
+      writeFileSync(p.anchor.consumer!.config, "{}");
+      assert.throws(() => build(p), (e: any) => { assert.match(e.message, /plan verification failed/i); assert.match(String(e.cause), /consumer file fingerprint/i); return true; });
+    } finally { rmSync(f.root, { recursive: true, force: true }); }
+  });
   it("validates options before creating the root and preserves dotted legacy IDs", async () => {
     const { prepareOwnedRexPlan } = await import("./integration/owned-rex.ts"); const f = fixture();
     try {

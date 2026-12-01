@@ -44,6 +44,13 @@ Rex block binding, attached cleanup, ownership, isolation, or model execution;
 a separately reviewed adapter and live preflight remain necessary. Retain partial
 contexts on failure; no adoption or repair is provided.
 
+`buildOwnedRexAnchorSessionRequest` re-verifies an opt-in plan and returns a
+frozen, single-window terminal request using the dedicated anchor bin. It reads
+pinned files during verification but does not create a session, launch anything,
+or grant execution or cleanup authority; repeated builds are not launch permits.
+The request has unit-fixture coverage only: native handling of its options,
+actual anchor execution and backend binding remain unexercised.
+
 ## Rex server identity controller (synthetic fixtures only)
 
 `startOwnedRexServer` claims a plan prepared in the same process, starts its

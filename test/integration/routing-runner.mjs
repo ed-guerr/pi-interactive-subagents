@@ -1,6 +1,7 @@
 // Generated wrappers invoke this runner; importing it does not start a client.
 import { createHash } from 'node:crypto';
-import { readFileSync, realpathSync, statSync } from 'node:fs';
+import { readFileSync, realpathSync, statSync, lstatSync, writeFileSync, linkSync } from 'node:fs';
+import { isAbsolute, join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
@@ -14,11 +15,28 @@ function main() {
   if (realpathSync('/bin/sh') !== config.shPath) throw new Error('Pinned sh path drift; retain context');
   const bin = statSync(config.privateBin);
   if ((bin.mode & 0o077) || (process.getuid && bin.uid !== process.getuid())) throw new Error('Private bin ownership or mode changed');
+  if (Object.hasOwn(config, 'attestation')) {
+    const a = config.attestation;
+    if (!a || typeof a !== 'object' || Array.isArray(a) || Object.keys(a).sort().join() !== 'nonce,receiptDir,runId,version' || a.version !== 1 || typeof a.runId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(a.runId) || typeof a.nonce !== 'string' || !/^[a-f0-9]{32}$/.test(a.nonce) || typeof a.receiptDir !== 'string' || !isAbsolute(a.receiptDir) || /[\x00-\x1f\x7f]/.test(a.receiptDir)) throw new Error('Invalid or unsupported attestation descriptor');
+    const st = lstatSync(a.receiptDir);
+    if (!st.isDirectory() || realpathSync(a.receiptDir) !== a.receiptDir || (st.mode & 0o7777) !== 0o700 || (process.getuid && st.uid !== process.getuid())) throw new Error('Attestation receipt directory drift; retain context');
+  }
   const args = process.argv.slice(4);
   if (process.argv[2] === 'node' || process.argv[2] === 'bash' || process.argv[2] === 'sh') {
     if (typeof process.execve !== 'function') throw new Error('Transparent pinned executable requires process.execve on a supported POSIX Node');
     const target = process.argv[2] === 'node' ? config.nodePath : process.argv[2] === 'bash' ? config.bashPath : config.shPath;
     const argv0 = process.argv[2] === 'sh' ? '/bin/sh' : target;
+    if (process.argv[2] === 'node' && Object.hasOwn(config, 'attestation')) {
+      const a = config.attestation;
+      const temporary = join(a.receiptDir, 'node-producer.tmp');
+      const final = join(a.receiptDir, 'node-producer.json');
+      const record = { version: 1, phase: 'before-exec', runId: a.runId, nonce: a.nonce, pid: process.pid, mode: 'node', nodePath: config.nodePath, nodeSha256: config.nodeSha256, runnerSha256: config.runnerSha256 };
+      // Keep the exclusive temporary link as evidence, including on publication failure.
+      writeFileSync(temporary, JSON.stringify(record), { mode: 0o600, flag: 'wx' });
+      const st = lstatSync(temporary);
+      if (!st.isFile() || (st.mode & 0o7777) !== 0o600 || (process.getuid && st.uid !== process.getuid())) throw new Error('Attestation temporary file ownership or mode invalid; retain context');
+      linkSync(temporary, final);
+    }
     process.execve(target, [argv0, ...args], process.env);
     throw new Error('Transparent pinned executable exec unexpectedly returned');
   }

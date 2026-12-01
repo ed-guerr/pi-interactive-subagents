@@ -1297,6 +1297,77 @@ describe("owned tmux component A", () => {
 });
 
 describe("private routing", () => {
+  it("publishes opt-in producer evidence before transparent node exec and rejects duplicates", () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "routing-attest-")));
+    try {
+      const bin = join(root, "bin"), home = join(root, "home"), profile = join(root, "profile"), receiptDir = join(root, "receipt");
+      for (const p of [bin, home, profile, receiptDir]) mkdirSync(p, { mode: 0o700 });
+      const cli = join(root, "fake"), marker = join(root, "target");
+      writeFileSync(cli, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+      const hash = (p: string) => createHash("sha256").update(readFileSync(p)).digest("hex");
+      const attestation = { version: 1 as const, runId: "run-1", nonce: "0123456789abcdef0123456789abcdef", receiptDir };
+      const prepared = prepareRouting({ privateBin: bin, home, profile, socket: join(root, "socket"), nodePath: realpathSync(process.execPath), nodeSha256: hash(process.execPath), clientPath: cli, clientSha256: hash(cli), timeoutMs: 1000, backend: "tmux", attestation });
+      const receipt = join(receiptDir, "node-producer.json");
+      const script = `const fs=require('fs'); JSON.parse(fs.readFileSync(${JSON.stringify(receipt)})); fs.writeFileSync(${JSON.stringify(marker)},String(process.pid)); process.exit(42)`;
+      assert.throws(() => execFileSync(prepared.nodePath, ["-e", script], { env: {}, stdio: "ignore", timeout: 5000 }), (e: any) => e.status === 42);
+      const record = JSON.parse(readFileSync(receipt, "utf8"));
+      assert.equal(record.version, 1);
+      assert.equal(record.runnerSha256, hash(fileURLToPath(new URL("./integration/routing-runner.mjs", import.meta.url))));
+      assert.equal(record.pid, Number(readFileSync(marker, "utf8")));
+      assert.equal(record.phase, "before-exec"); assert.equal(record.mode, "node");
+      assert.equal(record.runId, attestation.runId); assert.equal(record.nonce, attestation.nonce);
+      assert.equal(record.nodePath, realpathSync(process.execPath)); assert.equal(record.nodeSha256, hash(process.execPath));
+      assert.equal(statSync(receipt).mode & 0o777, 0o600);
+      assert.deepEqual(readdirSync(receiptDir).sort(), ["node-producer.json", "node-producer.tmp"]);
+      assert.deepEqual(Object.keys(record).sort(), ["mode", "nodePath", "nodeSha256", "nonce", "phase", "pid", "runId", "runnerSha256", "version"].sort());
+      unlinkSync(marker);
+      assert.throws(() => execFileSync(prepared.nodePath, ["-e", script], { env: {}, stdio: "ignore", timeout: 5000 }));
+      assert.equal(existsSync(marker), false);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+  it("validates attestation at setup and invocation, retaining publication failures", () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "routing-attest-bounds-")));
+    try {
+      const bin = join(root, "bin"), home = join(root, "home"), profile = join(root, "profile"), receiptDir = join(root, "receipt"), cli = join(root, "fake"), marker = join(root, "marker");
+      for (const p of [bin, home, profile, receiptDir]) mkdirSync(p, { mode: 0o700 });
+      writeFileSync(cli, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+      const hash = (p: string) => createHash("sha256").update(readFileSync(p)).digest("hex");
+      const base = { privateBin: bin, home, profile, socket: join(root, "socket"), nodePath: realpathSync(process.execPath), nodeSha256: hash(process.execPath), clientPath: cli, clientSha256: hash(cli), timeoutMs: 1000, backend: "tmux" as const };
+      const a = { version: 1 as const, runId: "run", nonce: "a".repeat(32), receiptDir };
+      for (const invalid of [{ ...a, version: 2 }, { ...a, nonce: "x" }, { ...a, runId: "../bad" }, { ...a, receiptDir: undefined }, null]) assert.throws(() => prepareRouting({ ...base, attestation: invalid } as any), /attestation/i);
+      chmodSync(receiptDir, 0o755); assert.throws(() => prepareRouting({ ...base, attestation: a }), /directory/i); chmodSync(receiptDir, 0o700);
+      const alias = join(root, "alias"); symlinkSync(receiptDir, alias); assert.throws(() => prepareRouting({ ...base, attestation: { ...a, receiptDir: alias } }), /directory/i);
+      assert.deepEqual(readdirSync(bin), []);
+      const prepared = prepareRouting({ ...base, attestation: a });
+      const metadata = JSON.parse(readFileSync(join(bin, ".routing.json"), "utf8"));
+      const config = JSON.parse(Buffer.from(metadata.config, "base64").toString());
+      const runner = fileURLToPath(new URL("./integration/routing-runner.mjs", import.meta.url));
+      const manifest = join(bin, ".routing.json"), originalManifest = readFileSync(manifest, "utf8");
+      writeFileSync(manifest, JSON.stringify({ ...metadata, config: Buffer.from(JSON.stringify({ ...config, attestation: { ...a, version: 2 } })).toString("base64") }));
+      assert.throws(() => buildRoutingBootstrapEnvironment({ home, privateBin: bin, profile, backend: "tmux" }), /routing/i);
+      writeFileSync(manifest, originalManifest);
+      for (const bad of [{ ...a, version: 2 }, { ...a, nonce: "bad" }, { ...a, receiptDir: alias }]) {
+        const encoded = Buffer.from(JSON.stringify({ ...config, attestation: bad })).toString("base64");
+        assert.throws(() => execFileSync(process.execPath, [runner, "node", encoded, "-e", `require('fs').writeFileSync(${JSON.stringify(marker)},'bad')`], { env: {}, stdio: "ignore", timeout: 5000 }));
+      }
+      assert.equal(existsSync(marker), false);
+      chmodSync(receiptDir, 0o755);
+      assert.throws(() => execFileSync(prepared.nodePath, ["-e", `require('fs').writeFileSync(${JSON.stringify(marker)},'bad')`], { env: {}, stdio: "ignore", timeout: 5000 }));
+      assert.throws(() => buildRoutingBootstrapEnvironment({ home, privateBin: bin, profile, backend: "tmux" }), /routing/i);
+      chmodSync(receiptDir, 0o700);
+      execFileSync(join(bin, "sh"), ["-c", "true"], { env: {}, timeout: 5000 });
+      execFileSync(join(bin, "bash"), ["-c", "true"], { env: {}, timeout: 5000 });
+      execFileSync(prepared.backendPath, ["display"], { env: {}, timeout: 5000 });
+      assert.deepEqual(readdirSync(receiptDir), []);
+      symlinkSync(marker, join(receiptDir, "node-producer.tmp"));
+      assert.throws(() => execFileSync(prepared.nodePath, ["-e", `require('fs').writeFileSync(${JSON.stringify(marker)},'bad')`], { env: {}, stdio: "ignore", timeout: 5000 }));
+      assert.equal(existsSync(marker), false); unlinkSync(join(receiptDir, "node-producer.tmp"));
+      writeFileSync(join(receiptDir, "node-producer.json"), "existing");
+      assert.throws(() => execFileSync(prepared.nodePath, ["-e", `require('fs').writeFileSync(${JSON.stringify(marker)},'bad')`], { env: {}, stdio: "ignore", timeout: 5000 }));
+      assert.equal(existsSync(marker), false); assert.equal(readFileSync(join(receiptDir, "node-producer.json"), "utf8"), "existing");
+      assert.ok(existsSync(join(receiptDir, "node-producer.tmp")));
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
   it("routes fake clients, rejects overrides and retains command arguments", () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "routing-")));
     try {

@@ -9,7 +9,15 @@ type Backend = "rex" | "tmux";
 type Anchors = Record<string, string>;
 type BootstrapOptions = { home: string; privateBin: string; profile: string; backend: Backend };
 type EnvOptions = BootstrapOptions & { anchors: Anchors };
-type Options = { privateBin: string; home: string; profile: string; socket: string; nodePath: string; nodeSha256: string; clientPath: string; clientSha256: string; timeoutMs: number; backend: Backend };
+export type RoutingAttestation = { version: 1; runId: string; nonce: string; receiptDir: string };
+type Options = { privateBin: string; home: string; profile: string; socket: string; nodePath: string; nodeSha256: string; clientPath: string; clientSha256: string; timeoutMs: number; backend: Backend; attestation?: RoutingAttestation };
+function validateAttestation(value: unknown) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid attestation descriptor");
+  const a = value as RoutingAttestation;
+  if (Object.keys(a).sort().join() !== "nonce,receiptDir,runId,version" || a.version !== 1 || typeof a.runId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(a.runId) || typeof a.nonce !== "string" || !/^[a-f0-9]{32}$/.test(a.nonce)) throw new Error("Invalid or unsupported attestation descriptor");
+  directory(a.receiptDir, "attestation receipt directory");
+  if ((lstatSync(a.receiptDir).mode & 0o7777) !== 0o700) throw new Error("Attestation receipt directory must have mode 0700");
+}
 const hash = (p: string) => createHash("sha256").update(readFileSync(p)).digest("hex");
 function absolute(p: string, label: string) { if (typeof p !== "string" || !isAbsolute(p) || /[\x00-\x1f\x7f]/.test(p)) throw new Error(`Invalid ${label}: absolute path required`); }
 function directory(p: string, label: string, privateMode = true) {
@@ -67,6 +75,7 @@ function verifySetup(o: BootstrapOptions) {
     if (!saved || saved.version !== 1 || typeof saved.config !== "string" || !/^[A-Za-z0-9+/]+={0,2}$/.test(saved.config)) throw new Error("invalid or unsupported metadata version");
     const config = JSON.parse(Buffer.from(saved.config, "base64").toString());
     if (!config || config.version !== 1) throw new Error("invalid or unsupported routing configuration version");
+    if (Object.hasOwn(config, "attestation")) validateAttestation(config.attestation);
     if (config.privateBin !== o.privateBin || config.home !== o.home || config.profile !== o.profile || config.backend !== o.backend || config.runner !== runner || config.runnerSha256 !== hash(runner)) throw new Error("metadata mismatch");
     executable(config.nodePath, config.nodeSha256, "node"); executable(config.clientPath, config.clientSha256, "client"); executable(config.bashPath, config.bashSha256, "bash"); executable(config.shPath, config.shSha256, "sh");
     if (realpathSync("/bin/sh") !== config.shPath) throw new Error("sh executable path drift");
@@ -77,7 +86,8 @@ function verifySetup(o: BootstrapOptions) {
   } catch (cause) { throw new Error("Private routing setup missing, partial or drifted; retain artifacts", { cause }); }
 }
 export function prepareRouting(o: Options): { backendPath: string; nodePath: string } {
-  checkBackend(o.backend); directory(o.privateBin, "privateBin"); directory(o.home, "home"); directory(o.profile, "profile", false);
+  checkBackend(o.backend); if (Object.hasOwn(o, "attestation")) validateAttestation(o.attestation);
+  directory(o.privateBin, "privateBin"); directory(o.home, "home"); directory(o.profile, "profile", false);
   isolated(o.home, o.privateBin); isolated(o.home, o.profile); isolated(o.privateBin, o.profile);
   absolute(o.socket, "socket");
   const parent = directory(dirname(o.socket), "socket parent");

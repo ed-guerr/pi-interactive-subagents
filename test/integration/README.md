@@ -28,6 +28,22 @@ actual process and block metadata to the nonce handshake, and attest pane PATH
 and executable use. Hashes do not freeze files or dynamic dependencies. No Rex
 runtime, Pi model or parent integration coverage is claimed here.
 
+## Optional Rex anchor consumer preparation
+
+`prepareOwnedRexPlan` optionally accepts `anchorConsumer: { version: 1,
+lifetimeMs }` (integer 1000–120000). This stages the controlled consumer,
+its sibling runner, and an exact private configuration, with a separate
+attested `anchor-bin`. The ordinary server/driver PATH still uses the original
+unattested bin. Omission preserves the legacy anchor and artifacts. Opt-in run
+IDs cannot contain dots; they are rejected rather than rewritten.
+
+`verifyOwnedRexPlan` checks the same process-local provenance and pinned bundle
+used by the existing server controller. Neither preparation nor verification
+launches the anchor or produces a receipt. The bundle is not evidence of actual
+Rex block binding, attached cleanup, ownership, isolation, or model execution;
+a separately reviewed adapter and live preflight remain necessary. Retain partial
+contexts on failure; no adoption or repair is provided.
+
 ## Rex server identity controller (synthetic fixtures only)
 
 `startOwnedRexServer` claims a plan prepared in the same process, starts its

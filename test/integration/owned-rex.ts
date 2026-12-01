@@ -10,15 +10,23 @@ import { fileURLToPath } from "node:url";
 import { buildRoutingBootstrapEnvironment, prepareRouting } from "./routing.ts";
 
 const anchorSource = fileURLToPath(new URL("./owned-tmux-anchor.mjs", import.meta.url));
+const consumerSource = fileURLToPath(new URL("./owned-rex-anchor.mjs", import.meta.url));
+const runnerSource = fileURLToPath(new URL("./routing-runner.mjs", import.meta.url));
 const digest = (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex");
 // Prepared-plan provenance is deliberately process-local: restart/adoption is unsupported.
-const prepared = new WeakMap<object, string>();
-type Options = { contextRoot: string; runId: string; profile: string; nodePath: string; nodeSha256: string; clientPath: string; clientSha256: string; timeoutMs: number };
+const prepared = new WeakMap<object, Readonly<{ routing: string; anchorRouting?: string; consumerSourceMode?: number; runnerSourceMode?: number }>>();
+function sourceMode(path: string) {
+  const st = lstatSync(path);
+  if (!st.isFile() || realpathSync(path) !== path || (process.getuid && st.uid !== process.getuid())) throw new Error(`Owned Rex source type, path or owner mismatch: ${path}`);
+  return st.mode & 0o7777;
+}
+type Options = { contextRoot: string; runId: string; profile: string; nodePath: string; nodeSha256: string; clientPath: string; clientSha256: string; timeoutMs: number; anchorConsumer?: { version: 1; lifetimeMs: number } };
+type Consumer = Readonly<{ privateBin: string; config: string; configSha256: string; runnerSource: string; runner: string; runnerSha256: string; lifetimeMs: number }>;
 export type OwnedRexPlan = Readonly<{
   contextRoot: string; runId: string; nonce: string; privateBin: string; home: string; fixture: string; state: string; blockDir: string;
   socket: string; config: string; configSha256: string; journal: string;
   node: Readonly<{ path: string; sha256: string }>;
-  anchor: Readonly<{ source: string; script: string; sha256: string; ready: string; release: string }>;
+  anchor: Readonly<{ source: string; script: string; sha256: string; ready: string; release: string; consumer?: Consumer }>;
   foreground: Readonly<{ executable: string; sha256: string; args: readonly string[] }>;
   environment: Readonly<Record<string, string>>;
 }>;
@@ -28,6 +36,13 @@ function overlaps(a: string, b: string) {
 }
 export function prepareOwnedRexPlan(o: Options): OwnedRexPlan {
   if (!o || typeof o.runId !== "string" || !/^[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}$/.test(o.runId)) throw new Error("Invalid run identity");
+  const hasConsumer = Object.hasOwn(o, "anchorConsumer");
+  if (!hasConsumer && "anchorConsumer" in o) throw new Error("Inherited anchor consumer option is unsupported");
+  const anchorConsumer = hasConsumer ? o.anchorConsumer : undefined;
+  if (hasConsumer) {
+    const a = anchorConsumer;
+    if (!a || typeof a !== "object" || Array.isArray(a) || Object.keys(a).sort().join() !== "lifetimeMs,version" || a.version !== 1 || !Number.isSafeInteger(a.lifetimeMs) || a.lifetimeMs < 1000 || a.lifetimeMs > 120000 || !/^[A-Za-z0-9_-]+$/.test(o.runId)) throw new Error("Invalid anchor consumer option or run identity");
+  }
   if (typeof o.contextRoot !== "string" || !isAbsolute(o.contextRoot) || !/^[A-Za-z0-9/._-]+$/.test(o.contextRoot)) throw new Error("Invalid context root path");
   const parent = dirname(o.contextRoot);
   let validation = "validate context parent";
@@ -56,22 +71,39 @@ export function prepareOwnedRexPlan(o: Options): OwnedRexPlan {
     operation = "prepare routing";
     prepareRouting({ privateBin, home, profile: o.profile, socket, nodePath: o.nodePath, nodeSha256: o.nodeSha256, clientPath: o.clientPath, clientSha256: o.clientSha256, timeoutMs: o.timeoutMs, backend: "rex" });
     const environment = Object.freeze(buildRoutingBootstrapEnvironment({ privateBin, home, profile: o.profile, backend: "rex" }));
+    let consumer: Consumer | undefined;
+    let consumerSourceMode: number | undefined, runnerSourceMode: number | undefined;
+    if (anchorConsumer) {
+      operation = "validate anchor sources";
+      consumerSourceMode = sourceMode(consumerSource); runnerSourceMode = sourceMode(runnerSource);
+      operation = "prepare anchor routing";
+      const bin = join(o.contextRoot, "anchor-bin"); mkdirSync(bin, { mode: 0o700 });
+      prepareRouting({ privateBin: bin, home, profile: o.profile, socket, nodePath: o.nodePath, nodeSha256: o.nodeSha256, clientPath: o.clientPath, clientSha256: o.clientSha256, timeoutMs: o.timeoutMs, backend: "rex", attestation: { version: 1, runId: o.runId, nonce, receiptDir: state } });
+      operation = "copy anchor runner";
+      const runner = join(state, "routing-runner.mjs"); copyFileSync(runnerSource, runner, constants.COPYFILE_EXCL); chmodSync(runner, 0o600);
+      const runnerSha256 = digest(runner); if (runnerSha256 !== digest(runnerSource)) throw new Error("Anchor runner copy fingerprint mismatch");
+      operation = "write anchor configuration";
+      const anchorConfig = join(state, "anchor-config.json");
+      writeFileSync(anchorConfig, JSON.stringify({ version: 1, runId: o.runId, nonce, nodePath: o.nodePath, nodeSha256: o.nodeSha256, runnerSha256, privateBin: bin, home, cwd: fixture, lifetimeMs: anchorConsumer.lifetimeMs }), { flag: "wx", mode: 0o600 });
+      consumer = Object.freeze({ privateBin: bin, config: anchorConfig, configSha256: digest(anchorConfig), runnerSource, runner, runnerSha256, lifetimeMs: anchorConsumer.lifetimeMs });
+    }
     operation = "copy anchor";
+    const selectedSource = consumer ? consumerSource : anchorSource;
     const anchorScript = join(state, "anchor.mjs");
-    copyFileSync(anchorSource, anchorScript, constants.COPYFILE_EXCL);
+    copyFileSync(selectedSource, anchorScript, constants.COPYFILE_EXCL);
     chmodSync(anchorScript, 0o600);
     const anchorSha256 = digest(anchorScript);
-    if (anchorSha256 !== digest(anchorSource)) throw new Error("Anchor copy fingerprint mismatch");
+    if (anchorSha256 !== digest(selectedSource)) throw new Error("Anchor copy fingerprint mismatch");
     operation = "write configuration";
     writeFileSync(config, "", { flag: "wx", mode: 0o600 });
     const configSha256 = digest(config);
     const args = Object.freeze(["server", "run", "--listen", `unix://${socket}`, "--state-dir", state, "--config", config, "--restore=false", "--socket-mode", "0600", "--no-fs", "--tailscale=false", "--block-dir", blockDir, "--max-sessions", "2", "--max-blocks", "8", "--max-windows", "4", "--max-panes", "8"]);
-    const plan = Object.freeze({ contextRoot: o.contextRoot, runId: o.runId, nonce, privateBin, home, fixture, state, blockDir, socket, config, configSha256, journal, node: Object.freeze({ path: o.nodePath, sha256: o.nodeSha256 }), anchor: Object.freeze({ source: anchorSource, script: anchorScript, sha256: anchorSha256, ready: join(state, "anchor-ready.json"), release: join(state, "anchor-release.json") }), foreground: Object.freeze({ executable: o.clientPath, sha256: o.clientSha256, args }), environment });
+    const plan = Object.freeze({ contextRoot: o.contextRoot, runId: o.runId, nonce, privateBin, home, fixture, state, blockDir, socket, config, configSha256, journal, node: Object.freeze({ path: o.nodePath, sha256: o.nodeSha256 }), anchor: Object.freeze({ source: selectedSource, script: anchorScript, sha256: anchorSha256, ready: join(state, "anchor-ready.json"), release: join(state, "anchor-release.json"), ...(consumer ? { consumer } : {}) }), foreground: Object.freeze({ executable: o.clientPath, sha256: o.clientSha256, args }), environment });
     operation = "complete journal";
     const temporary = join(state, "journal.prepared.tmp");
     writeFileSync(temporary, JSON.stringify({ version: 1, phase: "prepared", runId: o.runId, nonce }), { flag: "wx", mode: 0o600 });
     renameSync(temporary, journal);
-    prepared.set(plan, digest(join(privateBin, ".routing.json")));
+    prepared.set(plan, Object.freeze({ routing: digest(join(privateBin, ".routing.json")), ...(consumer ? { anchorRouting: digest(join(consumer.privateBin, ".routing.json")), consumerSourceMode, runnerSourceMode } : {}) }));
     return plan;
   } catch (cause) {
     throw new Error(`Owned Rex preparation ${operation} failed for run ${o.runId} at ${o.contextRoot}; ${created ? "retain partial context" : "retain existing context; exclusive creation failed"}`, { cause });
@@ -94,19 +126,35 @@ function missing(path: string) {
   throw new Error("Owned Rex control artifact already exists; retain context");
 }
 function validatePlan(p: OwnedRexPlan) {
-  if (!p || !prepared.has(p) || digest(join(p.privateBin, ".routing.json")) !== prepared.get(p)) throw new Error("Owned Rex prepared plan provenance or routing fingerprint mismatch");
+  const provenance = p && prepared.get(p);
+  if (!provenance || digest(join(p.privateBin, ".routing.json")) !== provenance.routing) throw new Error("Owned Rex prepared plan provenance or routing fingerprint mismatch");
   if (!p || !/^[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}$/.test(p.runId) || !/^[a-f0-9]{32}$/.test(p.nonce) || !isAbsolute(p.contextRoot) || !/^[A-Za-z0-9/._-]+$/.test(p.contextRoot)) throw new Error("Invalid owned Rex plan identity");
   for (const path of [p.contextRoot, p.privateBin, p.home, p.fixture, p.state, p.blockDir]) {
     const st = lstatSync(path);
     if (realpathSync(path) !== path || !st.isDirectory() || (st.mode & 0o7777) !== 0o700 || (process.getuid && st.uid !== process.getuid())) throw new Error("Owned Rex directory mismatch");
   }
-  if (p.privateBin !== join(p.contextRoot, "bin") || p.home !== join(p.contextRoot, "home") || p.fixture !== join(p.contextRoot, "fixture") || p.state !== join(p.contextRoot, "state") || p.blockDir !== join(p.contextRoot, "blocks") || p.socket !== join(p.state, "s") || p.config !== join(p.state, "init.lua") || p.journal !== join(p.state, "journal.json") || p.anchor.source !== anchorSource || p.anchor.script !== join(p.state, "anchor.mjs") || p.anchor.ready !== join(p.state, "anchor-ready.json") || p.anchor.release !== join(p.state, "anchor-release.json") || Buffer.byteLength(p.socket) > 100) throw new Error("Owned Rex plan paths mismatch");
+  if (p.privateBin !== join(p.contextRoot, "bin") || p.home !== join(p.contextRoot, "home") || p.fixture !== join(p.contextRoot, "fixture") || p.state !== join(p.contextRoot, "state") || p.blockDir !== join(p.contextRoot, "blocks") || p.socket !== join(p.state, "s") || p.config !== join(p.state, "init.lua") || p.journal !== join(p.state, "journal.json") || p.anchor.source !== (p.anchor.consumer ? consumerSource : anchorSource) || p.anchor.script !== join(p.state, "anchor.mjs") || p.anchor.ready !== join(p.state, "anchor-ready.json") || p.anchor.release !== join(p.state, "anchor-release.json") || Buffer.byteLength(p.socket) > 100) throw new Error("Owned Rex plan paths mismatch");
   const args = ["server", "run", "--listen", `unix://${p.socket}`, "--state-dir", p.state, "--config", p.config, "--restore=false", "--socket-mode", "0600", "--no-fs", "--tailscale=false", "--block-dir", p.blockDir, "--max-sessions", "2", "--max-blocks", "8", "--max-windows", "4", "--max-panes", "8"];
   if (JSON.stringify(p.foreground.args) !== JSON.stringify(args)) throw new Error("Owned Rex foreground arguments mismatch");
   for (const [path, hash] of [[p.config, p.configSha256], [p.anchor.script, p.anchor.sha256]]) {
     const st = lstatSync(path); if (!st.isFile() || (st.mode & 0o7777) !== 0o600 || (process.getuid && st.uid !== process.getuid()) || digest(path) !== hash) throw new Error("Owned Rex file fingerprint or ownership mismatch");
   }
-  if (digest(anchorSource) !== p.anchor.sha256 || overlaps(p.contextRoot, p.environment.PI_CODING_AGENT_DIR)) throw new Error("Owned Rex anchor or profile mismatch");
+  if (digest(p.anchor.source) !== p.anchor.sha256 || overlaps(p.contextRoot, p.environment.PI_CODING_AGENT_DIR)) throw new Error("Owned Rex anchor or profile mismatch");
+  if (p.anchor.consumer) {
+    const c = p.anchor.consumer;
+    const dir = lstatSync(c.privateBin);
+    if (c.privateBin !== join(p.contextRoot, "anchor-bin") || realpathSync(c.privateBin) !== c.privateBin || !dir.isDirectory() || (dir.mode & 0o7777) !== 0o700 || (process.getuid && dir.uid !== process.getuid()) || c.config !== join(p.state, "anchor-config.json") || c.runner !== join(p.state, "routing-runner.mjs") || c.runnerSource !== runnerSource || !Number.isSafeInteger(c.lifetimeMs) || c.lifetimeMs < 1000 || c.lifetimeMs > 120000 || !/^[A-Za-z0-9_-]+$/.test(p.runId)) throw new Error("Owned Rex anchor consumer paths or descriptor mismatch");
+    for (const [path, hash] of [[c.config, c.configSha256], [c.runner, c.runnerSha256]]) {
+      const st = lstatSync(path); if (!st.isFile() || (st.mode & 0o7777) !== 0o600 || (process.getuid && st.uid !== process.getuid()) || digest(path) !== hash) throw new Error("Owned Rex consumer file fingerprint or ownership mismatch");
+    }
+    if (sourceMode(p.anchor.source) !== provenance.consumerSourceMode || sourceMode(c.runnerSource) !== provenance.runnerSourceMode || digest(c.runnerSource) !== c.runnerSha256 || digest(join(c.privateBin, ".routing.json")) !== provenance.anchorRouting) throw new Error("Owned Rex consumer source, runner or routing fingerprint mismatch");
+    const expected = { version: 1, runId: p.runId, nonce: p.nonce, nodePath: p.node.path, nodeSha256: p.node.sha256, runnerSha256: c.runnerSha256, privateBin: c.privateBin, home: p.home, cwd: p.fixture, lifetimeMs: c.lifetimeMs };
+    if (readFileSync(c.config, "utf8") !== JSON.stringify(expected)) throw new Error("Owned Rex consumer configuration mismatch");
+    buildRoutingBootstrapEnvironment({ home: p.home, privateBin: c.privateBin, profile: p.environment.PI_CODING_AGENT_DIR, backend: "rex" });
+    const saved = JSON.parse(readFileSync(join(c.privateBin, ".routing.json"), "utf8"));
+    const r = JSON.parse(Buffer.from(saved.config, "base64").toString());
+    if (JSON.stringify(r.attestation) !== JSON.stringify({ version: 1, runId: p.runId, nonce: p.nonce, receiptDir: p.state }) || r.socket !== p.socket || r.nodePath !== p.node.path || r.nodeSha256 !== p.node.sha256 || r.clientPath !== p.foreground.executable || r.clientSha256 !== p.foreground.sha256) throw new Error("Owned Rex consumer routing mismatch");
+  } else if (provenance.anchorRouting !== undefined) throw new Error("Owned Rex consumer provenance mismatch");
   for (const exe of [p.node, { path: p.foreground.executable, sha256: p.foreground.sha256 }]) {
     if (realpathSync(exe.path) !== exe.path || !statSync(exe.path).isFile() || !/^[a-f0-9]{64}$/.test(exe.sha256) || digest(exe.path) !== exe.sha256) throw new Error("Owned Rex executable mismatch");
     accessSync(exe.path, constants.X_OK);
@@ -117,6 +165,11 @@ function validatePlan(p: OwnedRexPlan) {
   const routing = JSON.parse(Buffer.from(manifest.config, "base64").toString());
   if (routing.backend !== "rex" || routing.socket !== p.socket || routing.nodePath !== p.node.path || routing.nodeSha256 !== p.node.sha256 || routing.clientPath !== p.foreground.executable || routing.clientSha256 !== p.foreground.sha256 || !Number.isSafeInteger(routing.timeoutMs) || routing.timeoutMs < 1 || routing.timeoutMs > 60000) throw new Error("Owned Rex routing mismatch");
   return { env, clientTimeout: routing.timeoutMs };
+}
+
+/** Validate same-process preparation without starting or controlling a server. */
+export function verifyOwnedRexPlan(plan: OwnedRexPlan): void {
+  try { validatePlan(plan); } catch (cause) { throw new Error(`Owned Rex plan verification failed (run ${plan?.runId}, context ${plan?.contextRoot}); retain context`, { cause }); }
 }
 
 /** Starts only the foreground server; no session, driver environment, or shutdown authority. */
@@ -137,6 +190,7 @@ async function startRex(plan: OwnedRexPlan, options: Bounds) {
     journalFailure: cause => new RexFault("persistence", "Owned Rex journal identity mismatch", cause),
   });
   missing(plan.socket); missing(plan.anchor.ready); missing(plan.anchor.release);
+  if (plan.anchor.consumer) for (const name of ["node-producer.json", "node-producer.tmp", "anchor-ready.tmp"]) missing(join(plan.state, name));
   journal.claim();
   let phase: "starting" | "server-ready" | "closing" | "closed" | "unknown" = "starting";
   let dispatched = false;

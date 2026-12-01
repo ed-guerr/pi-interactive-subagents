@@ -1,6 +1,8 @@
 import { describe, it, before, after, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, appendFileSync, readFileSync, mkdirSync, rmSync, existsSync, readdirSync, symlinkSync, chmodSync, realpathSync, statSync, renameSync, unlinkSync, linkSync, closeSync, fstatSync, watch } from "node:fs";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { mkdtempSync, writeFileSync, appendFileSync, readFileSync, mkdirSync, rmSync, existsSync, readdirSync, symlinkSync, chmodSync, realpathSync, statSync, renameSync, unlinkSync, linkSync, closeSync, copyFileSync, fstatSync, watch } from "node:fs";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -25,6 +27,121 @@ import { prepareRouting, buildRoutingEnvironment, buildRoutingBootstrapEnvironme
 import { prepareOwnedTmuxPlan, startOwnedTmuxContext } from "./integration/owned-tmux.ts";
 import { openOwnedClaimJournal } from "./integration/owned-claim-journal.ts";
 import { invokeStarted, waitForSession, completionScenario, questionScenario, restrictedResumeScenario } from "./integration/scenario-runner.ts";
+
+describe("owned Rex anchor preparation", () => {
+  const hash = (p: string) => createHash("sha256").update(readFileSync(p)).digest("hex");
+  function fixture() {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "rap-"))), profile = join(root, "profile"), client = join(root, "client");
+    mkdirSync(profile, { mode: 0o700 }); writeFileSync(client, "fake client", { mode: 0o700 }); chmodSync(client, 0o700);
+    const node = realpathSync(process.execPath);
+    return { root, options: { contextRoot: join(root, "ctx"), runId: "run-1", profile, nodePath: node, nodeSha256: hash(node), clientPath: client, clientSha256: hash(client), timeoutMs: 1000 } };
+  }
+  it("prepares an isolated pinned consumer bundle without executing it", async () => {
+    const { prepareOwnedRexPlan, verifyOwnedRexPlan } = await import("./integration/owned-rex.ts"); const f = fixture();
+    try {
+      const p = prepareOwnedRexPlan({ ...f.options, anchorConsumer: { version: 1, lifetimeMs: 1000 } });
+      const c = p.anchor.consumer!; assert.ok(c); assert.ok(Object.isFrozen(c));
+      assert.notEqual(c.privateBin, p.privateBin); assert.equal(p.environment.PATH, p.privateBin);
+      assert.deepEqual(JSON.parse(readFileSync(c.config, "utf8")), { version: 1, runId: p.runId, nonce: p.nonce, nodePath: p.node.path, nodeSha256: p.node.sha256, runnerSha256: c.runnerSha256, privateBin: c.privateBin, home: p.home, cwd: p.fixture, lifetimeMs: 1000 });
+      assert.equal(hash(c.runner), c.runnerSha256); assert.equal(hash(c.runnerSource), c.runnerSha256);
+      assert.equal(statSync(c.privateBin).mode & 0o7777, 0o700);
+      for (const path of [c.config, c.runner, p.anchor.script]) assert.equal(statSync(path).mode & 0o7777, 0o600);
+      const routing = (bin: string) => JSON.parse(Buffer.from(JSON.parse(readFileSync(join(bin, ".routing.json"), "utf8")).config, "base64").toString());
+      assert.equal(Object.hasOwn(routing(p.privateBin), "attestation"), false);
+      assert.deepEqual(routing(c.privateBin).attestation, { version: 1, runId: p.runId, nonce: p.nonce, receiptDir: p.state });
+      for (const name of ["node-producer.json", "node-producer.tmp", "anchor-ready.json", "anchor-release.json"]) assert.equal(existsSync(join(p.state, name)), false);
+      verifyOwnedRexPlan(p); assert.throws(() => verifyOwnedRexPlan({ ...p }));
+      chmodSync(c.config, 0o644); assert.throws(() => verifyOwnedRexPlan(p));
+    } finally { rmSync(f.root, { recursive: true, force: true }); }
+  });
+  it("validates options before creating the root and preserves dotted legacy IDs", async () => {
+    const { prepareOwnedRexPlan } = await import("./integration/owned-rex.ts"); const f = fixture();
+    try {
+      for (const value of [undefined, null, {}, { version: 2, lifetimeMs: 1000 }, { version: 1, lifetimeMs: 999 }, { version: 1, lifetimeMs: 120001 }, { version: 1, lifetimeMs: NaN }, { version: 1, lifetimeMs: 1000.5 }, { version: 1, lifetimeMs: "1000" }, { version: 1, lifetimeMs: 1000, extra: true }]) {
+        assert.throws(() => prepareOwnedRexPlan({ ...f.options, anchorConsumer: value } as any)); assert.equal(existsSync(f.options.contextRoot), false);
+      }
+      for (const value of [{ version: 1, lifetimeMs: 1000 }, { version: 2, lifetimeMs: 1000 }]) {
+        const inherited = Object.assign(Object.create({ anchorConsumer: value }), f.options);
+        assert.throws(() => prepareOwnedRexPlan(inherited), /anchor consumer/i);
+        assert.equal(existsSync(f.options.contextRoot), false);
+      }
+      assert.throws(() => prepareOwnedRexPlan({ ...f.options, runId: "run.dotted", anchorConsumer: { version: 1, lifetimeMs: 1000 } }));
+      assert.equal(existsSync(f.options.contextRoot), false);
+      const p = prepareOwnedRexPlan({ ...f.options, runId: "run.dotted" }); assert.equal("consumer" in p.anchor, false); assert.equal(existsSync(join(p.contextRoot, "anchor-bin")), false);
+      assert.equal(existsSync(join(p.state, "anchor-config.json")), false); assert.equal(existsSync(join(p.state, "routing-runner.mjs")), false);
+      assert.equal(p.environment.PATH, p.privateBin); assert.equal(hash(p.anchor.script), hash(p.anchor.source));
+    } finally { rmSync(f.root, { recursive: true, force: true }); }
+  });
+  it("fails closed on staged files, manifests, wrappers, modes and symlinks", async () => {
+    const { prepareOwnedRexPlan, verifyOwnedRexPlan } = await import("./integration/owned-rex.ts");
+    const mutations: Array<(p: any) => void> = [
+      p => writeFileSync(p.anchor.script, "drift"),
+      p => writeFileSync(p.anchor.consumer.runner, "drift"),
+      p => writeFileSync(p.anchor.consumer.config, "{}"),
+      p => writeFileSync(join(p.anchor.consumer.privateBin, ".routing.json"), "{}"),
+      p => writeFileSync(join(p.privateBin, ".routing.json"), "{}"),
+      p => writeFileSync(join(p.anchor.consumer.privateBin, "node"), "drift"),
+      p => chmodSync(p.anchor.consumer.privateBin, 0o755),
+      p => chmodSync(p.anchor.consumer.runner, 0o644),
+      p => { unlinkSync(p.anchor.consumer.config); symlinkSync(p.config, p.anchor.consumer.config); },
+      p => unlinkSync(p.anchor.consumer.runner),
+    ];
+    for (const mutate of mutations) {
+      const f = fixture(); try {
+        const p = prepareOwnedRexPlan({ ...f.options, anchorConsumer: { version: 1, lifetimeMs: 120000 } });
+        verifyOwnedRexPlan(p); mutate(p); assert.throws(() => verifyOwnedRexPlan(p));
+      } finally { rmSync(f.root, { recursive: true, force: true }); }
+    }
+  });
+  it("pins copied preparer source and permits later packets in shared validation", async () => {
+    const f = fixture(); try {
+      const modules = join(f.root, "modules"); mkdirSync(modules, { mode: 0o700 });
+      for (const name of ["owned-rex.ts", "owned-claim-journal.ts", "rex-metadata.ts", "rex-identity-client.ts", "routing.ts", "routing-runner.mjs", "owned-rex-anchor.mjs", "owned-tmux-anchor.mjs"]) copyFileSync(fileURLToPath(new URL(`./integration/${name}`, import.meta.url)), join(modules, name));
+      const { prepareOwnedRexPlan, verifyOwnedRexPlan } = await import(`file://${join(modules, "owned-rex.ts")}`);
+      const p = prepareOwnedRexPlan({ ...f.options, anchorConsumer: { version: 1, lifetimeMs: 1000 } });
+      writeFileSync(join(p.state, "node-producer.json"), "later packet"); verifyOwnedRexPlan(p);
+      const sourceMode = statSync(p.anchor.source).mode & 0o7777;
+      chmodSync(p.anchor.source, sourceMode ^ 0o100); assert.throws(() => verifyOwnedRexPlan(p)); chmodSync(p.anchor.source, sourceMode);
+      writeFileSync(p.anchor.source, "source drift"); assert.throws(() => verifyOwnedRexPlan(p));
+      copyFileSync(fileURLToPath(new URL("./integration/owned-rex-anchor.mjs", import.meta.url)), p.anchor.source);
+      writeFileSync(p.anchor.consumer.runnerSource, "runner drift"); assert.throws(() => verifyOwnedRexPlan(p));
+    } finally { rmSync(f.root, { recursive: true, force: true }); }
+  });
+  it("retains a partial anchor configuration write and its original cause", async () => {
+    const { prepareOwnedRexPlan } = await import("./integration/owned-rex.ts"); const f = fixture();
+    const state = join(f.options.contextRoot, "state"), target = join(state, "anchor-config.json");
+    const original = fs.writeFileSync, fault = Object.assign(new Error("injected anchor config write"), { code: "EIO" });
+    const options = { ...f.options, anchorConsumer: { version: 1 as const, lifetimeMs: 1000 } };
+    try {
+      let caught: any, intercepted = 0;
+      try {
+        fs.writeFileSync = ((path: any, data: any, opts: any) => {
+          if (path === target) { intercepted++; original(path, "partial", { flag: "wx", mode: 0o600 }); throw fault; }
+          return original(path, data, opts);
+        }) as typeof fs.writeFileSync;
+        syncBuiltinESMExports();
+        try { prepareOwnedRexPlan(options); } catch (error) { caught = error; }
+      } finally { fs.writeFileSync = original; syncBuiltinESMExports(); }
+      assert.equal(intercepted, 1); assert.ok(caught instanceof Error); assert.match(caught.message, /write anchor configuration.*retain partial context/); assert.equal(caught.cause, fault);
+      assert.equal(readFileSync(target, "utf8"), "partial"); assert.equal(statSync(target).mode & 0o7777, 0o600);
+      assert.ok(existsSync(join(f.options.contextRoot, "bin", ".routing.json")));
+      assert.ok(existsSync(join(f.options.contextRoot, "anchor-bin", ".routing.json")));
+      assert.ok(existsSync(join(state, "routing-runner.mjs")));
+      assert.equal(JSON.parse(readFileSync(join(state, "journal.json"), "utf8")).phase, "preparing");
+      assert.throws(() => prepareOwnedRexPlan(options), /exclusive creation failed/);
+      assert.equal(readFileSync(target, "utf8"), "partial");
+    } finally { fs.writeFileSync = original; syncBuiltinESMExports(); rmSync(f.root, { recursive: true, force: true }); }
+  });
+  it("retains existing and partially prepared roots without repair", async () => {
+    const { prepareOwnedRexPlan } = await import("./integration/owned-rex.ts"); const f = fixture();
+    try {
+      assert.throws(() => prepareOwnedRexPlan({ ...f.options, clientSha256: "0".repeat(64), anchorConsumer: { version: 1, lifetimeMs: 1000 } }), /retain partial context/);
+      assert.equal(existsSync(join(f.options.contextRoot, "state", "journal.json")), true);
+      assert.throws(() => prepareOwnedRexPlan({ ...f.options, anchorConsumer: { version: 1, lifetimeMs: 1000 } }), /exclusive creation failed/);
+      assert.equal(existsSync(join(f.options.contextRoot, "state", "journal.json")), true);
+    } finally { rmSync(f.root, { recursive: true, force: true }); }
+  });
+});
 
 describe("owned Rex server metadata client lifecycle", () => {
   function fake(pid?: number) {

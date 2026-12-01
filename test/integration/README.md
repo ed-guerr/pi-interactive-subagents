@@ -79,6 +79,14 @@ no-fallback behavior, pane environment or frozen dynamic dependencies. The
 profile is neither copied nor cleaned. Live Rex, Pi, model, and parent evidence
 remain separate gates.
 
+The opt-in controller operation `createAnchorSession` persists creation intent before
+at most one fixed `session.create` dispatch, validates its receipt and reattests the
+server before persisting and returning that historical receipt. Failure retains an
+unknown outcome without automatic retry or cleanup. The receipt is not Node readiness,
+anchor binding, current liveness, or model success; it is not restart adoption or
+live backend evidence. Legacy plans reject creation without disabling inspection or
+atomic idle close.
+
 ## Controlled Rex anchor consumer (fixture only)
 
 `owned-rex-anchor.mjs <state>/anchor-config.json` is an inert-on-import,

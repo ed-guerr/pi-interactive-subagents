@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import type { buildOwnedRexAnchorSessionRequest } from "./owned-rex.ts";
 
 // Internal fixed-operation transport. An exit observation says nothing about descendants.
 type Root = "not-started" | "exited" | "unknown";
@@ -10,10 +11,22 @@ export class RexClientFault extends Error {
     super(message, { cause }); this.category = category; this.root = root;
   }
 }
-type Options = { executable: string; endpoint: string; env: Record<string, string>; clientTimeout: number; until: number; signal?: AbortSignal; stopSignal: AbortSignal };
+type Options = { executable: string; endpoint: string; env: Record<string, string>; clientTimeout: number; until: number; signal?: AbortSignal; stopSignal: AbortSignal; redactCauses?: boolean };
+// External client errors may retain argv or parsed output in non-enumerable
+// properties. Never retain them in a create operation's diagnostic tree.
+function redactClientCauses(pending: Promise<{ data: unknown; root: "exited" }>): Promise<{ data: unknown; root: "exited" }> {
+  return pending.catch((error: unknown) => {
+    if (error instanceof RexClientFault) {
+      const detail = error.cause === undefined ? undefined : new Error(error.cause instanceof AggregateError ? "Client and termination error details withheld" : "Client error details withheld");
+      throw new RexClientFault(error.category, error.message, error.root, detail);
+    }
+    throw new RexClientFault("client", "Client request failed; details withheld", "unknown");
+  });
+}
 // Only a process adapter is injectable; the command and its arguments are fixed here.
 export function requestRexIdentity(options: Options, launch: typeof spawn = spawn): Promise<{ data: unknown; root: "exited" }> {
-  return requestFixed("identity", options, launch);
+  const pending = requestFixed("identity", options, launch);
+  return options.redactCauses ? redactClientCauses(pending) : pending;
 }
 
 /** Sends only the documented atomic idle guard; acknowledgement is not server-exit evidence. */
@@ -21,7 +34,14 @@ export function requestRexIdleStop(options: Options, launch: typeof spawn = spaw
   return requestFixed("idle-stop", options, launch);
 }
 
-function requestFixed(operation: "identity" | "idle-stop", options: Options, launch: typeof spawn): Promise<{ data: unknown; root: "exited" }> {
+export function requestRexAnchorCreate(options: Options, payload: ReturnType<typeof buildOwnedRexAnchorSessionRequest>, launch: typeof spawn = spawn): Promise<{ data: unknown; root: "exited" }> {
+  let body: string;
+  try { body = JSON.stringify(payload); if (typeof body !== "string") throw new Error("Invalid request"); }
+  catch { return Promise.reject(new RexClientFault("client", "Anchor create request serialization failed", "not-started")); }
+  return redactClientCauses(requestFixed("anchor-create", options, launch, body));
+}
+
+function requestFixed(operation: "identity" | "idle-stop" | "anchor-create", options: Options, launch: typeof spawn, body?: string): Promise<{ data: unknown; root: "exited" }> {
   return new Promise((resolve, reject) => {
     const remaining = options.until - Date.now() - 250;
     if (remaining <= 0) return reject(new RexClientFault("deadline", "No time for Rex metadata request", "not-started"));
@@ -29,7 +49,7 @@ function requestFixed(operation: "identity" | "idle-stop", options: Options, lau
     const requestMs = Math.max(1, Math.min(options.clientTimeout, remaining));
     let cli: ReturnType<typeof spawn>;
     try {
-      const command = operation === "identity" ? ["whoami", "--json"] : ["api", "call", "server.stop", '{"if_idle":true}'];
+      const command = operation === "identity" ? ["whoami", "--json"] : operation === "idle-stop" ? ["api", "call", "server.stop", '{"if_idle":true}'] : ["api", "call", "session.create", body!];
       cli = launch(options.executable, ["--server", options.endpoint, "--autostart=false", "--timeout", `${requestMs}ms`, ...command], { env: options.env, stdio: ["ignore", "pipe", "ignore"] });
     } catch (cause) { return reject(new RexClientFault("client", "Metadata client spawn failed", "not-started", cause)); }
     let done = false, exited = false, closed = false, launchFailed = false;
@@ -60,12 +80,12 @@ function requestFixed(operation: "identity" | "idle-stop", options: Options, lau
         reject(new RexClientFault(primary.category, primary.message, root(), cause)); return;
       }
       if (!exited || exitCode !== 0 || exitSignal) {
-        const message = operation === "identity" ? "Metadata client exited unsuccessfully" : `Idle-stop client exited unsuccessfully (code ${exitCode}, signal ${exitSignal})`;
+        const message = operation === "identity" ? "Metadata client exited unsuccessfully" : `${operation === "idle-stop" ? "Idle-stop" : "Anchor-create"} client exited unsuccessfully (code ${exitCode}, signal ${exitSignal})`;
         reject(new RexClientFault("client", message, root())); return;
       }
       let data: unknown;
       try { data = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks, bytes))); }
-      catch (cause) { reject(new RexClientFault("metadata", operation === "identity" ? "Malformed metadata" : "Malformed idle-stop acknowledgement", "exited", operation === "identity" ? cause : undefined)); return; }
+      catch (cause) { reject(new RexClientFault("metadata", operation === "identity" ? "Malformed metadata" : operation === "idle-stop" ? "Malformed idle-stop acknowledgement" : "Malformed anchor-create receipt", "exited", operation === "identity" ? cause : undefined)); return; }
       if (operation === "idle-stop" && (data === null || typeof data !== "object" || Array.isArray(data) || Object.keys(data).length !== 0)) {
         reject(new RexClientFault("metadata", "Invalid idle-stop acknowledgement", "exited")); return;
       }

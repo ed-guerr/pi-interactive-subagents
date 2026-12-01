@@ -3,8 +3,8 @@ import { createHash, randomBytes } from "node:crypto";
 import { accessSync, chmodSync, constants, copyFileSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { openOwnedClaimJournal } from "./owned-claim-journal.ts";
-import { decodeRexIdentity } from "./rex-metadata.ts";
-import { requestRexIdentity, requestRexIdleStop, RexClientFault } from "./rex-identity-client.ts";
+import { decodeRexIdentity, decodeRexReceipt, type RexAnchor } from "./rex-metadata.ts";
+import { requestRexIdentity, requestRexIdleStop, requestRexAnchorCreate, RexClientFault } from "./rex-identity-client.ts";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildRoutingBootstrapEnvironment, prepareRouting } from "./routing.ts";
@@ -217,9 +217,11 @@ async function startRex(plan: OwnedRexPlan, options: Bounds) {
   let serverExit: { code: number | null; signal: NodeJS.Signals | null } | undefined;
   let failureInfo: { category: RexFailureCategory; operation: string } | undefined;
   let clientRoot: "not-started" | "exited" | "unknown" | undefined;
+  let creation: { version: 1; phase: "intent" } | { version: 1; phase: "receipt"; receipt: Readonly<RexAnchor> } | undefined;
+  let creationAttempted = false;
   const stopClient = new AbortController();
   const persist = () => {
-    try { journal.persist(() => JSON.stringify({ version: 1, phase, runId: plan.runId, nonce: plan.nonce, ...(serverPid ? { serverPid } : {}), ...(identity ? { identity } : {}), ...(serverExit ? { serverExit } : {}), ...(clientRoot ? { clientRoot } : {}), ...(failureInfo ? { failure: failureInfo } : {}) })); }
+    try { journal.persist(() => JSON.stringify({ version: 1, phase, runId: plan.runId, nonce: plan.nonce, ...(serverPid ? { serverPid } : {}), ...(identity ? { identity } : {}), ...(serverExit ? { serverExit } : {}), ...(clientRoot ? { clientRoot } : {}), ...(failureInfo ? { failure: failureInfo } : {}), ...(creation ? { creation } : {}) })); }
     catch (cause) { throw new RexFault("persistence", "Owned Rex journal persistence failed", cause); }
   };
   const unknown = (cause: unknown) => {
@@ -261,10 +263,10 @@ async function startRex(plan: OwnedRexPlan, options: Bounds) {
     const current = socket();
     if (!socketId || current.dev !== socketId.dev || current.ino !== socketId.ino) throw new RexFault("ownership", "Owned Rex socket replaced");
   };
-  const request = async (until: number, signal?: AbortSignal): Promise<unknown> => {
+  const request = async (until: number, signal?: AbortSignal, redactCauses = false): Promise<unknown> => {
     clientRoot = "unknown";
     try {
-      const result = await requestRexIdentity({ executable: plan.foreground.executable, endpoint: `unix://${plan.socket}`, env, clientTimeout, until, signal, stopSignal: stopClient.signal });
+      const result = await requestRexIdentity({ executable: plan.foreground.executable, endpoint: `unix://${plan.socket}`, env, clientTimeout, until, signal, stopSignal: stopClient.signal, redactCauses });
       clientRoot = result.root;
       return result.data;
     } catch (cause) {
@@ -272,9 +274,9 @@ async function startRex(plan: OwnedRexPlan, options: Bounds) {
       throw cause;
     }
   };
-  const readIdentity = async (until: number, signal?: AbortSignal) => {
+  const readIdentity = async (until: number, signal?: AbortSignal, redactCauses = false) => {
     verify();
-    const data: any = await request(until, signal);
+    const data: any = await request(until, signal, redactCauses);
     verify();
     if (Date.now() >= until) throw new RexFault("deadline", "Owned Rex identity verification deadline exceeded");
     if (!serverPid) throw new RexFault("server-exit", "Foreground PID unavailable");
@@ -282,10 +284,15 @@ async function startRex(plan: OwnedRexPlan, options: Bounds) {
     catch (cause) { throw new RexFault("metadata", "Selected Rex identity invalid", cause); }
   };
   let busy = false;
-  const run = async (op: "start" | "inspect", options: Bounds, initialDeadline?: number) => {
+  function run(op: "start" | "inspect", options: Bounds, initialDeadline?: number): Promise<RexIdentity>;
+  function run(op: "create", options: Bounds): Promise<Readonly<RexAnchor>>;
+  async function run(op: "start" | "inspect" | "create", options: Bounds, initialDeadline?: number): Promise<RexIdentity | Readonly<RexAnchor>> {
     const budget = timeout(options), until = initialDeadline ?? Date.now() + budget;
     if (busy) throw new Error("Owned Rex operation already in progress");
     check(); if (phase === "closed") throw new Error("Owned Rex server is already closed");
+    if (op === "create" && !plan.anchor.consumer) throw new Error("Owned Rex anchor consumer requires opt-in during preparation; legacy plans are unsupported");
+    if (op === "create" && creationAttempted) throw new Error("Owned Rex anchor creation already attempted; retain context");
+    if (op === "create") creationAttempted = true;
     busy = true; operation = op;
     try {
       if (options.signal?.aborted) throw new RexFault("cancellation", "Owned Rex operation cancelled");
@@ -297,8 +304,33 @@ async function startRex(plan: OwnedRexPlan, options: Bounds) {
           await new Promise(resolve => setTimeout(resolve, Math.min(10, Math.max(1, until - 250 - Date.now()))));
         }
       }
-      const selected = await readIdentity(until, options.signal);
+      const selected = await readIdentity(until, options.signal, op === "create");
       check();
+      if (op === "create") {
+        const bound = () => {
+          check();
+          if (options.signal?.aborted) throw new RexFault("cancellation", "Owned Rex creation cancelled");
+          if (Date.now() >= until) throw new RexFault("deadline", "Owned Rex creation deadline exceeded");
+        };
+        bound(); verify(); const payload = buildOwnedRexAnchorSessionRequest(plan); bound(); verify();
+        creation = { version: 1, phase: "intent" }; persist(); bound(); verify(); bound();
+        clientRoot = "unknown";
+        let data: unknown;
+        try {
+          const result = await requestRexAnchorCreate({ executable: plan.foreground.executable, endpoint: `unix://${plan.socket}`, env, clientTimeout, until, signal: options.signal, stopSignal: stopClient.signal }, payload);
+          clientRoot = result.root; data = result.data;
+        } catch (cause) {
+          if (cause instanceof RexClientFault) { clientRoot = cause.root; throw new RexFault(cause.category, cause.message, cause); }
+          throw cause;
+        }
+        bound();
+        let anchor: Readonly<RexAnchor>;
+        try { anchor = Object.freeze(decodeRexReceipt(data)); }
+        catch (cause) { throw new RexFault("metadata", "Invalid Rex anchor creation receipt", cause); }
+        await readIdentity(until, options.signal, true); bound(); verify(); bound();
+        creation = { version: 1, phase: "receipt", receipt: anchor }; persist(); bound();
+        return anchor;
+      }
       if (Date.now() >= until) throw new RexFault("deadline", "Owned Rex operation deadline exceeded before persistence");
       identity = selected; phase = "server-ready"; persist();
       if (Date.now() >= until) throw new RexFault("deadline", "Owned Rex operation deadline exceeded during persistence");
@@ -313,7 +345,7 @@ async function startRex(plan: OwnedRexPlan, options: Bounds) {
       throw new Error(`Owned Rex ${op} failed (run ${plan.runId}, context ${plan.contextRoot}); retain context`, { cause: failure });
     }
     finally { busy = false; }
-  };
+  }
   const selected = await run("start", { timeoutMs: ms, signal: options.signal }, startDeadline);
   let receipt: Readonly<{ serverExit: Readonly<{ code: number; signal: null }>; cached: true }> | undefined;
   const close = async (o: Bounds) => {
@@ -362,5 +394,5 @@ async function startRex(plan: OwnedRexPlan, options: Bounds) {
       throw new Error(`Owned Rex close failed (run ${plan.runId}, context ${plan.contextRoot}); retain context`, { cause: failure });
     } finally { busy = false; }
   };
-  return Object.freeze({ identity: selected, inspect: (o: Bounds) => run("inspect", o), close });
+  return Object.freeze({ identity: selected, inspect: (o: Bounds) => run("inspect", o), createAnchorSession: (o: Bounds) => run("create", o), close });
 }

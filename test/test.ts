@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { execFileSync, spawn } from "node:child_process";
 import { EventEmitter, getEventListeners } from "node:events";
 import { PassThrough } from "node:stream";
+import { inspect } from "node:util";
 import { visibleWidth } from "@mariozechner/pi-tui";
 import * as subagentsModule from "../pi-extension/subagents/index.ts";
 import { watchSubagent } from "../pi-extension/subagents/runtime.ts";
@@ -339,9 +340,40 @@ describe("owned Rex server guarded idle-stop client", () => {
   });
 });
 
+describe("owned Rex anchor create client", () => {
+  for (const path of ["sync", "async", "secondary"]) it(`does not leak create payload through ${path} client error causes`, async () => {
+    const { requestRexAnchorCreate } = await import("./integration/rex-identity-client.ts");
+    const marker = "PRIVATE_PAYLOAD_MARKER", options = { executable: "/synthetic/client", endpoint: "unix:///synthetic/socket", env: {}, clientTimeout: 1000, until: Date.now() + 2000, stopSignal: new AbortController().signal };
+    const secret = Object.assign(new Error(marker), { spawnargs: [marker] });
+    const child = new EventEmitter() as any; child.stdout = new PassThrough(); child.unref = () => {}; child.kill = () => { throw secret; };
+    const abort = new AbortController();
+    const pending = requestRexAnchorCreate({ ...options, signal: abort.signal }, { label: marker } as any, (() => { if (path === "sync") throw secret; return child; }) as any);
+    if (path === "async") child.emit("error", secret);
+    if (path === "secondary") { child.pid = 42; abort.abort(); child.emit("exit", null, "SIGTERM"); }
+    await assert.rejects(pending, (e: any) => {
+      assert.doesNotMatch(inspect(e, { showHidden: true, depth: null }), new RegExp(marker));
+      assert.equal(e.root, path === "secondary" ? "exited" : "not-started"); return true;
+    });
+  });
+  it("sends the literal method and private environment without exposing serialization errors", async () => {
+    const { requestRexAnchorCreate } = await import("./integration/rex-identity-client.ts");
+    const child = new EventEmitter() as any; child.pid = 42; child.stdout = new PassThrough(); child.unref = () => {}; child.kill = () => true;
+    const calls: any[] = [], options = { executable: "/synthetic/client", endpoint: "unix:///synthetic/socket", env: { HOME: "/private" }, clientTimeout: 1000, until: Date.now() + 2000, stopSignal: new AbortController().signal };
+    const payload = { label: "test", initial_windows: [] } as any;
+    const pending = requestRexAnchorCreate(options, payload, ((...args: any[]) => { calls.push(args); return child; }) as any);
+    assert.equal(calls.length, 1); assert.equal(calls[0][0], options.executable);
+    assert.deepEqual(calls[0][1].slice(0, 4), ["--server", options.endpoint, "--autostart=false", "--timeout"]);
+    assert.deepEqual(calls[0][1].slice(5), ["api", "call", "session.create", JSON.stringify(payload)]);
+    assert.deepEqual(calls[0][2].env, options.env);
+    child.stdout.write('{}'); child.emit("exit", 0, null); child.emit("close", 0, null); await pending;
+    const circular: any = {}; circular.self = circular;
+    await assert.rejects(requestRexAnchorCreate(options, circular, (() => { throw new Error("should not launch"); }) as any), (e: any) => e.root === "not-started" && /serialization failed/.test(e.message) && !e.cause);
+  });
+});
+
 describe("owned Rex server", () => {
   const hash = (p: string) => createHash("sha256").update(readFileSync(p)).digest("hex");
-  async function fixture(badInterpreter = false) {
+  async function fixture(badInterpreter = false, consumer = false) {
     const { prepareOwnedRexPlan, startOwnedRexServer: start } = await import("./integration/owned-rex.ts");
     let startCalled = false;
     const startOwnedRexServer: typeof start = (...args) => { startCalled = true; return start(...args); };
@@ -368,6 +400,17 @@ if (a[0] === 'server') {
   const mode=JSON.parse(fs.readFileSync(path.join(fixture,'mode.json'))), server=JSON.parse(fs.readFileSync(path.join(fixture,'server.json')));
   fs.appendFileSync(path.join(fixture,'requests'),JSON.stringify({args:a,keys:Object.keys(process.env).sort(),pid:process.pid})+'\\n');
   if(mode.stall) { process.on('SIGTERM', () => { fs.writeFileSync(path.join(fixture,'client-term'),'term'); if(!mode.ignoreTerm) process.exit(0); }); setTimeout(()=>process.exit(0),10000); }
+  else if(a[5] === 'api' && a[7] === 'session.create') {
+    fs.writeFileSync(path.join(fixture,'create-journal.json'),fs.readFileSync(path.join(state,'journal.json')));
+    fs.writeFileSync(path.join(fixture,'create-body.json'),a[8]);
+    if (mode.createExit) fs.writeFileSync(path.join(fixture,'release.json'),JSON.stringify({pid:server.pid,nonce:server.nonce}));
+    if (mode.createChangeIdentity) fs.writeFileSync(path.join(fixture,'mode.json'),JSON.stringify({host:'foreign'}));
+    if (mode.createFailPersist) fs.writeFileSync(path.join(state,'journal.5.tmp'),'foreign',{mode:0o600});
+    if (mode.createStall || mode.createExit) { process.on('SIGTERM', () => process.exit(0)); setTimeout(() => process.exit(0), 10000); }
+    else if (mode.createMalformed) process.stdout.write('{');
+    else if (mode.createTwo) process.stdout.write(JSON.stringify({session_id:'session-1',initial_windows:[{},{}]}));
+    else process.stdout.write(JSON.stringify({session_id:'session-1',initial_windows:[{window_id:'window-1',block_ids:['block-1'],revision:1}]}));
+  }
   else if(a[5] === 'api') {
     if (a[6] !== 'call' || a[7] !== 'server.stop' || a[8] !== '{"if_idle":true}') process.exit(4);
     if (mode.guardBarrier) {
@@ -391,11 +434,12 @@ if (a[0] === 'server') {
       setTimeout(() => { clearInterval(timer); process.exit(8); }, 3000).unref();
     } else process.stdout.write(mode.badAck ? '{' : '{}');
   }
+  else if(mode.identitySecret && (mode.identitySecret === 'pre' || fs.existsSync(path.join(fixture,'create-body.json')))) process.stdout.write('SECRETX');
   else if(mode.malformed) process.stdout.write('{');
   else process.stdout.write(JSON.stringify({ endpoint: mode.endpoint || endpoint, pid: mode.pid || server.pid, instance_id: mode.instance || 'synthetic-instance', host_id: mode.host || 'synthetic-host', rex_version: mode.version || '0.1.0-preview.25', api_revision: 24 }));
 }
 `, { mode: 0o700 });
-    const plan = prepareOwnedRexPlan({ contextRoot: join(root, "ctx"), runId: "fixture-run", profile, nodePath: node, nodeSha256: hash(node), clientPath: executable, clientSha256: hash(executable), timeoutMs: 1000 });
+    const plan = prepareOwnedRexPlan({ contextRoot: join(root, "ctx"), runId: "fixture-run", profile, nodePath: node, nodeSha256: hash(node), clientPath: executable, clientSha256: hash(executable), timeoutMs: 1000, ...(consumer ? { anchorConsumer: { version: 1 as const, lifetimeMs: 1000 } } : {}) });
     writeFileSync(join(plan.fixture, "mode.json"), "{}");
     async function release(noSpawn = false, retain = false) {
       const server = join(plan.fixture, "server.json");
@@ -433,6 +477,142 @@ if (a[0] === 'server') {
     }
     if (failed) throw failure;
   }
+  it("creates one historical anchor receipt after durable intent", async () => {
+    const f = await fixture(false, true);
+    await withSuccessfulFixture(f, async () => {
+      const c = await f.startOwnedRexServer(f.plan, { timeoutMs: 2500 });
+      const receipt = await c.createAnchorSession({ timeoutMs: 2500 });
+      assert.deepEqual(receipt, { sessionId: "session-1", windowId: "window-1", blockId: "block-1", revision: 1 });
+      assert.ok(Object.isFrozen(receipt));
+      assert.deepEqual(JSON.parse(readFileSync(join(f.plan.fixture, "create-journal.json"), "utf8")).creation, { version: 1, phase: "intent" });
+      assert.deepEqual(JSON.parse(readFileSync(f.plan.journal, "utf8")).creation, { version: 1, phase: "receipt", receipt });
+      const { buildOwnedRexAnchorSessionRequest } = await import("./integration/owned-rex.ts");
+      assert.deepEqual(JSON.parse(readFileSync(join(f.plan.fixture, "create-body.json"), "utf8")), buildOwnedRexAnchorSessionRequest(f.plan));
+      const before = readFileSync(join(f.plan.fixture, "requests"), "utf8");
+      await assert.rejects(c.createAnchorSession({ timeoutMs: 2500 }));
+      const after = readFileSync(join(f.plan.fixture, "requests"), "utf8"); assert.equal(after, before);
+      const requests = after.trim().split("\n").map(x => JSON.parse(x));
+      assert.equal(requests.filter(x => x.args[7] === "session.create").length, 1);
+    });
+  });
+  it("rejects legacy anchor creation without poisoning inspect or close", async () => {
+    const f = await fixture();
+    await withSuccessfulFixture(f, async () => {
+      const c = await f.startOwnedRexServer(f.plan, { timeoutMs: 2500 });
+      await assert.rejects(c.createAnchorSession({ timeoutMs: 2500 }), /legacy plans are unsupported/);
+      await c.inspect({ timeoutMs: 2500 }); await c.close({ timeoutMs: 2500 });
+      assert.doesNotMatch(readFileSync(join(f.plan.fixture, "requests"), "utf8"), /session.create/);
+    });
+  });
+  for (const mode of ["createMalformed", "createTwo", "createExit"]) it(`retains uncertain anchor creation on ${mode}`, async () => {
+    const f = await fixture(false, true);
+    try {
+      const c = await f.startOwnedRexServer(f.plan, { timeoutMs: 2500 });
+      writeFileSync(join(f.plan.fixture, "mode.json"), JSON.stringify({ [mode]: true }));
+      await assert.rejects(c.createAnchorSession({ timeoutMs: 2500 }));
+      const record = JSON.parse(readFileSync(f.plan.journal, "utf8"));
+      assert.equal(record.phase, "unknown"); assert.deepEqual(record.creation, { version: 1, phase: "intent" });
+      await assert.rejects(c.createAnchorSession({ timeoutMs: 2500 }));
+      const calls = readFileSync(join(f.plan.fixture, "requests"), "utf8").trim().split("\n").map(s => JSON.parse(s));
+      assert.equal(calls.filter(x => x.args[7] === "session.create").length, 1);
+    } finally { await f.release(false, true); }
+  });
+  it("retains uncertain anchor creation after the fake method has stalled past the deadline", async () => {
+    const f = await fixture(false, true);
+    try {
+      const c = await f.startOwnedRexServer(f.plan, { timeoutMs: 2500 });
+      writeFileSync(join(f.plan.fixture, "mode.json"), JSON.stringify({ createStall: true }));
+      // The budget includes hashing and process startup. Observe the fake method's
+      // marker separately: intent alone does not show that the fake CLI reached it.
+      const pending = c.createAnchorSession({ timeoutMs: 8000 });
+      const outcome = pending.then(() => ({ success: true, error: undefined }), error => ({ success: false, error }));
+      const marker = join(f.plan.fixture, "create-body.json"), until = Date.now() + 6000;
+      while (!existsSync(marker) && Date.now() < until) await new Promise(r => setTimeout(r, 10));
+      assert.ok(existsSync(marker), "fake CLI did not reach session.create before observation deadline");
+      const result = await outcome;
+      assert.equal(result.success, false); assert.equal(result.error.cause.category, "deadline");
+      const record = JSON.parse(readFileSync(f.plan.journal, "utf8"));
+      assert.equal(record.phase, "unknown"); assert.deepEqual(record.creation, { version: 1, phase: "intent" });
+      const before = readFileSync(join(f.plan.fixture, "requests"), "utf8");
+      assert.equal(before.trim().split("\n").map(s => JSON.parse(s)).filter(x => x.args[7] === "session.create").length, 1);
+      await assert.rejects(c.createAnchorSession({ timeoutMs: 2500 }));
+      assert.equal(readFileSync(join(f.plan.fixture, "requests"), "utf8"), before);
+    } finally { await f.release(false, true); }
+  });
+  for (const changed of ["claim", "journal", "socket", "identity", "pins"]) it(`blocks anchor creation on replaced ${changed}`, async () => {
+    const f = await fixture(false, true);
+    try {
+      const c = await f.startOwnedRexServer(f.plan, { timeoutMs: 2500 });
+      if (changed === "claim") writeFileSync(join(f.plan.state, "start.lock"), "foreign");
+      if (changed === "journal") writeFileSync(f.plan.journal, "foreign");
+      if (changed === "socket") { unlinkSync(f.plan.socket); writeFileSync(f.plan.socket, "foreign"); }
+      if (changed === "identity") writeFileSync(join(f.plan.fixture, "mode.json"), JSON.stringify({ host: "foreign" }));
+      if (changed === "pins") writeFileSync(f.plan.config, "foreign", { mode: 0o600 });
+      await assert.rejects(c.createAnchorSession({ timeoutMs: 2500 }));
+      assert.doesNotMatch(readFileSync(join(f.plan.fixture, "requests"), "utf8"), /session.create/);
+    } finally { await f.release(false, true); }
+  });
+  for (const stage of ["pre", "post"]) it(`does not retain malformed identity output in ${stage}-create failure`, async () => {
+    const f = await fixture(false, true);
+    try {
+      const c = await f.startOwnedRexServer(f.plan, { timeoutMs: 2500 });
+      writeFileSync(join(f.plan.fixture, "mode.json"), JSON.stringify({ identitySecret: stage }));
+      const check = (e: any) => { assert.doesNotMatch(inspect(e, { showHidden: true, depth: null }), /SECRETX/); return true; };
+      await assert.rejects(c.createAnchorSession({ timeoutMs: 2500 }), check);
+      await assert.rejects(c.inspect({ timeoutMs: 2500 }), check);
+      const record = JSON.parse(readFileSync(f.plan.journal, "utf8"));
+      assert.equal(record.phase, "unknown"); assert.equal(record.failure.category, "metadata");
+      assert.equal(Boolean(record.creation), stage === "post");
+    } finally { await f.release(false, true); }
+  });
+  for (const mode of ["createChangeIdentity", "createFailPersist"]) it(`never fulfills anchor creation on ${mode}`, async () => {
+    const f = await fixture(false, true);
+    try {
+      const c = await f.startOwnedRexServer(f.plan, { timeoutMs: 2500 });
+      writeFileSync(join(f.plan.fixture, "mode.json"), JSON.stringify({ [mode]: true }));
+      await assert.rejects(c.createAnchorSession({ timeoutMs: 2500 }));
+      const saved = JSON.parse(readFileSync(f.plan.journal, "utf8"));
+      assert.equal(saved.phase, "unknown"); assert.equal(saved.failure.operation, "create");
+      await assert.rejects(c.createAnchorSession({ timeoutMs: 2500 }));
+    } finally { await f.release(false, true); }
+  });
+  it("does not dispatch anchor creation if intent persistence fails", async () => {
+    const f = await fixture(false, true);
+    try {
+      const c = await f.startOwnedRexServer(f.plan, { timeoutMs: 2500 });
+      writeFileSync(join(f.plan.state, "journal.4.tmp"), "foreign", { mode: 0o600 });
+      await assert.rejects(c.createAnchorSession({ timeoutMs: 2500 }));
+      assert.doesNotMatch(readFileSync(join(f.plan.fixture, "requests"), "utf8"), /session.create/);
+      const saved = JSON.parse(readFileSync(f.plan.journal, "utf8"));
+      assert.equal(saved.phase, "unknown"); assert.equal(saved.creation.phase, "intent");
+    } finally { await f.release(false, true); }
+  });
+  it("does not dispatch anchor creation after pre-cancellation", async () => {
+    const f = await fixture(false, true);
+    try {
+      const c = await f.startOwnedRexServer(f.plan, { timeoutMs: 2500 });
+      const abort = new AbortController(); abort.abort();
+      await assert.rejects(c.createAnchorSession({ timeoutMs: 2500, signal: abort.signal }));
+      assert.doesNotMatch(readFileSync(join(f.plan.fixture, "requests"), "utf8"), /session.create/);
+    } finally { await f.release(false, true); }
+  });
+  it("rejects overlapping operations and preserves cancelled create intent", async () => {
+    const f = await fixture(false, true);
+    try {
+      const c = await f.startOwnedRexServer(f.plan, { timeoutMs: 2500 });
+      writeFileSync(join(f.plan.fixture, "mode.json"), JSON.stringify({ createStall: true }));
+      const abort = new AbortController(), pending = c.createAnchorSession({ timeoutMs: 2500, signal: abort.signal });
+      const marker = join(f.plan.fixture, "create-body.json"), until = Date.now() + 1800;
+      while (!existsSync(marker) && Date.now() < until) await new Promise(r => setTimeout(r, 10));
+      assert.ok(existsSync(marker));
+      await assert.rejects(c.inspect({ timeoutMs: 2500 }), /already in progress/);
+      await assert.rejects(c.close({ timeoutMs: 2500 }), /already in progress/);
+      await assert.rejects(c.createAnchorSession({ timeoutMs: 2500 }), /already in progress/);
+      abort.abort(); await assert.rejects(pending);
+      const saved = JSON.parse(readFileSync(f.plan.journal, "utf8"));
+      assert.equal(saved.phase, "unknown"); assert.equal(saved.creation.phase, "intent");
+    } finally { await f.release(false, true); }
+  });
   it("retains successful-close evidence when a later assertion fails", async () => {
     const f = await fixture();
     const injected = new Error("injected assertion failure");

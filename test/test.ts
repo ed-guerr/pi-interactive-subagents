@@ -1,6 +1,6 @@
 import { describe, it, before, after, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, appendFileSync, readFileSync, mkdirSync, rmSync, existsSync, readdirSync, symlinkSync, chmodSync, realpathSync, statSync, renameSync, unlinkSync, watch } from "node:fs";
+import { mkdtempSync, writeFileSync, appendFileSync, readFileSync, mkdirSync, rmSync, existsSync, readdirSync, symlinkSync, chmodSync, realpathSync, statSync, renameSync, unlinkSync, linkSync, closeSync, fstatSync, watch } from "node:fs";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -1293,6 +1293,270 @@ describe("owned tmux component A", () => {
       assert.equal(JSON.parse(readFileSync(join(partial, "state", "journal.json"), "utf8")).phase, "preparing");
       assert.throws(() => prepareOwnedTmuxPlan({ ...opts, contextRoot: partial }), /exist|retain/i);
     } finally { delete process.env.HOME_SECRET; rmSync(parent, { recursive: true, force: true }); }
+  });
+});
+
+describe("owned Rex anchor consumer", () => {
+  function inProcessFixture() {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "rex-anchor-unit-")));
+    const state = join(root, "state"), bin = join(root, "bin"), home = join(root, "home"), cwd = join(root, "cwd");
+    for (const p of [state, bin, home, cwd]) mkdirSync(p, { mode: 0o700 });
+    const hash = (p: string) => createHash("sha256").update(readFileSync(p)).digest("hex");
+    const c = { version: 1, runId: "run", nonce: "a".repeat(32), nodePath: realpathSync(process.execPath), nodeSha256: hash(process.execPath), runnerSha256: hash(fileURLToPath(new URL("./integration/routing-runner.mjs", import.meta.url))), privateBin: bin, home, cwd, lifetimeMs: 1000 };
+    const config = join(state, "anchor-config.json"); writeFileSync(config, JSON.stringify(c), { mode: 0o600 });
+    const producer = { version: 1, phase: "before-exec", runId: c.runId, nonce: c.nonce, pid: process.pid, mode: "node", nodePath: c.nodePath, nodeSha256: c.nodeSha256, runnerSha256: c.runnerSha256 };
+    writeFileSync(join(state, "node-producer.tmp"), JSON.stringify(producer), { mode: 0o600 }); linkSync(join(state, "node-producer.tmp"), join(state, "node-producer.json"));
+    const prior = { cwd: process.cwd(), path: process.env.PATH, home: process.env.HOME, block: process.env.REX_BLOCK };
+    process.chdir(cwd); process.env.PATH = bin; process.env.HOME = home; process.env.REX_BLOCK = "fixture-block";
+    return { root, state, bin, home, cwd, c, config, producer, cleanup() {
+      process.chdir(prior.cwd);
+      for (const [k, v] of [["PATH", prior.path], ["HOME", prior.home], ["REX_BLOCK", prior.block]] as const) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+      rmSync(root, { recursive: true, force: true });
+    } };
+  }
+  function observeFixtureChild(child: ReturnType<typeof spawn>) {
+    let observed = false, timedOut = false, fallback: ReturnType<typeof setTimeout> | undefined, childError: string | undefined;
+    const exit = new Promise<{ code: number | null; signal: NodeJS.Signals | null; timedOut: boolean; observed: boolean; childError?: string }>(resolve => {
+      const timer = setTimeout(() => {
+        timedOut = true;
+        try { if (!child.kill("SIGKILL")) childError = "watchdog-signal-not-accepted"; } catch { childError = "watchdog-signal-failed"; }
+        fallback = setTimeout(() => finish(null, null), 2000);
+      }, 7000);
+      function finish(code: number | null, signal: NodeJS.Signals | null) {
+        clearTimeout(timer); if (fallback) clearTimeout(fallback);
+        resolve({ code, signal, timedOut, observed, ...(childError ? { childError } : {}) });
+      }
+      child.once("exit", (code, signal) => { observed = true; finish(code, signal); });
+      child.once("error", error => { childError = error.code || "child-error"; if (!child.pid) { observed = true; finish(null, null); } });
+    });
+    return { exit, isObserved: () => observed };
+  }
+  function waitReady(state: string) {
+    return new Promise<void>((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout>, done = false;
+      const watcher = watch(state, () => check());
+      function finish(error?: Error) { if (done) return; done = true; clearTimeout(timer); watcher.close(); error ? reject(error) : resolve(); }
+      watcher.once("error", finish); timer = setTimeout(() => finish(new Error("ready deadline")), 2000);
+      function check() { if (existsSync(join(state, "anchor-ready.json"))) finish(); }
+      check();
+    });
+  }
+  it("retains both packet read and close causes", async () => {
+    const { readPacket } = await import("./integration/owned-rex-anchor.mjs");
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "rex-packet-"))), file = join(root, "packet");
+    try {
+      writeFileSync(file, "{", { mode: 0o600 });
+      const closeFailure = new Error("secondary close");
+      assert.throws(() => readPacket(file, "config", { close(fd: number) { closeSync(fd); throw closeFailure; } }), (error: any) => {
+        assert.equal(error.errors.length, 2); assert.ok(error.errors[0].cause instanceof SyntaxError); assert.equal(error.errors[1].cause, closeFailure); return true;
+      });
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+  it("fails when the state directory disappears instead of treating it as missing release", async () => {
+    const { runAnchor } = await import("./integration/owned-rex-anchor.mjs");
+    const f = inProcessFixture(), emitter = new EventEmitter() as any; let callback: () => void = () => {};
+    emitter.close = () => {};
+    try {
+      const pending = runAnchor(f.config, { watch: (_p: string, cb: () => void) => { callback = cb; return emitter; } });
+      renameSync(f.state, join(f.root, "retained-state")); callback();
+      await assert.rejects(pending, /state/i);
+    } finally { f.cleanup(); }
+  });
+  it("reports bounded safe CLI diagnostics without packet contents", () => {
+    const f = inProcessFixture();
+    try {
+      writeFileSync(f.config, '{"secret-value":');
+      const script = fileURLToPath(new URL("./integration/owned-rex-anchor.mjs", import.meta.url));
+      assert.throws(() => execFileSync(f.c.nodePath, [script, f.config], { cwd: f.cwd, env: { PATH: f.bin, HOME: f.home, REX_BLOCK: "fixture-block" }, timeout: 5000, encoding: "utf8", stdio: "pipe" }), (e: any) => {
+        assert.equal(e.status, 1); assert.match(e.stderr, /read\/config/); assert.doesNotMatch(e.stderr, /secret-value/); assert.ok(e.stderr.length < 256); return true;
+      });
+    } finally { f.cleanup(); }
+  });
+  it("treats only open-time missing release as absence and validates owner", async () => {
+    const { readPacket } = await import("./integration/owned-rex-anchor.mjs");
+    const f = inProcessFixture();
+    try {
+      assert.equal(readPacket(join(f.state, "missing"), "release"), null);
+      assert.throws(() => readPacket(f.config, "config", { fstat(fd: number) { const s = fstatSync(fd); return { ...s, uid: s.uid + 1, isFile: () => true }; } }), /read config/);
+      const missing = Object.assign(new Error("injected read failure"), { code: "ENOENT" });
+      assert.throws(() => readPacket(f.config, "release", { read() { throw missing; } }), (e: any) => { assert.equal(e.cause, missing); return true; });
+    } finally { f.cleanup(); }
+  });
+  it("rejects invalid configuration shapes, bounds and directory properties", async () => {
+    const { validateConfig } = await import("./integration/owned-rex-anchor.mjs"); const f = inProcessFixture();
+    try {
+      validateConfig(f.c);
+      for (const bad of [null, {}, { ...f.c, version: 2 }, { ...f.c, extra: true }, { ...f.c, lifetimeMs: 999 }, { ...f.c, lifetimeMs: 120001 }, { ...f.c, lifetimeMs: 1.5 }, { ...f.c, lifetimeMs: "1000" }, { ...f.c, runId: "../bad" }, { ...f.c, nonce: "bad" }, { ...f.c, nodePath: "relative" }, { ...f.c, nodeSha256: "bad" }]) assert.throws(() => validateConfig(bad));
+      validateConfig({ ...f.c, lifetimeMs: 120000 });
+      chmodSync(f.bin, 0o755); assert.throws(() => validateConfig(f.c)); chmodSync(f.bin, 0o700);
+      const alias = join(f.root, "alias"); symlinkSync(f.bin, alias); assert.throws(() => validateConfig({ ...f.c, privateBin: alias }));
+    } finally { f.cleanup(); }
+  });
+  it("rejects malformed, unsafe and unjoined config and producer packets", async () => {
+    const { runAnchor } = await import("./integration/owned-rex-anchor.mjs");
+    const cases: Array<[string, (f: ReturnType<typeof inProcessFixture>) => void]> = [
+      ["config-mode", f => chmodSync(f.config, 0o644)],
+      ["config-symlink", f => { unlinkSync(f.config); symlinkSync(join(f.state, "node-producer.tmp"), f.config); }],
+      ["config-directory", f => { unlinkSync(f.config); mkdirSync(f.config); }],
+      ["config-oversize", f => writeFileSync(f.config, "x".repeat(4097))],
+      ["config-partial", f => writeFileSync(f.config, "{")],
+      ["producer-missing", f => unlinkSync(join(f.state, "node-producer.json"))],
+      ["producer-mode", f => chmodSync(join(f.state, "node-producer.tmp"), 0o644)],
+      ["producer-symlink", f => { unlinkSync(join(f.state, "node-producer.json")); symlinkSync(join(f.state, "node-producer.tmp"), join(f.state, "node-producer.json")); }],
+      ["producer-oversize", f => writeFileSync(join(f.state, "node-producer.tmp"), "x".repeat(4097))],
+      ["producer-partial", f => writeFileSync(join(f.state, "node-producer.tmp"), "{")],
+      ["producer-separate-inodes", f => { unlinkSync(join(f.state, "node-producer.json")); writeFileSync(join(f.state, "node-producer.json"), JSON.stringify(f.producer), { mode: 0o600 }); }],
+      ["producer-extra-link", f => linkSync(join(f.state, "node-producer.tmp"), join(f.state, "extra"))],
+      ["producer-pid", f => writeFileSync(join(f.state, "node-producer.tmp"), JSON.stringify({ ...f.producer, pid: process.pid + 1 }))],
+      ["producer-hash", f => writeFileSync(join(f.state, "node-producer.tmp"), JSON.stringify({ ...f.producer, runnerSha256: "d".repeat(64) }))],
+    ];
+    for (const [name, change] of cases) {
+      const f = inProcessFixture();
+      try { change(f); await assert.rejects(runAnchor(f.config), undefined, name); assert.equal(existsSync(join(f.state, "anchor-ready.json")), false, name); }
+      finally { f.cleanup(); }
+    }
+  });
+  it("rejects node and runner pin drift and each incorrect environment fact", async () => {
+    const { runAnchor } = await import("./integration/owned-rex-anchor.mjs");
+    const cases: Array<[string, (f: ReturnType<typeof inProcessFixture>) => void]> = [
+      ["node-hash", f => writeFileSync(f.config, JSON.stringify({ ...f.c, nodeSha256: "d".repeat(64) }))],
+      ["node-path", f => writeFileSync(f.config, JSON.stringify({ ...f.c, nodePath: f.config }))],
+      ["runner-hash", f => writeFileSync(f.config, JSON.stringify({ ...f.c, runnerSha256: "d".repeat(64) }))],
+      ["cwd", f => writeFileSync(f.config, JSON.stringify({ ...f.c, cwd: f.home }))],
+      ["PATH", f => { process.env.PATH = `${f.home}:${f.bin}`; }],
+      ["HOME", f => { process.env.HOME = f.root; }],
+      ["block-missing", () => { delete process.env.REX_BLOCK; }],
+      ["block-control", () => { process.env.REX_BLOCK = "bad\nblock"; }],
+      ["block-oversize", () => { process.env.REX_BLOCK = "x".repeat(513); }],
+    ];
+    for (const [name, change] of cases) {
+      const f = inProcessFixture();
+      try { change(f); await assert.rejects(runAnchor(f.config), undefined, name); assert.equal(existsSync(join(f.state, "anchor-ready.json")), false, name); }
+      finally { f.cleanup(); }
+    }
+  });
+  it("retains colliding ready files and closes watcher and timer", async () => {
+    const { runAnchor } = await import("./integration/owned-rex-anchor.mjs");
+    for (const mode of ["temporary", "final", "temporary-symlink", "final-symlink"]) {
+      const f = inProcessFixture(), watcher = new EventEmitter() as any; let closed = 0, cleared = 0;
+      watcher.close = () => { closed++; }; const path = join(f.state, mode.startsWith("temporary") ? "anchor-ready.tmp" : "anchor-ready.json");
+      try {
+        if (mode.endsWith("symlink")) symlinkSync(f.config, path); else writeFileSync(path, "existing", { mode: 0o600 });
+        const original = mode.endsWith("symlink") ? readFileSync(f.config, "utf8") : readFileSync(path, "utf8");
+        await assert.rejects(runAnchor(f.config, { watch: () => watcher, setTimeout: () => 7, clearTimeout: () => { cleared++; } }));
+        assert.equal(closed, 1, mode); assert.equal(cleared, 1, mode);
+        assert.equal(mode.endsWith("symlink") ? readFileSync(f.config, "utf8") : readFileSync(path, "utf8"), original);
+        if (mode.startsWith("final")) assert.ok(existsSync(join(f.state, "anchor-ready.tmp")));
+      } finally { f.cleanup(); }
+    }
+  });
+  it("rejects invalid releases through the production packet reader", async () => {
+    const { runAnchor } = await import("./integration/owned-rex-anchor.mjs");
+    for (const mode of ["mode", "symlink", "oversize", "malformed", "version", "nonce", "pid", "extra"]) {
+      const f = inProcessFixture(), release = join(f.state, "anchor-release.json"), watcher = new EventEmitter() as any; let closed = 0, cleared = 0;
+      watcher.close = () => { closed++; };
+      try {
+        const data: any = { version: 1, runId: f.c.runId, nonce: f.c.nonce, pid: process.pid };
+        if (mode === "version") data.version = 2;
+        if (mode === "nonce") data.nonce = "b".repeat(32);
+        if (mode === "pid") data.pid++;
+        if (mode === "extra") data.extra = true;
+        if (mode === "symlink") symlinkSync(f.config, release);
+        else writeFileSync(release, mode === "oversize" ? "x".repeat(4097) : mode === "malformed" ? "{" : JSON.stringify(data), { mode: 0o600 });
+        if (mode === "mode") chmodSync(release, 0o644);
+        await assert.rejects(runAnchor(f.config, { watch: () => watcher, setTimeout: () => 7, clearTimeout: () => { cleared++; } }), undefined, mode);
+        assert.equal(closed, 1, mode); assert.equal(cleared, 1, mode); assert.ok(existsSync(release));
+      } finally { f.cleanup(); }
+    }
+  });
+  it("handles early release, watch failures, duplicate and late events with cleanup", async () => {
+    const { runAnchor } = await import("./integration/owned-rex-anchor.mjs");
+    for (const mode of ["early", "later", "create", "timer-create", "error", "close", "expiry", "error-cleanup", "error-clear", "release-cleanup"]) {
+      const f = inProcessFixture(), watcher = new EventEmitter() as any; let closed = 0, cleared = 0, callback: () => void = () => {}, deadline: () => void = () => {};
+      const primary = new Error("watch failure"), secondary = new Error("close failure");
+      watcher.close = () => { closed++; if (mode === "error-cleanup" || mode === "release-cleanup") throw secondary; };
+      try {
+        if (mode === "early" || mode === "release-cleanup") { const tmp = join(f.state, "release.tmp"); writeFileSync(tmp, JSON.stringify({ version: 1, runId: f.c.runId, nonce: f.c.nonce, pid: process.pid }), { mode: 0o600, flag: "wx" }); renameSync(tmp, join(f.state, "anchor-release.json")); }
+        const p = runAnchor(f.config, { watch: (_path: string, cb: () => void) => { if (mode === "create") throw primary; callback = cb; return watcher; }, setTimeout: (cb: () => void) => { if (mode === "timer-create") throw primary; deadline = cb; return 7; }, clearTimeout: () => { cleared++; if (mode === "error-clear") throw secondary; } });
+        if (mode === "later") { const tmp = join(f.state, "release.tmp"); writeFileSync(tmp, JSON.stringify({ version: 1, runId: f.c.runId, nonce: f.c.nonce, pid: process.pid }), { mode: 0o600, flag: "wx" }); renameSync(tmp, join(f.state, "anchor-release.json")); callback(); callback(); }
+        if (mode === "error" || mode === "error-cleanup" || mode === "error-clear") watcher.emit("error", primary);
+        if (mode === "close") watcher.emit("close");
+        if (mode === "expiry") deadline();
+        if (mode === "early" || mode === "later") assert.equal(await p, 0);
+        else if (mode === "expiry") assert.equal(await p, 2);
+        else if (mode === "error-cleanup" || mode === "error-clear") await assert.rejects(p, (e: any) => { assert.equal(e.errors[0].cause, primary); assert.equal(e.errors[1].cause, secondary); return true; });
+        else if (mode === "release-cleanup") await assert.rejects(p, (e: any) => { assert.equal(e.cause, secondary); return true; });
+        else await assert.rejects(p);
+        assert.equal(closed, mode === "create" ? 0 : 1, mode); assert.equal(cleared, mode === "create" || mode === "timer-create" ? 0 : 1, mode);
+        if (mode !== "create" && mode !== "timer-create") { callback(); deadline(); watcher.emit("error", new Error("late")); assert.equal(closed, 1); assert.equal(cleared, 1); }
+      } finally { f.cleanup(); }
+    }
+  });
+  it("rejects mismatched producer and release fields and unsupported versions", async () => {
+    const { validateProducer, validateRelease } = await import("./integration/owned-rex-anchor.mjs");
+    const c = { runId: "run", nonce: "a".repeat(32), nodePath: "/node", nodeSha256: "b".repeat(64), runnerSha256: "c".repeat(64) };
+    const producer = { version: 1, phase: "before-exec", mode: "node", pid: 12, ...c };
+    validateProducer(producer, c, 12);
+    for (const bad of [{ version: 2 }, { phase: "after-exec" }, { mode: "bash" }, { pid: 13 }, { nonce: "b".repeat(32) }, { runId: "other" }, { nodePath: "/other" }, { nodeSha256: "d".repeat(64) }, { runnerSha256: "d".repeat(64) }, { extra: true }]) assert.throws(() => validateProducer({ ...producer, ...bad }, c, 12));
+    const release = { version: 1, runId: c.runId, nonce: c.nonce, pid: 12 };
+    validateRelease(release, c, 12);
+    for (const bad of [{ version: 2 }, { pid: 13 }, { runId: "other" }, { nonce: "b".repeat(32) }, { extra: true }]) assert.throws(() => validateRelease({ ...release, ...bad }, c, 12));
+  });
+  for (const mode of ["bypass", "environment", "invalid-release", "expiry"] as const) it(`fails closed for ${mode}`, async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "rex-anchor-fail-")));
+    let owned: ReturnType<typeof observeFixtureChild> | undefined;
+    try {
+      const bin = join(root, "bin"), home = join(root, "home"), profile = join(root, "profile"), state = join(root, "state"), cwd = join(root, "cwd");
+      for (const p of [bin, home, profile, state, cwd]) mkdirSync(p, { mode: 0o700 });
+      const fake = join(root, "fake"); writeFileSync(fake, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+      const hash = (p: string) => createHash("sha256").update(readFileSync(p)).digest("hex");
+      const nodePath = realpathSync(process.execPath), nodeSha256 = hash(nodePath), runnerSha256 = hash(fileURLToPath(new URL("./integration/routing-runner.mjs", import.meta.url))), runId = "run", nonce = "a".repeat(32);
+      const wrapper = prepareRouting({ privateBin: bin, home, profile, socket: join(root, "socket"), nodePath, nodeSha256, clientPath: fake, clientSha256: hash(fake), timeoutMs: 1000, backend: "rex", attestation: { version: 1, runId, nonce, receiptDir: state } });
+      const config = join(state, "anchor-config.json"), script = fileURLToPath(new URL("./integration/owned-rex-anchor.mjs", import.meta.url));
+      writeFileSync(config, JSON.stringify({ version: 1, runId, nonce, nodePath, nodeSha256, runnerSha256, privateBin: bin, home, cwd, lifetimeMs: 1000 }), { mode: 0o600 });
+      const child = spawn(mode === "bypass" ? nodePath : wrapper.nodePath, [script, config], { cwd, env: { PATH: bin, HOME: mode === "environment" ? root : home, REX_BLOCK: "fixture-block" }, stdio: "ignore" });
+      owned = observeFixtureChild(child);
+      if (mode === "invalid-release") {
+        await waitReady(state);
+        const tmp = join(state, "release.tmp"); writeFileSync(tmp, JSON.stringify({ version: 1, runId, nonce, pid: child.pid! + 1 }), { flag: "wx", mode: 0o600 }); renameSync(tmp, join(state, "anchor-release.json"));
+      }
+      assert.deepEqual(await owned.exit, { code: mode === "expiry" ? 2 : 1, signal: null, timedOut: false, observed: true });
+      if (mode === "bypass" || mode === "environment") assert.equal(existsSync(join(state, "anchor-ready.json")), false);
+      if (mode === "invalid-release") assert.ok(existsSync(join(state, "anchor-release.json")));
+    } finally { if (owned) await owned.exit; if (!owned || owned.isObserved()) rmSync(root, { recursive: true, force: true }); }
+  });
+  it("joins the actual wrapper producer, publishes readiness and exits only on exact release", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "rex-anchor-")));
+    const bin = join(root, "bin"), home = join(root, "home"), profile = join(root, "profile"), state = join(root, "state"), cwd = join(root, "cwd");
+    let child: ReturnType<typeof spawn> | undefined;
+    let owned: ReturnType<typeof observeFixtureChild> | undefined;
+    try {
+      for (const p of [bin, home, profile, state, cwd]) mkdirSync(p, { mode: 0o700 });
+      const fake = join(root, "fake"); writeFileSync(fake, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+      const hash = (p: string) => createHash("sha256").update(readFileSync(p)).digest("hex");
+      const nodePath = realpathSync(process.execPath), nodeSha256 = hash(nodePath), runnerSha256 = hash(fileURLToPath(new URL("./integration/routing-runner.mjs", import.meta.url)));
+      const runId = "run-1", nonce = "a".repeat(32);
+      const wrapper = prepareRouting({ privateBin: bin, home, profile, socket: join(root, "socket"), nodePath, nodeSha256, clientPath: fake, clientSha256: hash(fake), timeoutMs: 1000, backend: "rex", attestation: { version: 1, runId, nonce, receiptDir: state } });
+      const config = join(state, "anchor-config.json");
+      writeFileSync(config, JSON.stringify({ version: 1, runId, nonce, nodePath, nodeSha256, runnerSha256, privateBin: bin, home, cwd, lifetimeMs: 3000 }), { mode: 0o600 });
+      const script = fileURLToPath(new URL("./integration/owned-rex-anchor.mjs", import.meta.url));
+      child = spawn(wrapper.nodePath, [script, config], { cwd, env: { PATH: bin, HOME: home, REX_BLOCK: "fixture-block" }, stdio: "ignore" });
+      owned = observeFixtureChild(child);
+      const ready = join(state, "anchor-ready.json");
+      await waitReady(state);
+      const packet = JSON.parse(readFileSync(ready, "utf8"));
+      assert.deepEqual(packet, { version: 1, runId, nonce, pid: child.pid, nodePath, nodeSha256, runnerSha256, cwd, privatePathFirst: true, homeMatches: true, rexBlock: "fixture-block" });
+      assert.equal(statSync(ready).mode & 0o7777, 0o600);
+      assert.equal(statSync(ready).ino, statSync(join(state, "anchor-ready.tmp")).ino);
+      assert.equal(JSON.parse(readFileSync(join(state, "node-producer.json"), "utf8")).pid, packet.pid);
+      const releaseTemp = join(state, "release-publish.tmp");
+      writeFileSync(releaseTemp, JSON.stringify({ version: 1, runId, nonce, pid: packet.pid }), { mode: 0o600, flag: "wx" });
+      renameSync(releaseTemp, join(state, "anchor-release.json"));
+      assert.deepEqual(await owned.exit, { code: 0, signal: null, timedOut: false, observed: true }); child = undefined;
+    } finally {
+      if (owned) await owned.exit;
+      if (!owned || owned.isObserved()) rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 

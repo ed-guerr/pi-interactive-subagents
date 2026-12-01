@@ -56,6 +56,37 @@ no-fallback behavior, pane environment or frozen dynamic dependencies. The
 profile is neither copied nor cleaned. Live Rex, Pi, model, and parent evidence
 remain separate gates.
 
+## Controlled Rex anchor consumer (fixture only)
+
+`owned-rex-anchor.mjs <state>/anchor-config.json` is an inert-on-import,
+no-input/no-child Node fixture. The mode-0600 config in an owned canonical
+mode-0700 state directory has exactly `version`, `runId`, `nonce`, `nodePath`,
+`nodeSha256`, `runnerSha256`, `privateBin`, `home`, `cwd`, and `lifetimeMs`
+(1000–120000). The three directories are canonical owned mode-0700. Invoke it
+through the separately prepared attested Node wrapper; the state directory is
+also its producer receipt directory. Before readiness it validates both retained
+hard links, the producer identity and current PID, Node and runner hashes, and
+actual cwd, HOME and first PATH entry. The bounded actual `REX_BLOCK` is recorded,
+not supplied as an expected backend identity.
+
+It exclusively creates and retains `anchor-ready.tmp`, then hard-links it to
+`anchor-ready.json`, with only version, run, nonce, actual PID, Node and runner
+pins, cwd, PATH-first/HOME-match facts and Rex block. It watches for
+`anchor-release.json`, an atomically published owner-mode-0600 record with exactly
+version, run, nonce and the original PID. Valid release yields normal exit 0;
+invalid evidence or I/O yields 1 and expiry yields 2. Artifacts are retained;
+no repair, overwrite, process signalling or retry is performed. The watcher is
+installed before readiness and the release file is inspected immediately after
+publication. Only an absent release at file-open time is a wait condition;
+state-directory, read, watch and cleanup failures are faults. The program emits
+bounded operation/role and safe error-code categories, not packet contents or
+raw error messages. When both an operation and cleanup fail, the module API
+preserves both causes. These records are not observed process exit or backend ownership:
+a later adapter must independently join the backend-reported original anchor
+exit and direct foreground server exit. Same-UID actors, filesystem races and
+unpinned dynamic dependencies are not isolated. No real backend execution is
+claimed by these fixtures.
+
 ## Rex metadata decoder limits
 
 `rex-metadata.ts` is a pure test-only selected-field boundary based on exported

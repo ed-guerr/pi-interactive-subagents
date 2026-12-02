@@ -6,8 +6,9 @@ const LIMIT = 128;
 const MAX_MESSAGE = 16 * 1024;
 const MAX_RECORD = 40 * 1024;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
-type Identity = { version: 1; sessionFile: string; attempt: string; incarnation: string };
-type Envelope = Identity & { id: string; message: string };
+type Identity = { version: 1 | 2; sessionFile: string; attempt: string; incarnation: string };
+type Envelope = Identity & { id: string; message: string; kind?: "reply"; questionId?: string };
+type Question = Identity & { version: 2; questionId: string; name: string; agent: string; question: string; state: "pending" | "answered"; answerId?: string };
 export class NativeQuestionPendingError extends Error {}
 
 function identity(sessionFile: string, attempt: string) {
@@ -62,27 +63,45 @@ function publish(path: string, value: unknown, replace = false) {
   } catch (e) { try { unlinkSync(temp); } catch {} throw e; }
 }
 function validIdentity(value: any, expected: { sessionFile: string; attempt: string }): value is Identity {
-  return value && value.version === 1 && value.sessionFile === expected.sessionFile && value.attempt === expected.attempt && typeof value.incarnation === "string" && UUID.test(value.incarnation);
+  return value && (value.version === 1 || value.version === 2) && value.sessionFile === expected.sessionFile && value.attempt === expected.attempt && typeof value.incarnation === "string" && UUID.test(value.incarnation);
 }
 function validEnvelope(value: any, expected: Identity): value is Envelope {
-  return validIdentity(value, expected) && value.incarnation === expected.incarnation && typeof value.id === "string" && UUID.test(value.id) && typeof value.message === "string" && Buffer.byteLength(value.message) <= MAX_MESSAGE && value.message.length > 0;
+  return validIdentity(value, expected) && value.incarnation === expected.incarnation && typeof value.id === "string" && UUID.test(value.id) && typeof value.message === "string" && Buffer.byteLength(value.message) <= MAX_MESSAGE && value.message.length > 0 && (value.version === 1 ? value.kind === undefined && value.questionId === undefined : value.kind === "reply" && typeof value.questionId === "string" && UUID.test(value.questionId));
 }
 function rootPath(sessionFile: string) { return `${sessionFile}.native-messaging`; }
 function payload(e: Envelope) { return `[native-message ${e.id}]\n${e.message}`; }
-function same(a: Envelope, b: any) { return validEnvelope(b, a) && a.id === b.id && a.message === b.message; }
+function same(a: Envelope, b: any) { return validEnvelope(b, a) && a.version === b.version && a.kind === b.kind && a.questionId === b.questionId && a.id === b.id && a.message === b.message; }
+function questionPath(store: string, id: string) { return join(store, `question-${id}.json`); }
+function readQuestion(store: string, expected: Identity, id: string): Question {
+  if (!UUID.test(id)) throw new Error("Invalid question ID");
+  const q = readRecord(questionPath(store, id));
+  if (!validIdentity(q, expected) || q.version !== 2 || q.incarnation !== expected.incarnation || q.questionId !== id || typeof q.name !== "string" || q.name.length > 200 || typeof q.agent !== "string" || q.agent.length > 200 || typeof q.question !== "string" || !q.question.trim() || Buffer.byteLength(q.question) > MAX_MESSAGE || !["pending", "answered"].includes(q.state) || (q.state === "pending" ? q.answerId !== undefined : typeof q.answerId !== "string" || !UUID.test(q.answerId))) throw new Error("Malformed or mismatched native question record");
+  return q;
+}
+function currentQuestion(store: string, expected: Identity): Question | undefined {
+  let pointer: any;
+  try { pointer = readRecord(join(store, "question-current.json")); } catch (e: any) { if (e.code === "ENOENT") return undefined; throw e; }
+  if (!validIdentity(pointer, expected) || pointer.version !== 2 || pointer.incarnation !== expected.incarnation || typeof pointer.questionId !== "string" || !UUID.test(pointer.questionId)) throw new Error("Malformed native question pointer");
+  return readQuestion(store, expected, pointer.questionId);
+}
+function requirePending(store: string, expected: Identity, id: string) {
+  const q = currentQuestion(store, expected);
+  if (!q || q.questionId !== id || q.state !== "pending") throw new Error("Question is not the current pending question");
+  return q;
+}
 
-export function startNativeReceiver(options: { sessionFile: string; attempt: string; send: (text: string) => void; onError: (error: Error) => void; intervalMs?: number }) {
+export function startNativeReceiver(options: { sessionFile: string; attempt: string; send: (text: string, kind?: "reply") => void; onAnswered?: (questionId: string) => void; onError: (error: Error) => void; intervalMs?: number }) {
   const target = identity(options.sessionFile, options.attempt);
   const root = rootPath(target.sessionFile);
   ensureDir(root);
   try {
     const old = readRecord(join(root, "current.json"));
-    if (typeof old?.attempt !== "string" || !validIdentity(old, { sessionFile: target.sessionFile, attempt: old.attempt })) throw new Error("Malformed native receiver manifest");
+    if (typeof old?.attempt !== "string" || old.version !== 1 || !validIdentity(old, { sessionFile: target.sessionFile, attempt: old.attempt })) throw new Error("Malformed native receiver manifest");
   } catch (e: any) { if (e.code !== "ENOENT") throw e; }
   const current: Identity = { version: 1, ...target, incarnation: randomUUID() };
   const store = join(root, current.incarnation);
   mkdirSync(store, { mode: 0o700 }); directory(store); syncDir(root);
-  publish(join(root, "current.json"), current, true);
+  publish(join(root, "current.json"), { ...current, capabilities: ["correlated-questions-v2"] }, true);
   const pending = new Map<string, { envelope: Envelope; path: string }>();
   let stopped = false, scanning = false;
   async function scan() {
@@ -91,7 +110,7 @@ export function startNativeReceiver(options: { sessionFile: string; attempt: str
     try {
       directory(root); directory(store);
       const manifest = readRecord(join(root, "current.json"));
-      if (!validIdentity(manifest, current) || manifest.incarnation !== current.incarnation) throw new Error("Native receiver incarnation superseded");
+      if (!validIdentity(manifest, current) || manifest.version !== 1 || manifest.incarnation !== current.incarnation) throw new Error("Native receiver incarnation superseded");
       // Validate every existing claim before dispatching any slot. A missing or
       // inconsistent identity intent is uncertain state, not permission to replay.
       const slots: { path: string; envelope: Envelope; claimed: boolean }[] = [];
@@ -114,15 +133,37 @@ export function startNativeReceiver(options: { sessionFile: string; attempt: str
           if (!same(envelope, claim) || claim.state !== "dispatching") throw new Error("Malformed or mismatched native claim");
           const intent = readRecord(join(store, `id-${envelope.id}.json`));
           if (!same(envelope, intent) || intent.state !== "dispatching") throw new Error("Conflicting native message identity");
+          if (envelope.kind === "reply") {
+            const replyIntent = readRecord(join(store, `reply-${envelope.questionId}.json`));
+            if (!same(envelope, replyIntent) || replyIntent.state !== "reply-intent") throw new Error("Conflicting native question reply intent");
+          }
+          if (hasReceipt) {
+            const receipt = readRecord(join(path, "receipt.json"));
+            if (!same(envelope, receipt) || !["runtime-observed", "failed"].includes(receipt.status)) throw new Error("Malformed or mismatched native receipt");
+            if (envelope.kind === "reply" && receipt.status === "runtime-observed") {
+              const q = readQuestion(store, current, envelope.questionId!);
+              if (q.state !== "answered" || q.answerId !== envelope.id) throw new Error("Mismatched answered question evidence");
+            }
+          }
         }
         slots.push({ path, envelope, claimed });
       }
       for (const { path, envelope, claimed } of slots) {
         if (stopped) break;
         if (claimed) continue;
+        const intentPath = join(store, `id-${envelope.id}.json`);
+        if (present(intentPath)) {
+          const intent = readRecord(intentPath);
+          if (!same(envelope, intent) || intent.state !== "dispatching") throw new Error("Conflicting native message identity");
+          continue;
+        }
+        if (envelope.kind === "reply") {
+          requirePending(store, current, envelope.questionId!);
+          const replyIntent = readRecord(join(store, `reply-${envelope.questionId}.json`));
+          if (!same(envelope, replyIntent) || replyIntent.state !== "reply-intent") throw new Error("Conflicting native question reply intent");
+        }
         // Identity-level intent is exclusive across numbered slots and durable
         // before dispatch. Existing intent is never replayed, even after a crash.
-        const intentPath = join(store, `id-${envelope.id}.json`);
         try { publish(intentPath, { ...envelope, state: "dispatching" }); }
         catch (e: any) {
           if (e.code !== "EEXIST") throw e;
@@ -133,7 +174,7 @@ export function startNativeReceiver(options: { sessionFile: string; attempt: str
         try { publish(join(path, "claim.json"), { ...envelope, state: "dispatching" }); }
         catch (e: any) { if (e.code === "EEXIST") continue; throw e; }
         pending.set(envelope.id, { envelope, path });
-        try { options.send(payload(envelope)); }
+        try { options.send(payload(envelope), envelope.kind); }
         catch (e) {
           pending.delete(envelope.id);
           publish(join(path, "receipt.json"), { ...envelope, status: "failed", reason: e instanceof NativeQuestionPendingError ? "question-pending" : "sdk-error" });
@@ -147,27 +188,103 @@ export function startNativeReceiver(options: { sessionFile: string; attempt: str
     for (const [id, item] of pending) {
       if (message.content[0].text !== payload(item.envelope)) continue;
       directory(root); directory(store); directory(item.path);
+      const manifest = readRecord(join(root, "current.json"));
+      if (!validIdentity(manifest, current) || manifest.version !== 1 || manifest.incarnation !== current.incarnation) throw new Error("Native receiver incarnation superseded");
+      if (item.envelope.kind === "reply") {
+        const q = requirePending(store, current, item.envelope.questionId!);
+        const intent = readRecord(join(store, `reply-${q.questionId}.json`));
+        if (!same(item.envelope, intent) || intent.state !== "reply-intent") throw new Error("Conflicting native question reply intent");
+        publish(questionPath(store, q.questionId), { ...q, state: "answered", answerId: item.envelope.id }, true);
+        options.onAnswered?.(q.questionId);
+      }
       publish(join(item.path, "receipt.json"), { ...item.envelope, status: "runtime-observed" });
       pending.delete(id);
     }
   }
   const timer = setInterval(() => { scan().catch((e) => { stopped = true; clearInterval(timer); options.onError(new Error("Native receiver scan failed; pending delivery is uncertain", { cause: e })); }); }, options.intervalMs ?? 100);
   timer.unref?.();
-  return { scan, observe, stop() { stopped = true; clearInterval(timer); pending.clear(); } };
+  function askQuestion(data: { name: string; agent: string; question: string }) {
+    if (stopped) throw new Error("Native receiver unavailable; cannot ask correlated question");
+    directory(root); directory(store);
+    const manifest = readRecord(join(root, "current.json"));
+    if (!validIdentity(manifest, current) || manifest.version !== 1 || manifest.incarnation !== current.incarnation) throw new Error("Native receiver incarnation superseded");
+    const previous = currentQuestion(store, current);
+    if (previous?.state === "pending") throw new Error("A question is already pending");
+    const q: Question = { ...current, version: 2, questionId: randomUUID(), ...data, state: "pending" };
+    if (typeof data.name !== "string" || data.name.length > 200 || typeof data.agent !== "string" || data.agent.length > 200 || typeof data.question !== "string" || !data.question.trim() || Buffer.byteLength(data.question) > MAX_MESSAGE) throw new Error("Invalid question: must be nonempty and at most 16 KiB");
+    encodedRecord(q);
+    // A pointer to a missing record is deliberately blocking partial state. Never
+    // create a second question after an uncertain publication.
+    publish(join(store, "question-current.json"), { ...current, version: 2, questionId: q.questionId }, true);
+    publish(questionPath(store, q.questionId), q);
+    return q;
+  }
+  return { scan, observe, askQuestion, stop() { stopped = true; clearInterval(timer); pending.clear(); } };
 }
 
-export async function sendNativeMessage(options: { sessionFile: string; attempt: string; message: string; signal?: AbortSignal; timeoutMs?: number }) {
+// Legacy signals may have older permissions, but must still be bounded regular
+// files. Correlated signals receive the stricter private-record checks below.
+export function readQuestionSignal(sessionFile: string): string {
+  const fd = openSync(`${sessionFile}.ask`, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.nlink !== 1 || st.size > MAX_RECORD || (typeof process.getuid === "function" && st.uid !== process.getuid())) throw new Error("Unsafe question notification");
+    return readFileSync(fd, "utf8");
+  } finally { closeSync(fd); }
+}
+// The signal is a pointer to the durable question, never the authority for it.
+export function publishQuestionNotification(q: Question) {
+  publish(`${q.sessionFile}.ask`, q, true);
+}
+// An absent store is compatible with an old child; an existing incomplete or
+// invalid store is uncertainty, not permission to downgrade a notification.
+export function assertLegacyQuestionReceiver(sessionFile: string, attempt: string): void {
+  const target = identity(sessionFile, attempt), root = rootPath(sessionFile);
+  if (!present(root)) return;
+  directory(root);
+  const manifest = readRecord(join(root, "current.json"));
+  if (!validIdentity(manifest, target) || manifest.version !== 1) throw new Error("Native receiver identity mismatch or unsupported protocol");
+  if (manifest.capabilities !== undefined && (!Array.isArray(manifest.capabilities) || !manifest.capabilities.every((v: unknown) => typeof v === "string"))) throw new Error("Malformed native receiver capabilities");
+  if (manifest.capabilities?.includes("correlated-questions-v2")) throw new Error("Correlated receiver cannot issue a legacy question notification");
+}
+export function claimQuestionNotification(sessionFile: string, attempt: string, name: string, agent: string | undefined): Question | undefined {
+  const target = identity(sessionFile, attempt), root = rootPath(sessionFile);
+  const signal = readRecord(`${sessionFile}.ask`);
+  directory(root);
+  const manifest = readRecord(join(root, "current.json"));
+  if (!validIdentity(manifest, target) || manifest.version !== 1 || !Array.isArray(manifest.capabilities) || !manifest.capabilities.includes("correlated-questions-v2")) throw new Error("Unsupported native question receiver");
+  const store = join(root, manifest.incarnation); directory(store);
+  if (!validIdentity(signal, manifest) || signal.version !== 2 || signal.incarnation !== manifest.incarnation || typeof signal.questionId !== "string") throw new Error("Malformed or stale question notification");
+  const q = requirePending(store, manifest, signal.questionId);
+  if (q.name !== name || q.agent !== (agent === undefined ? "" : agent) || signal.state !== q.state || signal.name !== q.name || signal.agent !== q.agent || signal.question !== q.question) throw new Error("Mismatched question notification");
+  try { publish(join(store, `notification-${q.questionId}.json`), { ...q, state: "notification-intent" }); }
+  catch (e: any) {
+    if (e.code !== "EEXIST") throw e;
+    const intent = readRecord(join(store, `notification-${q.questionId}.json`));
+    if (intent.version !== q.version || intent.sessionFile !== q.sessionFile || intent.attempt !== q.attempt || intent.incarnation !== q.incarnation || intent.questionId !== q.questionId || intent.name !== q.name || intent.agent !== q.agent || intent.question !== q.question || intent.state !== "notification-intent") throw new Error("Conflicting question notification intent");
+    return undefined;
+  }
+  return q;
+}
+
+export async function sendNativeMessage(options: { sessionFile: string; attempt: string; message: string; questionId?: string; signal?: AbortSignal; timeoutMs?: number }) {
   const target = identity(options.sessionFile, options.attempt);
   if (typeof options.message !== "string" || !options.message.trim() || Buffer.byteLength(options.message) > MAX_MESSAGE) throw new Error("Native message must be nonempty and at most 16 KiB");
   if (options.signal?.aborted) throw new Error("Native message cancelled before publication");
   const root = rootPath(target.sessionFile);
   directory(root);
   const manifest = readRecord(join(root, "current.json"));
-  if (!validIdentity(manifest, target)) throw new Error("Native receiver identity mismatch or unsupported protocol");
+  if (!validIdentity(manifest, target) || manifest.version !== 1) throw new Error("Native receiver identity mismatch or unsupported protocol");
   const store = join(root, manifest.incarnation); directory(store);
-  const envelope: Envelope = { ...manifest, id: randomUUID(), message: options.message };
+  if (options.questionId !== undefined && (!Array.isArray(manifest.capabilities) || !manifest.capabilities.includes("correlated-questions-v2"))) throw new Error("Native receiver does not support correlated question replies");
+  const envelope: Envelope = { version: options.questionId === undefined ? 1 : 2, sessionFile: manifest.sessionFile, attempt: manifest.attempt, incarnation: manifest.incarnation, id: randomUUID(), message: options.message, ...(options.questionId === undefined ? {} : { kind: "reply" as const, questionId: options.questionId }) };
+  if (options.questionId !== undefined) requirePending(store, manifest, options.questionId);
   // Validate every record shape before creating a visible slot.
   for (const record of [envelope, { ...envelope, state: "dispatching" }, { ...envelope, status: "runtime-observed" }, { ...envelope, status: "failed", reason: "question-pending" }, { ...envelope, status: "failed", reason: "sdk-error" }]) encodedRecord(record);
+  if (options.questionId !== undefined) {
+    try { publish(join(store, `reply-${options.questionId}.json`), { ...envelope, state: "reply-intent" }); }
+    catch (e: any) { if (e.code === "EEXIST") throw new Error("Question reply intent already exists; outcome may be uncertain, inspect before retrying", { cause: e }); throw new Error("Question reply intent publication failed; inspect before retrying", { cause: e }); }
+  }
   let path: string | undefined;
   for (let i = 0; i < LIMIT; i++) {
     const candidate = join(store, String(i));
@@ -189,8 +306,14 @@ export async function sendNativeMessage(options: { sessionFile: string; attempt:
     } catch (e: any) { if (e.code !== "ENOENT") throw new Error(`Native message ${envelope.id} receipt error; delivery uncertain`, { cause: e }); }
     if (receipt) {
       if (receipt.status !== "runtime-observed") {
-        if (receipt.reason === "question-pending") throw new Error(`Native message ${envelope.id} refused: question pending; use the existing reply route`);
+        if (receipt.reason === "question-pending") throw new Error(`Native message ${envelope.id} refused: question pending; use an explicit correlated native reply`);
         throw new Error(`Native message ${envelope.id} SDK dispatch failed; delivery may be uncertain`);
+      }
+      if (envelope.kind === "reply") {
+        try {
+          const q = readQuestion(store, manifest, envelope.questionId!);
+          if (q.state !== "answered" || q.answerId !== envelope.id) throw new Error("Mismatched answered question evidence");
+        } catch (cause) { throw new Error(`Native reply ${envelope.id} lacks matching answered evidence; delivery uncertain, inspect before retrying`, { cause }); }
       }
       return { status: "runtime-observed" as const, id: envelope.id, attempt: envelope.attempt, incarnation: envelope.incarnation };
     }

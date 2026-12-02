@@ -4815,6 +4815,7 @@ describe("subagent-done.ts", () => {
 
   describe("ask_question tool", () => {
     function setupSubagentExtension(sessionFile: string) {
+      const savedId = process.env.PI_SUBAGENT_ID; delete process.env.PI_SUBAGENT_ID;
       const saved = {
         session: process.env.PI_SUBAGENT_SESSION,
         name: process.env.PI_SUBAGENT_NAME,
@@ -4833,7 +4834,7 @@ describe("subagent-done.ts", () => {
         restoreEnvVar("PI_SUBAGENT_AGENT", saved.agent);
         restoreEnvVar("PI_SUBAGENT_AUTO_EXIT", saved.autoExit);
       };
-      return { mock, restore };
+      return { mock, restore: () => { restore(); restoreEnvVar("PI_SUBAGENT_ID", savedId); } };
     }
 
     it("registers ask_question (and no caller_ping) with a single freeform question param", () => {
@@ -4883,6 +4884,7 @@ describe("subagent-done.ts", () => {
     // asking run is still open fires `input` but NOT `agent_start`, so the flag
     // must be cleared on `input` or the session parks forever.
     function setupCapturingExtension(sessionFile: string) {
+      const savedId = process.env.PI_SUBAGENT_ID; delete process.env.PI_SUBAGENT_ID;
       const handlers = new Map<string, Array<(...args: any[]) => void>>();
       const tools: any[] = [];
       const api = {
@@ -4917,7 +4919,7 @@ describe("subagent-done.ts", () => {
         const tool = tools.find((t) => t.name === "ask_question");
         await tool.execute("c1", { question: "v1 or v2?" }, undefined, undefined, { shutdown() {} });
       };
-      return { emit, ask, restore };
+      return { emit, ask, restore: () => { restore(); restoreEnvVar("PI_SUBAGENT_ID", savedId); } };
     }
 
     it("exits (does not park) when the reply arrives mid-run via input", async () => {
@@ -5142,8 +5144,8 @@ describe("tool registration", () => {
     const props = messageTool.parameters.properties;
     assert.deepEqual(
       Object.keys(props).sort(),
-      ["delivery", "message", "name"],
-      "delivery is optional; sessionId remains absent",
+      ["delivery", "message", "name", "questionId"],
+      "delivery and questionId are optional; sessionId remains absent",
     );
     assert.equal(props.message.type, "string");
     assert.equal(props.name.type, "string");
@@ -6246,6 +6248,124 @@ describe("watchSubagent characterization", () => {
 });
 
 
+describe("correlated native questions", () => {
+  it("retains old incarnations, rejects older receiver capability and malformed notification", async () => {
+    const { startNativeReceiver, sendNativeMessage, publishQuestionNotification, claimQuestionNotification } = await import("../pi-extension/subagents/native-messaging.ts");
+    const dir = realpathSync(createTestDir()), sessionFile = join(dir, "child.jsonl"); let sends = 0;
+    const one = startNativeReceiver({ sessionFile, attempt: "a", send() { sends++; }, onError() {}, intervalMs: 10000 });
+    let two: ReturnType<typeof startNativeReceiver> | undefined;
+    try {
+      const q = one.askQuestion({ name: "child", agent: "worker", question: "Which?" });
+      publishQuestionNotification(q);
+      assert.throws(() => claimQuestionNotification(sessionFile, "a", "wrong", "worker"), /mismatch/i);
+      assert.equal(existsSync(`${sessionFile}.ask`), true);
+      two = startNativeReceiver({ sessionFile, attempt: "a", send() { sends++; }, onError() {}, intervalMs: 10000 });
+      await assert.rejects(sendNativeMessage({ sessionFile, attempt: "a", questionId: q.questionId, message: "stale" }), /question/i);
+      assert.throws(() => claimQuestionNotification(sessionFile, "a", "child", "worker"), /stale/i);
+      const root = `${sessionFile}.native-messaging`, manifestFile = join(root, "current.json"), manifest = JSON.parse(readFileSync(manifestFile, "utf8"));
+      delete manifest.capabilities; writeFileSync(manifestFile, JSON.stringify(manifest));
+      await assert.rejects(sendNativeMessage({ sessionFile, attempt: "a", questionId: q.questionId, message: "stale" }), /support/i);
+      assert.equal(sends, 0);
+      assert.equal(JSON.parse(readFileSync(join(root, q.incarnation, `question-${q.questionId}.json`), "utf8")).state, "pending");
+    } finally { one.stop(); two?.stop(); rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("does not observe an old incarnation reply after receiver replacement", async () => {
+    const { startNativeReceiver, sendNativeMessage } = await import("../pi-extension/subagents/native-messaging.ts");
+    const dir = realpathSync(createTestDir()), sessionFile = join(dir, "child.jsonl"); let sent = "", answers = 0;
+    const old = startNativeReceiver({ sessionFile, attempt: "a", send(t: string) { sent = t; }, onAnswered() { answers++; }, onError() {}, intervalMs: 10000 });
+    let replacement: ReturnType<typeof startNativeReceiver> | undefined; const abort = new AbortController(); let pending: Promise<any> | undefined;
+    try {
+      const q = old.askQuestion({ name: "child", agent: "worker", question: "Which?" });
+      pending = sendNativeMessage({ sessionFile, attempt: "a", message: "answer", questionId: q.questionId, signal: abort.signal }).catch((e: Error) => e);
+      await old.scan(); assert.ok(sent);
+      replacement = startNativeReceiver({ sessionFile, attempt: "a", send() {}, onError() {}, intervalMs: 10000 });
+      await assert.rejects(old.observe({ role: "user", content: [{ type: "text", text: sent }] }), /superseded/);
+      assert.equal(answers, 0);
+      assert.equal(JSON.parse(readFileSync(join(`${sessionFile}.native-messaging`, q.incarnation, `question-${q.questionId}.json`), "utf8")).state, "pending");
+    } finally { abort.abort(); await pending; old.stop(); replacement?.stop(); rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("fails closed on partial question publication and on a tampered queued reply", async () => {
+    const { startNativeReceiver, sendNativeMessage } = await import("../pi-extension/subagents/native-messaging.ts");
+    const dir = realpathSync(createTestDir()), sessionFile = join(dir, "child.jsonl"); let sends = 0;
+    const receiver = startNativeReceiver({ sessionFile, attempt: "a", send() { sends++; }, onError() {}, intervalMs: 10000 });
+    const original = fs.linkSync, abort = new AbortController(); let pending: Promise<any> | undefined;
+    try {
+      const q = receiver.askQuestion({ name: "child", agent: "worker", question: "Which?" });
+      pending = sendNativeMessage({ sessionFile, attempt: "a", questionId: q.questionId, message: "answer", signal: abort.signal }).catch((e: Error) => e);
+      const slot = join(`${sessionFile}.native-messaging`, q.incarnation, "0", "envelope.json");
+      const envelope = JSON.parse(readFileSync(slot, "utf8")); envelope.questionId = "00000000-0000-4000-8000-000000000000";
+      writeFileSync(slot, JSON.stringify(envelope));
+      await assert.rejects(receiver.scan(), /question/i); assert.equal(sends, 0);
+    } finally { abort.abort(); await pending; receiver.stop(); rmSync(dir, { recursive: true, force: true }); }
+    const dir2 = realpathSync(createTestDir()), file2 = join(dir2, "child.jsonl");
+    const other = startNativeReceiver({ sessionFile: file2, attempt: "a", send() {}, onError() {}, intervalMs: 10000 });
+    try {
+      fs.linkSync = ((a: any, b: any) => { if (/question-[0-9a-f-]+\.json$/.test(String(b))) throw Object.assign(new Error("injected"), { code: "EIO" }); return original(a, b); }) as typeof fs.linkSync; syncBuiltinESMExports();
+      assert.throws(() => other.askQuestion({ name: "child", agent: "worker", question: "Which?" }), /injected/);
+      fs.linkSync = original; syncBuiltinESMExports();
+      assert.throws(() => other.askQuestion({ name: "child", agent: "worker", question: "Again?" }), /ENOENT/);
+    } finally { fs.linkSync = original; syncBuiltinESMExports(); other.stop(); rmSync(dir2, { recursive: true, force: true }); }
+  });
+  it("does not resend a notification after a durable notification intent", async () => {
+    const { startNativeReceiver, publishQuestionNotification, claimQuestionNotification } = await import("../pi-extension/subagents/native-messaging.ts");
+    const dir = realpathSync(createTestDir()), sessionFile = join(dir, "child.jsonl");
+    const receiver = startNativeReceiver({ sessionFile, attempt: "a", send() {}, onError() {}, intervalMs: 10000 });
+    try {
+      const q = receiver.askQuestion({ name: "child", agent: "worker", question: "Which?" });
+      publishQuestionNotification(q);
+      assert.equal(claimQuestionNotification(sessionFile, "a", "child", "worker")?.questionId, q.questionId);
+      assert.equal(claimQuestionNotification(sessionFile, "a", "child", "worker"), undefined);
+      const intent = join(`${sessionFile}.native-messaging`, q.incarnation, `notification-${q.questionId}.json`);
+      writeFileSync(intent, "{");
+      assert.throws(() => claimQuestionNotification(sessionFile, "a", "child", "worker"), /malformed/i);
+      assert.equal(existsSync(`${sessionFile}.ask`), true);
+    } finally { receiver.stop(); rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("does not clear waiting or publish a receipt when answered persistence fails", async () => {
+    const { startNativeReceiver, sendNativeMessage } = await import("../pi-extension/subagents/native-messaging.ts");
+    const dir = realpathSync(createTestDir()), sessionFile = join(dir, "child.jsonl"), sent: string[] = [], answered: string[] = [];
+    const receiver = startNativeReceiver({ sessionFile, attempt: "a", send(t: string) { sent.push(t); }, onAnswered(id: string) { answered.push(id); }, onError() {}, intervalMs: 10000 });
+    const original = fs.renameSync, abort = new AbortController(); let pending: Promise<any> | undefined;
+    try {
+      const q = receiver.askQuestion({ name: "child", agent: "worker", question: "Which?" });
+      pending = sendNativeMessage({ sessionFile, attempt: "a", message: "answer", questionId: q.questionId, signal: abort.signal }).catch((e: Error) => e);
+      await receiver.scan();
+      fs.renameSync = ((a: any, b: any) => { if (String(b).endsWith(`question-${q.questionId}.json`)) throw Object.assign(new Error("injected"), { code: "EIO" }); return original(a, b); }) as typeof fs.renameSync; syncBuiltinESMExports();
+      await assert.rejects(receiver.observe({ role: "user", content: [{ type: "text", text: sent[0] }] }), /injected/);
+      assert.deepEqual(answered, []);
+      const store = join(`${sessionFile}.native-messaging`, q.incarnation);
+      assert.equal(JSON.parse(readFileSync(join(store, `question-${q.questionId}.json`), "utf8")).state, "pending");
+      assert.equal(existsSync(join(store, "0", "receipt.json")), false);
+      await assert.rejects(sendNativeMessage({ sessionFile, attempt: "a", message: "again", questionId: q.questionId }), /intent/i);
+    } finally { fs.renameSync = original; syncBuiltinESMExports(); abort.abort(); await pending; receiver.stop(); rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("resolves only the exact pending question after runtime observation and excludes competing replies", async () => {
+    const { startNativeReceiver, sendNativeMessage } = await import("../pi-extension/subagents/native-messaging.ts");
+    const dir = realpathSync(createTestDir()), sessionFile = join(dir, "child.jsonl"), sent: string[] = [], answered: string[] = [];
+    const receiver = startNativeReceiver({ sessionFile, attempt: "a", send(text: string) { sent.push(text); }, onAnswered(id: string) { answered.push(id); }, onError() {}, intervalMs: 10000 });
+    const abort = new AbortController(); let pending: Promise<any> | undefined;
+    try {
+      const question = receiver.askQuestion({ name: "child", agent: "worker", question: "Which?" });
+      assert.match(question.questionId, /^[0-9a-f-]{36}$/);
+      assert.throws(() => receiver.askQuestion({ name: "child", agent: "worker", question: "Another?" }), /pending/i);
+      await assert.rejects(sendNativeMessage({ sessionFile, attempt: "a", message: "bad", questionId: "00000000-0000-4000-8000-000000000000" }), /question/i);
+      pending = sendNativeMessage({ sessionFile, attempt: "a", message: "answer", questionId: question.questionId, signal: abort.signal, timeoutMs: 1000 });
+      await receiver.scan(); assert.equal(sent.length, 1); assert.deepEqual(answered, []);
+      await assert.rejects(sendNativeMessage({ sessionFile, attempt: "a", message: "duplicate", questionId: question.questionId }), /reply|intent/i);
+      await receiver.observe({ role: "user", content: [{ type: "text", text: sent[0] + "wrong" }] });
+      assert.deepEqual(answered, []);
+      await receiver.observe({ role: "user", content: [{ type: "text", text: sent[0] }] });
+      assert.deepEqual(answered, [question.questionId]);
+      assert.equal((await pending).status, "runtime-observed");
+      const next = receiver.askQuestion({ name: "child", agent: "worker", question: "Next?" });
+      await receiver.observe({ role: "user", content: [{ type: "text", text: sent[0] }] });
+      assert.deepEqual(answered, [question.questionId]);
+      await assert.rejects(sendNativeMessage({ sessionFile, attempt: "a", message: "late", questionId: question.questionId }), /question|reply/i);
+      assert.notEqual(next.questionId, question.questionId);
+    } finally { abort.abort(); await pending?.catch(() => {}); receiver.stop(); rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
 describe("native messaging production protocol", () => {
   for (const order of ["evidence-first", "unclaimed-first"]) for (const evidence of ["claim", "receipt"]) for (const variant of ["identical", "conflicting"]) {
     it(`fails closed on orphan ${evidence} before dispatch, ${order}, ${variant} duplicate`, async () => {
@@ -6423,6 +6543,101 @@ describe("native messaging production protocol", () => {
 
 
 describe("native messaging registered routing", () => {
+  it("notifies an agentless child's registered question without accepting mismatched identities", async () => {
+    const dir = realpathSync(createTestDir()), sessionFile = join(dir, "child.jsonl");
+    const keys = ["PI_SUBAGENT_SESSION", "PI_SUBAGENT_ID", "PI_SUBAGENT_NAME", "PI_SUBAGENT_AGENT"] as const, saved = keys.map(k => process.env[k]);
+    Object.assign(process.env, { PI_SUBAGENT_SESSION: sessionFile, PI_SUBAGENT_ID: "agentless-attempt", PI_SUBAGENT_NAME: "agentless-child" }); delete process.env.PI_SUBAGENT_AGENT;
+    const handlers = new Map<string, Function[]>(), tools: any[] = [], notifications: any[] = [];
+    const emit = async (event: string, ...args: any[]) => { for (const fn of handlers.get(event) ?? []) await fn(...args); };
+    const ctx = { sessionManager: { getSessionFile: () => sessionFile }, ui: { setWidget() {} } };
+    const child = { on(event: string, fn: Function) { handlers.set(event, [...handlers.get(event) ?? [], fn]); }, registerTool(t: any) { tools.push(t); }, registerShortcut() {}, getAllTools() { return []; }, sendUserMessage() {} } as any;
+    const parent = createMockExtensionApi(); parent.api.sendMessage = (m: any) => notifications.push(m);
+    const running = { id: "agentless-attempt", name: "agentless-child", agent: undefined, sessionFile, startTime: Date.now() };
+    try {
+      subagentDoneExtension(child); await emit("session_start", {}, ctx); subagentsModule.default(parent.api);
+      const ask = await tools.find(t => t.name === "ask_question").execute("q", { question: "Which?" });
+      (subagentsModule.__test__ as any).deliverPendingQuestion({ ...running, agent: "wrong" });
+      assert.equal(notifications.length, 0); assert.equal(existsSync(`${sessionFile}.ask`), true);
+      (subagentsModule.__test__ as any).deliverPendingQuestion(running);
+      (subagentsModule.__test__ as any).deliverPendingQuestion(running);
+      assert.equal(notifications.length, 1); assert.equal(notifications[0].details.questionId, ask.details.questionId);
+      assert.match(notifications[0].content, /delivery: "native"/);
+    } finally { await emit("session_shutdown", {}, ctx); keys.forEach((k, i) => restoreEnvVar(k, saved[i])); rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("retains stripped correlated signals and supports genuine legacy signals", async () => {
+    const { startNativeReceiver, publishQuestionNotification } = await import("../pi-extension/subagents/native-messaging.ts");
+    const parent = createMockExtensionApi(), notifications: any[] = []; parent.api.sendMessage = (m: any) => notifications.push(m); subagentsModule.default(parent.api);
+    for (const variant of ["version", "all-markers", "legacy"] as const) {
+      const dir = realpathSync(createTestDir()), sessionFile = join(dir, "child.jsonl"), id = `signal-${variant}`;
+      const running = { id, name: "child", agent: "worker", sessionFile, startTime: Date.now() };
+      const receiver = variant === "legacy" ? undefined : startNativeReceiver({ sessionFile, attempt: id, send() {}, onError() {}, intervalMs: 10000 });
+      try {
+        let question: any;
+        if (receiver) {
+          question = receiver.askQuestion({ name: "child", agent: "worker", question: "Which?" }); publishQuestionNotification(question);
+          const signal = JSON.parse(readFileSync(`${sessionFile}.ask`, "utf8")); delete signal.version;
+          writeFileSync(`${sessionFile}.ask`, JSON.stringify(variant === "version" ? signal : { name: "child", agent: "worker", question: "Which?" }));
+        } else writeFileSync(`${sessionFile}.ask`, JSON.stringify({ name: "child", agent: "worker", question: "Which?" }));
+        (subagentsModule.__test__ as any).deliverPendingQuestion(running);
+        if (receiver) {
+          assert.equal(notifications.length, 0, variant); assert.equal(existsSync(`${sessionFile}.ask`), true);
+          assert.equal(JSON.parse(readFileSync(join(`${sessionFile}.native-messaging`, question.incarnation, `question-${question.questionId}.json`), "utf8")).state, "pending");
+        } else { assert.equal(notifications.length, 1); assert.equal(notifications[0].details.legacy, true); assert.equal(existsSync(`${sessionFile}.ask`), false); }
+      } finally { receiver?.stop(); rmSync(dir, { recursive: true, force: true }); }
+    }
+  });
+  it("fails closed on incomplete or mismatched receiver metadata and malformed legacy shapes", async () => {
+    const { startNativeReceiver } = await import("../pi-extension/subagents/native-messaging.ts");
+    const parent = createMockExtensionApi(), notifications: any[] = []; parent.api.sendMessage = (m: any) => notifications.push(m); subagentsModule.default(parent.api);
+    for (const variant of ["missing-manifest", "corrupt-manifest", "wrong-attempt", "bad-capabilities", "partial-shape"] as const) {
+      const dir = realpathSync(createTestDir()), sessionFile = join(dir, "child.jsonl"), id = `invalid-${variant}`;
+      const running = { id, name: "child", agent: "worker", sessionFile, startTime: Date.now() };
+      const receiver = variant === "partial-shape" ? undefined : startNativeReceiver({ sessionFile, attempt: id, send() {}, onError() {}, intervalMs: 10000 });
+      try {
+        const askFile = `${sessionFile}.ask`, manifestFile = join(`${sessionFile}.native-messaging`, "current.json");
+        writeFileSync(askFile, JSON.stringify(variant === "partial-shape" ? { question: "Which?" } : { name: "child", agent: "worker", question: "Which?" }));
+        if (variant === "missing-manifest") unlinkSync(manifestFile);
+        if (variant === "corrupt-manifest") writeFileSync(manifestFile, "{");
+        if (variant === "wrong-attempt" || variant === "bad-capabilities") {
+          const manifest = JSON.parse(readFileSync(manifestFile, "utf8"));
+          if (variant === "wrong-attempt") manifest.attempt = "different"; else manifest.capabilities = "invalid";
+          writeFileSync(manifestFile, JSON.stringify(manifest));
+        }
+        (subagentsModule.__test__ as any).deliverPendingQuestion(running);
+        assert.equal(notifications.length, 0, variant); assert.equal(existsSync(askFile), true, variant);
+      } finally { receiver?.stop(); rmSync(dir, { recursive: true, force: true }); }
+    }
+  });
+  it("notifies the parent and only an observed correlated reply wakes the child", async () => {
+    const dir = realpathSync(createTestDir()), sessionFile = join(dir, "child.jsonl");
+    const keys = ["PI_SUBAGENT_SESSION", "PI_SUBAGENT_ID", "PI_SUBAGENT_NAME", "PI_SUBAGENT_AGENT", "PI_SUBAGENT_AUTO_EXIT"] as const;
+    const saved = keys.map(k => process.env[k]);
+    Object.assign(process.env, { PI_SUBAGENT_SESSION: sessionFile, PI_SUBAGENT_ID: "correlation-attempt", PI_SUBAGENT_NAME: "corr-child", PI_SUBAGENT_AGENT: "worker", PI_SUBAGENT_AUTO_EXIT: "1" });
+    const handlers = new Map<string, Function[]>(), tools: any[] = [], notifications: any[] = []; let shutdown = 0, sent = 0;
+    const emit = async (event: string, ...args: any[]) => { for (const fn of handlers.get(event) ?? []) await fn(...args); };
+    const ctx = { sessionManager: { getSessionFile: () => sessionFile }, ui: { setWidget() {} }, shutdown() { shutdown++; } };
+    const child = { on(event: string, fn: Function) { handlers.set(event, [...handlers.get(event) ?? [], fn]); }, registerTool(t: any) { tools.push(t); }, registerShortcut() {}, getAllTools() { return []; }, sendUserMessage(text: string) { sent++; void emit("message_end", { message: { role: "user", content: [{ type: "text", text }] } }); } } as any;
+    const parent = createMockExtensionApi(); parent.api.sendMessage = (m: any) => notifications.push(m);
+    const map = (subagentsModule.__test__ as any).runningSubagents as Map<string, any>;
+    const running = { id: "correlation-attempt", name: "corr-child", agent: "worker", sessionFile, startTime: Date.now() };
+    try {
+      subagentDoneExtension(child); await emit("session_start", {}, ctx); subagentsModule.default(parent.api); map.set(running.id, running);
+      const ask = await tools.find(t => t.name === "ask_question").execute("q", { question: "Which?" });
+      (subagentsModule.__test__ as any).deliverPendingQuestion(running);
+      (subagentsModule.__test__ as any).deliverPendingQuestion(running);
+      assert.equal(notifications.length, 1); assert.equal(notifications[0].details.questionId, ask.details.questionId);
+      assert.match(notifications[0].content, /delivery: "native"/);
+      await emit("input", { source: "interactive", text: "not an answer" }, ctx); await emit("agent_start", {}, ctx);
+      await emit("agent_end", { messages: [] }, ctx); assert.equal(shutdown, 0);
+      const tool = parent.registeredTools.find(t => t.name === "subagent_message");
+      await assert.rejects(tool.execute("x", { name: running.name, message: "no", questionId: ask.details.questionId }, undefined, undefined, {}), /requires delivery/);
+      await assert.rejects(tool.execute("x", { name: running.name, message: "wrong", delivery: "native", questionId: "00000000-0000-4000-8000-000000000000" }, undefined, undefined, {}), /question/i);
+      const result = await tool.execute("x", { name: running.name, message: "yes", delivery: "native", questionId: ask.details.questionId }, undefined, undefined, {});
+      assert.equal(result.details.status, "runtime-observed"); assert.equal(sent, 1);
+      map.delete(running.id); // Parent and child are separate processes in production.
+      await emit("agent_end", { messages: [] }, ctx); assert.equal(shutdown, 1);
+    } finally { await emit("session_shutdown", {}, ctx); map.delete(running.id); keys.forEach((k, i) => restoreEnvVar(k, saved[i])); rmSync(dir, { recursive: true, force: true }); }
+  });
   it("keeps a question pending across delayed native input propagation", async () => {
     const { sendNativeMessage } = await import("../pi-extension/subagents/native-messaging.ts");
     const dir = realpathSync(createTestDir()), sessionFile = join(dir, "child.jsonl");
@@ -6447,7 +6662,7 @@ describe("native messaging registered routing", () => {
       assert.equal(shutdown, 0, "native guidance must not resolve the pending question");
       await emit("input", { source: "interactive", text: "answer" }, ctx);
       await emit("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] }, ctx);
-      assert.equal(shutdown, 1, "human reply still resolves the question");
+      assert.equal(shutdown, 0, "interactive guidance must not resolve a correlated question");
     } finally {
       release(); abort.abort(); await pending; await emit("session_shutdown", {}, ctx);
       restoreEnvVar("PI_SUBAGENT_SESSION", saved[0]); restoreEnvVar("PI_SUBAGENT_ID", saved[1]); restoreEnvVar("PI_SUBAGENT_AUTO_EXIT", saved[2]); rmSync(dir, { recursive: true, force: true });

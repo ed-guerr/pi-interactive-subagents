@@ -110,7 +110,7 @@ export function parseDeniedTools(rawValue: string | undefined): string[] {
     .filter(Boolean);
 }
 
-import { NativeQuestionPendingError, startNativeReceiver } from "./native-messaging.ts";
+import { NativeQuestionPendingError, publishQuestionNotification, startNativeReceiver } from "./native-messaging.ts";
 
 export default function (pi: ExtensionAPI) {
   let toolNames: string[] = [];
@@ -181,10 +181,12 @@ export default function (pi: ExtensionAPI) {
   let userTookOver = false;
   let agentStarted = false;
   // Set when ask_question is called; suppresses auto-exit so the session stays
-  // open while it waits for the orchestrator's reply. Cleared when the reply
-  // lands — on `input` (covers a reply steered into the current run) and on
-  // `agent_start` (covers a reply that starts a fresh turn after parking).
+  // open while it waits for the orchestrator's reply. Correlated questions are
+  // cleared only after durable evidence of the exact observed reply. Legacy
+  // questions retain their input-based behavior.
   let awaitingAnswer = false;
+  let correlatedWaiting = false;
+  let pendingQuestionId: string | undefined;
   let nativeReceiver: ReturnType<typeof startNativeReceiver> | undefined;
   const nativeError = (error: Error) => {
     // Only fixed internal diagnostics and a bounded set of OS codes are safe;
@@ -208,8 +210,10 @@ export default function (pi: ExtensionAPI) {
     const attempt = process.env.PI_SUBAGENT_ID;
     if (sessionFile && attempt && ctx.sessionManager?.getSessionFile() === sessionFile) {
       try {
-        nativeReceiver = startNativeReceiver({ sessionFile, attempt, onError: nativeError, send(text) {
-          if (awaitingAnswer) throw new NativeQuestionPendingError("Native guidance cannot answer a pending question; use the existing reply route");
+        nativeReceiver = startNativeReceiver({ sessionFile, attempt, onError: nativeError, onAnswered(id) {
+          if (pendingQuestionId === id) { pendingQuestionId = undefined; correlatedWaiting = false; awaitingAnswer = false; }
+        }, send(text, kind) {
+          if (awaitingAnswer && kind !== "reply") throw new NativeQuestionPendingError("Native guidance cannot answer a pending question; use a correlated native reply");
           pi.sendUserMessage(text, { deliverAs: "steer" });
         } });
       } catch (error) { nativeError(new Error("Could not start native messaging receiver", { cause: error })); }
@@ -226,15 +230,9 @@ export default function (pi: ExtensionAPI) {
     // Extension-generated guidance is not a human/terminal answer, including
     // when an earlier input handler delayed it until after ask_question.
     if (event?.source === "extension") return;
-    // A submitted message is the orchestrator's (or a human's) reply — the
-    // pending ask_question has been answered, however it was delivered. Clear
-    // here, not only on agent_start, because a reply steered in *mid-run* is
-    // absorbed into the current run (pi's `steer` behavior injects it before
-    // the next LLM call): no new agent_start fires, so without this the flag
-    // would stay set and agent_end would park the session as `waiting` even
-    // though the answer already arrived and was consumed. (The `input` event
-    // fires for mid-run steers because prompt() emits it before queueing.)
-    awaitingAnswer = false;
+    // Only explicitly legacy questions use terminal input as an answer.
+    // Managed correlated questions wait for the receiver's observation callback.
+    if (!correlatedWaiting) awaitingAnswer = false;
     // Ignore the initial task message that starts an autonomous subagent.
     // Only inputs after the first agent run has started count as user takeover.
     if (!shouldMarkUserTookOver(agentStarted)) return;
@@ -402,14 +400,29 @@ export default function (pi: ExtensionAPI) {
       // Keep the session open: suppress auto-exit for this turn and park in the
       // "waiting" phase. The parent's watcher picks up the `.ask` signal and
       // notifies the orchestrator, who replies via subagent_message.
-      awaitingAnswer = true;
-      recorder.askQuestion();
       const askData = {
         name: process.env.PI_SUBAGENT_NAME ?? "subagent",
         agent: process.env.PI_SUBAGENT_AGENT ?? "",
         question: params.question,
       };
-      writeFileSync(`${sessionFile}.ask`, JSON.stringify(askData));
+      if (process.env.PI_SUBAGENT_ID) {
+        if (!nativeReceiver) throw new Error("Native question receiver unavailable; cannot safely ask a correlated question");
+        if (typeof params.question !== "string" || !params.question.trim() || Buffer.byteLength(params.question) > 16 * 1024) throw new Error("Invalid question: must be nonempty and at most 16 KiB");
+        // An interrupted publication may leave a durable partial pointer. Keep
+        // the child parked rather than treating subsequent terminal input as an answer.
+        correlatedWaiting = true;
+        awaitingAnswer = true;
+        const question = nativeReceiver.askQuestion(askData);
+        pendingQuestionId = question.questionId;
+        awaitingAnswer = true;
+        recorder.askQuestion();
+        publishQuestionNotification(question);
+      } else {
+        if (awaitingAnswer) throw new Error("A legacy question is already pending");
+        awaitingAnswer = true;
+        recorder.askQuestion();
+        writeFileSync(`${sessionFile}.ask`, JSON.stringify({ ...askData, legacy: true }));
+      }
 
       return {
         content: [
@@ -420,7 +433,7 @@ export default function (pi: ExtensionAPI) {
               "assume an answer. Their reply will arrive as your next message.",
           },
         ],
-        details: { question: params.question },
+        details: { question: params.question, ...(pendingQuestionId ? { questionId: pendingQuestionId } : { legacy: true }) },
       };
     },
 

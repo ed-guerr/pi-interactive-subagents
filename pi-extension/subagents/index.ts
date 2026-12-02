@@ -2,7 +2,7 @@ import type { ExtensionAPI, ExtensionContext } from "@mariozechner/pi-coding-age
 import { keyHint } from "@mariozechner/pi-coding-agent";
 import { Type, type Static } from "@sinclair/typebox";
 import { StringEnum } from "@mariozechner/pi-ai";
-import { sendNativeMessage } from "./native-messaging.ts";
+import { assertLegacyQuestionReceiver, claimQuestionNotification, readQuestionSignal, sendNativeMessage } from "./native-messaging.ts";
 import { Box, Text, truncateToWidth, visibleWidth } from "@mariozechner/pi-tui";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -880,6 +880,7 @@ export const __test__ = {
   resolveResultPresentation,
   resolveResumeLaunchBehavior,
   runningSubagents,
+  deliverPendingQuestion,
   formatElapsed,
   formatTokens,
   formatContextUsage,
@@ -935,29 +936,46 @@ function copyClaudeSession(sentinelFile: string): string | null {
  * Detect an `ask_question` signal from a still-running subagent and notify the
  * orchestrator without ending the subagent. Each subagent has its own
  * `${sessionFile}.ask` file and its own watcher, so parallel questions from
- * multiple subagents are delivered independently. The file is deleted after
- * delivery so it fires once per question (a subagent may ask again later).
+ * multiple subagents are delivered independently. Correlated signals and their
+ * one-shot notification intents are retained; legacy signals are removed.
  */
+const questionSignals = new Map<string, string>();
+const questionDiagnostics = new Set<string>();
 function deliverPendingQuestion(running: RunningSubagent): void {
   const askFile = `${running.sessionFile}.ask`;
-  let payload: any = null;
+  if (!latestPi) return; // No notification intent until a sender actually exists.
+  let payload: any; let raw: string; let signalRead = false;
   try {
-    if (!existsSync(askFile)) return;
-    payload = JSON.parse(readFileSync(askFile, "utf-8"));
-  } catch {
-    // Malformed/partway-written file — drop it and move on.
+    raw = readQuestionSignal(running.sessionFile);
+    signalRead = true;
+    if (questionSignals.get(running.id) === raw) return;
+    payload = JSON.parse(raw);
+    if (payload?.version === 2) {
+      payload = claimQuestionNotification(running.sessionFile, running.id, running.name, running.agent);
+      questionSignals.set(running.id, raw);
+      if (!payload) return;
+    } else {
+      if (!payload || typeof payload !== "object" || Array.isArray(payload) || Object.keys(payload).some(k => !["name", "agent", "question", "legacy"].includes(k)) || typeof payload.name !== "string" || typeof payload.agent !== "string" || typeof payload.question !== "string" || !payload.question.trim() || (payload.legacy !== undefined && payload.legacy !== true)) throw new Error("invalid legacy question signal");
+      assertLegacyQuestionReceiver(running.sessionFile, running.id);
+      unlinkSync(askFile);
+    }
+  } catch (error: any) {
+    if (!signalRead && error?.code === "ENOENT") return;
+    if (!questionDiagnostics.has(running.id)) {
+      questionDiagnostics.add(running.id);
+      console.error(`Question notification for ${running.name} could not be validated or published; retained for inspection, do not retry uncertain delivery`);
+    }
+    return;
   }
-  try {
-    unlinkSync(askFile);
-  } catch {}
-  if (!payload?.question) return;
 
-  const name = running.name; // unique per session (deduped at spawn) — targets the reply
+  const name = running.name;
   const sessionId = existsSync(running.sessionFile) ? getSessionId(running.sessionFile) : null;
   const elapsed = Math.floor((Date.now() - running.startTime) / 1000);
-  const replyHint = `\n\nReply with subagent_message({ name: "${name}", message: "<your reply>" }) — the same name works whether it is still running or has since exited. It stays open until you reply.`;
+  const replyHint = payload.version === 2
+    ? `\n\nReply with subagent_message({ name: ${JSON.stringify(name)}, message: "<your reply>", delivery: "native", questionId: ${JSON.stringify(payload.questionId)} }). Terminal text is guidance, not a correlated answer.`
+    : `\n\nLegacy question: reply with subagent_message({ name: ${JSON.stringify(name)}, message: "<your reply>" }).`;
 
-  latestPi?.sendMessage(
+  try { latestPi.sendMessage(
     {
       customType: "subagent_question",
       content: `Sub-agent "${name}" asks (${formatElapsed(elapsed)}):\n\n${payload.question}${replyHint}`,
@@ -966,17 +984,23 @@ function deliverPendingQuestion(running: RunningSubagent): void {
         name,
         agent: running.agent,
         question: payload.question,
+        ...(payload.version === 2 ? { questionId: payload.questionId, attempt: payload.attempt, incarnation: payload.incarnation } : { legacy: true }),
         ...(sessionId ? { sessionId } : {}),
       },
     },
     { triggerTurn: true, deliverAs: "steer" },
-  );
+  ); } catch {
+    if (!questionDiagnostics.has(running.id)) {
+      questionDiagnostics.add(running.id);
+      console.error(`Question notification for ${running.name} failed or is uncertain; inspect retained evidence, do not retry automatically`);
+    }
+  }
 }
 
 const watcherDependencies: WatcherDependencies = {
   getExitProbe, pollForExit, getModuleAbortSignal, observeRunningSubagent,
   deliverPendingQuestion, readScreen, copyClaudeSession, closeSurface,
-  remove: liveRuntime.remove,
+  remove: (id) => { questionSignals.delete(id); questionDiagnostics.delete(id); return liveRuntime.remove(id); },
   release: (id: string) => compactionWatcher.release(id),
 };
 
@@ -1387,6 +1411,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
             "The message to deliver: a follow-up instruction for a running subagent, or the next task for a resumed session.",
         }),
         delivery: Type.Optional(StringEnum(["native", "terminal"] as const)),
+        questionId: Type.Optional(Type.String({ description: "Exact pending question ID; requires delivery: native." })),
       }),
 
       renderCall(args, theme) {
@@ -1435,11 +1460,12 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           return { content: [{ type: "text" as const, text: err }], details: { error: err } };
         }
 
+        if (params.questionId !== undefined && params.delivery !== "native") throw new Error("questionId requires delivery: native; terminal fallback and resume are not supported");
         if (params.delivery === "native") {
           const running = Array.from(runningSubagents.values()).find((r) => r.name === requestedName);
           if (!running || running.cli) throw new Error(`Native delivery requires a currently running native Pi child named "${requestedName}"; it will not resume or use a terminal.`);
           try {
-            const receipt = await sendNativeMessage({ sessionFile: running.sessionFile, attempt: running.id, message: params.message, signal: _signal });
+            const receipt = await sendNativeMessage({ sessionFile: running.sessionFile, attempt: running.id, message: params.message, questionId: params.questionId, signal: _signal });
             return { content: [{ type: "text" as const, text: `Native message ${receipt.id}: runtime-observed (not proof of understanding or transcript persistence).` }], details: { ...receipt, name: requestedName } };
           } catch (cause) {
             const reason = cause instanceof Error ? cause.message : "unknown error";
@@ -1785,7 +1811,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           contentLines.push(details.question ?? "");
           contentLines.push("");
           contentLines.push(
-            theme.fg("dim", `Reply: subagent_message({ name: "${name}", message: "<your reply>" })`),
+            theme.fg("dim", details.questionId ? `Reply: subagent_message({ name: ${JSON.stringify(name)}, message: "<your reply>", delivery: "native", questionId: ${JSON.stringify(details.questionId)} })` : `Legacy reply: subagent_message({ name: ${JSON.stringify(name)}, message: "<your reply>" })`),
           );
         } else {
           const preview = (details.question ?? "").split("\n")[0].slice(0, width - 10);

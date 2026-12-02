@@ -1393,13 +1393,14 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         "if it has finished, your message resumes that session and continues it. " +
         "`name` and `message` are both required, and `message` must be an actual instruction, question, or task — " +
         "placeholder text (\"…\", dots, empty) is rejected. " +
-        "Steering a running subagent returns immediately with a local acknowledgement and does NOT, by itself, emit a new result. " +
+        "Running native Pi children use native delivery by default, with a runtime-observed receipt or an actionable failure/uncertain outcome, without terminal fallback. Explicit terminal delivery is unconfirmed injection; external CLI children use terminal delivery by default. " +
+        "A correlated question reply requires explicit delivery: native and its exact questionId. Steering does NOT, by itself, emit a new result. " +
         "Resuming is a fire-and-forget async call: when the resumed sub-agent finishes, the harness AUTOMATICALLY delivers its result as a steer message that wakes you up. " +
         "DO NOT poll, sleep, tail logs, or read session files to detect completion — the harness handles delivery. " +
         "DO NOT fabricate or assume results. After calling, either end your turn or work on other independent tasks.",
       promptSnippet:
         "Message a subagent by name: steers it if running, resumes it if finished (same name either way). " +
-        "`name` and `message` are required. Steering returns immediately; resuming delivers its result later as a steer message. " +
+        "`name` and `message` are required. Running Pi uses native delivery by default; explicit terminal is unconfirmed. Question replies require explicit native delivery and questionId. Resuming delivers its result later as a steer message. " +
         "Do not poll or fabricate results.",
       parameters: Type.Object({
         name: Type.String({
@@ -1460,12 +1461,27 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           return { content: [{ type: "text" as const, text: err }], details: { error: err } };
         }
 
+        if (params.delivery !== undefined && params.delivery !== "native" && params.delivery !== "terminal") throw new Error("Unsupported delivery; choose native or terminal.");
         if (params.questionId !== undefined && params.delivery !== "native") throw new Error("questionId requires delivery: native; terminal fallback and resume are not supported");
-        if (params.delivery === "native") {
-          const running = Array.from(runningSubagents.values()).find((r) => r.name === requestedName);
-          if (!running || running.cli) throw new Error(`Native delivery requires a currently running native Pi child named "${requestedName}"; it will not resume or use a terminal.`);
+        const matches = Array.from(runningSubagents.values()).filter((r) => r.name === requestedName);
+        if (matches.length > 1) {
+          const resolved = resolveRunningByName(requestedName);
+          const err = "error" in resolved ? resolved.error : `Ambiguous subagent name "${requestedName}".`;
+          return { content: [{ type: "text" as const, text: err }], details: { error: err } };
+        }
+        const runningMatch = matches[0];
+        const nativePi = runningMatch && (runningMatch.cli === undefined || runningMatch.cli === "pi");
+        if (params.delivery === "native" || (params.delivery === undefined && nativePi)) {
+          if (!runningMatch || !nativePi) throw new Error(`Native delivery requires a currently running native Pi child named "${requestedName}"; it will not resume or use a terminal.`);
+          if (isPlaceholderMessage(params.message)) {
+            const message = params.message?.trim();
+            const err = message
+              ? `That message is a placeholder ("${message}") with no actual content. Send a real instruction, question, or task to the subagent.`
+              : "`message` is required to steer a running subagent.";
+            return { content: [{ type: "text" as const, text: err }], details: { error: err } };
+          }
           try {
-            const receipt = await sendNativeMessage({ sessionFile: running.sessionFile, attempt: running.id, message: params.message, questionId: params.questionId, signal: _signal });
+            const receipt = await sendNativeMessage({ sessionFile: runningMatch.sessionFile, attempt: runningMatch.id, message: params.message, questionId: params.questionId, signal: _signal });
             return { content: [{ type: "text" as const, text: `Native message ${receipt.id}: runtime-observed (not proof of understanding or transcript persistence).` }], details: { ...receipt, name: requestedName } };
           } catch (cause) {
             const reason = cause instanceof Error ? cause.message : "unknown error";
@@ -1478,7 +1494,6 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 
         // ── Steer a running subagent ──
         // A name that matches a currently-running subagent always steers it.
-        const runningMatch = Array.from(runningSubagents.values()).find((r) => r.name === requestedName);
         if (runningMatch) {
           return handleSubagentSteer({ name: requestedName, message: params.message });
         }

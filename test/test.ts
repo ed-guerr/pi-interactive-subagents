@@ -2757,6 +2757,7 @@ describe("status inspection feature", () => {
     const result = (runtime as any).inspect("parent");
     assert.equal(result.total, 1);
     assert.equal(result.records[0].processState, "unverified");
+    assert.equal(result.records[0].capabilities.nativeInbox, "unverified");
     assert.ok(!JSON.stringify(result).includes("secret"));
     assert.equal((runtime as any).inspect("other").total, 0);
   });
@@ -2776,6 +2777,8 @@ describe("status inspection feature", () => {
     assert.equal(list.total, 23); assert.equal(list.omitted, 3); assert.equal(list.records?.length, 20);
     assert.equal(list.records?.[0].backendHint, "rex");
     assert.equal(list.records?.[0].capabilities.resumeAfterExit, "unsupported");
+    assert.equal(list.records?.[0].capabilities.nativeInbox, "not-enabled");
+    assert.equal(list.records?.[1].capabilities.nativeInbox, "unverified");
     assert.equal(list.records?.[1].backendHint, "tmux");
     assert.equal(list.records?.[1].capabilities.resumeAfterExit, "requires-retained-loadout");
     assert.equal(list.records?.[2].runner, "unknown");
@@ -6711,19 +6714,19 @@ describe("native messaging registered routing", () => {
     const handlers = new Map<string, Function[]>();
     const emit = async (name: string, ...args: any[]) => { for (const fn of handlers.get(name) ?? []) await fn(...args); };
     let sends = 0; const childTools: any[] = [];
-    const child = { on(name: string, fn: Function) { handlers.set(name, [...(handlers.get(name) ?? []), fn]); }, registerTool(tool: any) { childTools.push(tool); }, registerShortcut() {}, getAllTools() { return []; }, sendUserMessage(text: string, options: any) { sends++; assert.equal(options.deliverAs, "steer"); void emit("message_end", { message: { role: "user", content: [{ type: "text", text }] } }); } } as any;
+    const child = { on(name: string, fn: Function) { handlers.set(name, [...(handlers.get(name) ?? []), fn]); }, registerTool(tool: any) { childTools.push(tool); }, registerShortcut() {}, getAllTools() { return []; }, sendUserMessage(text: string, options: any) { sends++; assert.equal(options.deliverAs, "steer"); assert.match(text, /first\nsecond/); void emit("message_end", { message: { role: "user", content: [{ type: "text", text }] } }); } } as any;
     const context = { sessionManager: { getSessionFile: () => sessionFile }, ui: { setWidget() {} } };
     const map = (subagentsModule.__test__ as any).runningSubagents as Map<string, any>;
     const parent = createMockExtensionApi();
     try {
       subagentDoneExtension(child); await emit("session_start", {}, context);
       subagentsModule.default(parent.api);
-      map.set("attempt1", { id: "attempt1", name: "native-test", sessionFile });
+      map.set("attempt1", { id: "attempt1", name: "native-test", sessionFile, cli: "pi" });
       const tool = parent.registeredTools.find((t: any) => t.name === "subagent_message");
-      const result = await tool.execute("id", { name: "native-test", message: "first\nsecond", delivery: "native" }, undefined, undefined, {});
+      const result = await tool.execute("id", { name: " native-test ", message: "first\nsecond" }, undefined, undefined, {});
       assert.equal(result.details.status, "runtime-observed"); assert.equal(sends, 1);
       await childTools.find((t) => t.name === "ask_question").execute("q", { question: "Which?" });
-      await assert.rejects(tool.execute("id", { name: "native-test", message: "guidance", delivery: "native" }, undefined, undefined, {}), /failed|uncertain/i);
+      await assert.rejects(tool.execute("id", { name: "native-test", message: "guidance" }, undefined, undefined, {}), /failed|uncertain/i);
       assert.equal(sends, 1, "native guidance must not resolve a pending question");
       map.delete("attempt1");
       await assert.rejects(tool.execute("id", { name: "native-test", message: "x", delivery: "native" }, undefined, undefined, {}), /currently running/);
@@ -6735,6 +6738,88 @@ describe("native messaging registered routing", () => {
       restoreEnvVar("PI_SUBAGENT_SESSION", savedSession); restoreEnvVar("PI_SUBAGENT_ID", savedId);
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+  it("rejects placeholder native messages before publication or SDK dispatch", async () => {
+    const dir = realpathSync(createTestDir()), sessionFile = join(dir, "child.jsonl");
+    const savedSession = process.env.PI_SUBAGENT_SESSION, savedId = process.env.PI_SUBAGENT_ID;
+    process.env.PI_SUBAGENT_SESSION = sessionFile; process.env.PI_SUBAGENT_ID = "placeholder-attempt";
+    const handlers = new Map<string, Function[]>();
+    const emit = async (name: string, ...args: any[]) => { for (const fn of handlers.get(name) ?? []) await fn(...args); };
+    let sends = 0;
+    const child = { on(name: string, fn: Function) { handlers.set(name, [...(handlers.get(name) ?? []), fn]); }, registerTool() {}, registerShortcut() {}, getAllTools() { return []; }, sendUserMessage(text: string) { sends++; void emit("message_end", { message: { role: "user", content: [{ type: "text", text }] } }); } } as any;
+    const context = { sessionManager: { getSessionFile: () => sessionFile }, ui: { setWidget() {} } };
+    const map = (subagentsModule.__test__ as any).runningSubagents as Map<string, any>;
+    const parent = createMockExtensionApi();
+    try {
+      subagentDoneExtension(child); await emit("session_start", {}, context); subagentsModule.default(parent.api);
+      map.set("placeholder-attempt", { id: "placeholder-attempt", name: "placeholder-child", sessionFile });
+      const tool = parent.registeredTools.find((t: any) => t.name === "subagent_message");
+      const root = `${sessionFile}.native-messaging`;
+      const incarnation = JSON.parse(readFileSync(join(root, "current.json"), "utf8")).incarnation;
+      const store = join(root, incarnation), before = readdirSync(store).sort();
+      for (const delivery of [undefined, "native"] as const) for (const message of ["...", "  …  ", "·•~-", "  "]) {
+        const result = await tool.execute("id", { name: "placeholder-child", message, delivery }, undefined, undefined, {});
+        assert.equal(sends, 0, `${JSON.stringify(message)} must not reach the SDK`);
+        assert.match(result.details.error, /message.*(required|placeholder)/i);
+        assert.notEqual(result.details.status, "runtime-observed");
+        assert.deepEqual(readdirSync(store).sort(), before, "no envelope, intent or receipt should be allocated");
+      }
+      const result = await tool.execute("id", { name: "placeholder-child", message: "... please continue" }, undefined, undefined, {});
+      assert.equal(result.details.status, "runtime-observed"); assert.equal(sends, 1);
+    } finally {
+      await emit("session_shutdown", {}); map.delete("placeholder-attempt");
+      restoreEnvVar("PI_SUBAGENT_SESSION", savedSession); restoreEnvVar("PI_SUBAGENT_ID", savedId);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+  it("fails closed before mux access for invalid names, delivery and receiver", async () => {
+    const dir = realpathSync(createTestDir()), sessionFile = join(dir, "child.jsonl");
+    const map = (subagentsModule.__test__ as any).runningSubagents as Map<string, any>;
+    const parent = createMockExtensionApi(); subagentsModule.default(parent.api);
+    const tool = parent.registeredTools.find((t: any) => t.name === "subagent_message");
+    try {
+      map.set("missing", { id: "missing", name: "route-test", sessionFile });
+      assert.match((await tool.execute("id", { name: "  ", message: "x" }, undefined, undefined, {})).details.error, /name/i);
+      await assert.rejects(tool.execute("id", { name: "route-test", message: "x" }, undefined, undefined, {}), /failed|uncertain/i);
+      await assert.rejects(tool.execute("id", { name: "route-test", message: "x", delivery: "bogus" }, undefined, undefined, {}), /delivery/i);
+      map.set("duplicate", { id: "duplicate", name: "route-test", sessionFile });
+      const result = await tool.execute("id", { name: "route-test", message: "x" }, undefined, undefined, {});
+      assert.match(result.details.error, /ambiguous/i);
+    } finally { map.delete("missing"); map.delete("duplicate"); rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("does not fall back on unsafe receiver or cancellation after publication", async () => {
+    const { startNativeReceiver } = await import("../pi-extension/subagents/native-messaging.ts");
+    const dir = realpathSync(createTestDir()), sessionFile = join(dir, "child.jsonl");
+    const map = (subagentsModule.__test__ as any).runningSubagents as Map<string, any>;
+    const parent = createMockExtensionApi(); subagentsModule.default(parent.api);
+    const tool = parent.registeredTools.find((t: any) => t.name === "subagent_message");
+    const receiver = startNativeReceiver({ sessionFile, attempt: "route-abort", send() {}, onError() {}, intervalMs: 10000 });
+    try {
+      map.set("route-abort", { id: "route-abort", name: "route-abort", sessionFile });
+      chmodSync(`${sessionFile}.native-messaging`, 0o755);
+      await assert.rejects(tool.execute("id", { name: "route-abort", message: "x" }, undefined, undefined, {}), /unsafe.*no terminal fallback/i);
+      chmodSync(`${sessionFile}.native-messaging`, 0o700);
+      const abort = new AbortController();
+      const pending = tool.execute("id", { name: "route-abort", message: "x" }, abort.signal, undefined, {});
+      abort.abort();
+      await assert.rejects(pending, /cancelled after publication.*uncertain.*no terminal fallback/i);
+      await assert.rejects(tool.execute("id", { name: "route-abort", message: "timeout" }, undefined, undefined, {}), /timed out.*uncertain.*no terminal fallback/i);
+    } finally { receiver.stop(); map.delete("route-abort"); rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("keeps explicit terminal, external CLI and finished requests on the mux path", async () => {
+    const savedRex = process.env.REX_BLOCK, savedTmux = process.env.TMUX;
+    delete process.env.REX_BLOCK; delete process.env.TMUX;
+    const map = (subagentsModule.__test__ as any).runningSubagents as Map<string, any>;
+    const parent = createMockExtensionApi(); subagentsModule.default(parent.api);
+    const tool = parent.registeredTools.find((t: any) => t.name === "subagent_message");
+    try {
+      map.set("route-legacy", { id: "route-legacy", name: "route-legacy", sessionFile: "/unused" });
+      assert.equal((await tool.execute("id", { name: "route-legacy", message: "x", delivery: "terminal" }, undefined, undefined, {})).details.error, "mux not available");
+      map.set("route-legacy", { id: "route-legacy", name: "route-legacy", sessionFile: "/unused", cli: "claude" });
+      assert.equal((await tool.execute("id", { name: "route-legacy", message: "x" }, undefined, undefined, {})).details.error, "mux not available");
+      map.delete("route-legacy");
+      assert.equal((await tool.execute("id", { name: "route-legacy", message: "x" }, undefined, undefined, {})).details.error, "mux not available");
+    } finally { map.delete("route-legacy"); restoreEnvVar("REX_BLOCK", savedRex); restoreEnvVar("TMUX", savedTmux); }
   });
   it("retains old incarnation work without redispatch after restart and abort", async () => {
     const { startNativeReceiver, sendNativeMessage } = await import("../pi-extension/subagents/native-messaging.ts");

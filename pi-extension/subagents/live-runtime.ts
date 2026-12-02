@@ -68,7 +68,7 @@ export function createLiveSubagentRuntime(deps: {
         truncatedFields,
         capabilities: {
           terminalSteering: backendHint === "unknown" ? "unknown" : "unconfirmed-injection",
-          nativeInbox: "not-enabled", stop: "not-implemented",
+          nativeInbox: runner === "pi" ? "unverified" : "not-enabled", stop: "not-implemented",
           resumeAfterExit: runner === "pi" ? "requires-retained-loadout" : "unsupported",
         },
       };

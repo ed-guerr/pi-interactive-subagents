@@ -20,7 +20,8 @@ export { buildSubagentEnvParts } from "./launch-policy.ts";
 import { launchSubagent, resolveEffectiveSessionMode, resolveLaunchBehavior, resolveEffectiveInteractive, type AgentDefaults, type SubagentSessionMode, type LaunchDependencies } from "./launch.ts";
 import { resumeSubagent, resolveResumeLaunchBehavior } from "./resume.ts";
 import { createLiveSubagentRuntime } from "./live-runtime.ts";
-import { watchSubagent as watchRuntimeSubagent, type RunningSubagent, type SubagentResult, type WatcherDependencies } from "./runtime.ts";
+import { publishWatchedResult } from "./results.ts";
+import { captureCliTranscript, watchSubagent as watchRuntimeSubagent, type RunningSubagent, type SubagentResult, type WatcherDependencies } from "./runtime.ts";
 import {
   isMuxAvailable,
   muxSetupHint,
@@ -36,8 +37,6 @@ import {
 } from "./mux.ts";
 
 import {
-  findLastAssistantMessage,
-  getNewEntries,
   getSessionId,
   readNameRegistry,
   readSubagentLoadout,
@@ -911,26 +910,7 @@ const launchDependencies: LaunchDependencies = {
  * the summary from the session file, cleans up the surface,
  * and removes the entry from runningSubagents.
  */
-const CLAUDE_SESSIONS_DIR = join(
-  process.env.HOME ?? "/tmp",
-  ".pi", "agent", "sessions", "claude-code",
-);
-
-function copyClaudeSession(sentinelFile: string): string | null {
-  try {
-    const transcriptFile = sentinelFile + ".transcript";
-    if (!existsSync(transcriptFile)) return null;
-    const transcriptPath = readFileSync(transcriptFile, "utf-8").trim();
-    if (!transcriptPath || !existsSync(transcriptPath)) return null;
-    mkdirSync(CLAUDE_SESSIONS_DIR, { recursive: true });
-    const filename = transcriptPath.split("/").pop() ?? `claude-${Date.now()}.jsonl`;
-    const dest = join(CLAUDE_SESSIONS_DIR, filename);
-    copyFileSync(transcriptPath, dest);
-    return filename;
-  } catch {
-    return null;
-  }
-}
+const copyClaudeSession = captureCliTranscript;
 
 /**
  * Detect an `ask_question` signal from a still-running subagent and notify the
@@ -1009,6 +989,28 @@ function watchSubagent(running: RunningSubagent, signal: AbortSignal): Promise<S
 }
 
 export default function subagentsExtension(pi: ExtensionAPI) {
+  function watchAndPublish(running: RunningSubagent, signal: AbortSignal, options: { resumed: boolean; entryCountBefore?: number; sessionId?: string }) {
+    const deliver = (result: SubagentResult) => {
+      try { updateWidget(); } catch { console.error("Subagent widget refresh failed."); }
+      try {
+        publishWatchedResult(running, result, options, message => {
+          pi.sendMessage(message, { triggerTurn: true, deliverAs: "steer" });
+        });
+      } catch (error: any) {
+        // Never print exception text (which can contain prompts or credentials),
+        // or emit a contradictory fallback after an uncertain send.
+        const code = error?.code ?? error?.cause?.code;
+        const safeCode = typeof code === "string" && /^[A-Z0-9_]{1,32}$/.test(code) ? ` (${code})` : "";
+        const ref = running.sessionFile.replace(/[\x00-\x1f\x7f]/g, "?").slice(0, 4096);
+        console.error(`Subagent result publication or notification failed${safeCode}; inspect ${JSON.stringify(ref + ".results")}. Delivery may be uncertain.`);
+      }
+    };
+    void watchSubagent(running, signal).then(deliver, () => deliver({
+      name: running.name, task: running.task, summary: "Watcher failed.",
+      outputKind: "missing", error: "watcher failed", exitCode: 1,
+      elapsed: Math.floor((Date.now() - running.startTime) / 1000), sessionFile: running.sessionFile,
+    }));
+  }
   latestPi = pi;
   // Capture the UI context for widget updates
   pi.on("session_start", (_event, ctx) => {
@@ -1202,46 +1204,8 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         startWidgetRefresh();
         startStatusRefresh(pi);
 
-        // Fire-and-forget: start watching in background
-        watchSubagent(running, watcherAbort.signal)
-          .then((result) => {
-            updateWidget(); // reflect removal from Map immediately
-
-            const presentation = resolveResultPresentation(result, running.name);
-
-            pi.sendMessage(
-              {
-                customType: "subagent_result",
-                content: presentation,
-                display: true,
-                details: {
-                  name: running.name,
-                  task: running.task,
-                  agent: running.agent,
-                  exitCode: result.exitCode,
-                  elapsed: result.elapsed,
-                  sessionFile: result.sessionFile,
-                  ...(result.sessionId ? { sessionId: result.sessionId } : {}),
-                  ...(result.errorMessage ? { errorMessage: result.errorMessage } : {}),
-                  ...(result.claudeSessionId ? { claudeSessionId: result.claudeSessionId } : {}),
-                  ...(result.stats ? { stats: result.stats } : {}),
-                },
-              },
-              { triggerTurn: true, deliverAs: "steer" },
-            );
-          })
-          .catch((err) => {
-            updateWidget();
-            pi.sendMessage(
-              {
-                customType: "subagent_result",
-                content: `Sub-agent "${running.name}" error: ${err?.message ?? String(err)}`,
-                display: true,
-                details: { name: running.name, task: running.task, error: err?.message },
-              },
-              { triggerTurn: true, deliverAs: "steer" },
-            );
-          });
+        // Both initial and resumed attempts use the same publication boundary.
+        watchAndPublish(running, watcherAbort.signal, { resumed: false });
 
         // Return immediately
         return {
@@ -1570,56 +1534,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         const watcherAbort = new AbortController();
         running.abortController = watcherAbort;
 
-        watchSubagent(running, watcherAbort.signal)
-          .then((result) => {
-            updateWidget();
-
-            const allEntries = getNewEntries(sessionPath, entryCountBefore);
-            const summary = findLastAssistantMessage(allEntries) ??
-              (result.errorMessage
-                ? `Subagent error: ${result.errorMessage}`
-                : result.exitCode !== 0
-                  ? `Resumed session exited with code ${result.exitCode}`
-                  : "Resumed session exited without new output");
-            // No follow-up ref on resume results: re-appending it to every
-            // resumed completion is what loops literal models (they resume
-            // with the placeholder it suggests, which re-exits, re-appends…).
-            const presentation = resolveResultPresentation(
-              { ...result, summary, sessionFile: sessionPath, sessionId: resumedSessionId },
-              name,
-              { omitFollowUpRef: true },
-            );
-
-            pi.sendMessage(
-              {
-                customType: "subagent_result",
-                content: presentation,
-                display: true,
-                details: {
-                  name,
-                  task: message,
-                  exitCode: result.exitCode,
-                  elapsed: result.elapsed,
-                  sessionFile: sessionPath,
-                  sessionId: resumedSessionId,
-                  ...(result.errorMessage ? { errorMessage: result.errorMessage } : {}),
-                },
-              },
-              { triggerTurn: true, deliverAs: "steer" },
-            );
-          })
-          .catch((err) => {
-            updateWidget();
-            pi.sendMessage(
-              {
-                customType: "subagent_result",
-                content: `Resume error: ${err?.message ?? String(err)}`,
-                display: true,
-                details: { name, error: err?.message },
-              },
-              { triggerTurn: true, deliverAs: "steer" },
-            );
-          });
+        watchAndPublish(running, watcherAbort.signal, { resumed: true, entryCountBefore, sessionId: resumedSessionId });
 
         return {
           content: [{ type: "text", text: `Session "${name}" resumed.` }],
@@ -1673,9 +1588,11 @@ export default function subagentsExtension(pi: ExtensionAPI) {
     return {
       render(width: number): string[] {
         const name = details.name ?? "subagent";
-        const exitCode = details.exitCode ?? 0;
+        const exitCode = details.exitCode;
         const errorMessage = typeof details.errorMessage === "string" ? details.errorMessage : "";
-        const failed = exitCode !== 0 || !!errorMessage;
+        const outcome = ["complete", "failed", "cancelled", "unknown"].includes(details.outcome)
+          ? details.outcome : (details.exitCode != null || errorMessage) ? (details.exitCode !== 0 || errorMessage ? "failed" : "complete") : "unknown";
+        const failed = outcome !== "complete";
         const elapsed = details.elapsed != null ? formatElapsed(details.elapsed) : "?";
         const bgFn = failed
           ? (text: string) => theme.bg("toolErrorBg", text)
@@ -1692,10 +1609,10 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         // like the in-process extension. Failure: surface the failure reason.
         let header: string;
         if (failed) {
-          const reason = errorMessage ? "failed (provider/agent error)" : `failed (exit ${exitCode})`;
+          const reason = outcome === "failed" ? (errorMessage ? "failed (provider/agent error)" : "failed") : outcome;
           header = `${titleSegment}${theme.fg("error", reason)} ${theme.fg("dim", `· ${elapsed}`)}`;
         } else {
-          const toolPart = stats ? `${stats.toolCount} tools · ${elapsed}` : elapsed;
+          const toolPart = details.outcome === "complete" ? "response available; task not verified" : stats ? `${stats.toolCount} tools · ${elapsed}` : elapsed;
           header = `${titleSegment}${theme.fg("dim", toolPart)}`;
         }
 

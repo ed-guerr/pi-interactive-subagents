@@ -1,5 +1,6 @@
 /** Strict, test-only lifecycle evidence checks; no backend startup on import. */
 import { classifyProbeRecord, sessionFingerprint } from "./probe.ts";
+import { createHash } from "node:crypto";
 
 function requireEvidence(condition: unknown, message: string): asserts condition { if (!condition) throw new Error(message); }
 function textBlocks(message: any): string {
@@ -21,7 +22,7 @@ function finalText(entries: any[]): string {
 }
 function resultAndProbe(input: any, details: any, sessionId: string) {
   const result = input.result, rd = result?.details;
-  requireEvidence(typeof input.task === "string" && input.task.trim() && result?.customType === "subagent_result" && !result.isError && rd && !rd.error && !rd.errorMessage && rd.name === input.name && rd.task === input.task && rd.sessionId === sessionId && rd.sessionFile === details.sessionFile && rd.exitCode === 0 && typeof result.content === "string" && result.content.includes(input.marker), "Missing or mismatched non-error result");
+  requireEvidence(typeof input.task === "string" && input.task.trim() && result?.customType === "subagent_result" && !result.isError && rd && !rd.error && !rd.errorMessage && rd.name === input.name && rd.attemptId === details.id && rd.taskDigest === createHash("sha256").update(input.task).digest("hex") && rd.sessionId === sessionId && rd.sessionFile === details.sessionFile && rd.outcome === "complete" && rd.reportedExitCode === 0 && typeof result.content === "string" && result.content.includes(input.marker), "Missing or mismatched non-error result");
   try { classifyProbeRecord(input.probe); } catch (cause) { throw new Error("Malformed direct-root probe", { cause }); }
   const p = input.probe;
   requireEvidence(p.phase === "exit-observed" && p.exitCode === 0 && p.signal === null && p.runId === input.runId && p.cliSha256 === input.cliSha256 && p.attemptId === details.id && p.name === input.name && p.sessionSha256 === sessionFingerprint(details.sessionFile), "Direct-root probe is unknown, nonzero or mismatched");

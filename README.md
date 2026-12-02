@@ -17,6 +17,14 @@ Async subagents for [pi](https://github.com/badlogic/pi-mono), running in tmux o
 
 Spawn several in parallel — they run concurrently and steer results back independently as each finishes.
 
+### Result handoffs
+
+Initial and resumed attempts publish private, versioned records under `<child-session>.results/` before attempting a parent notification. Each attempt retains its own envelope and, when available, an output file. The notification contains a bounded summary and the result and session references, not the full output in its details. Summaries are at most 8 KiB UTF-8, envelopes at most 64 KiB, and output copies at most 16 MiB. For larger output the record identifies overflow rather than presenting a truncated copy as complete; inspect the original session reference. CLI captures may be incomplete and are not equivalent to a full native transcript. Records are not automatically deleted.
+
+A response being available does not verify the task or prove a process/descendants stopped. Missing output is unknown, provider/runtime failure is failed, and watcher cancellation records cancellation rather than proof of termination. Reported exit codes are not OS-exit evidence; workspace and check verification are unavailable unless separately established. Resume output is restricted to the new attempt.
+
+A durable notification intent records an **attempt**, not delivery or model acceptance. A crash or send error can leave delivery uncertain; duplicate callbacks do not automatically resend. Persistence failures and partial/conflicting records are retained for inspection rather than overwritten or repaired automatically. There is no result-retrieval tool, replay scheduler, or structured-output schema validation in this handoff.
+
 `subagent_status({name?})` provides on-demand, bounded inspection of cached records owned by the current parent session. Records identify shortened display fields in `truncatedFields`. A missing record means not tracked, not that a child finished or stopped. Cached activity and backend hints do not verify process identity or liveness and do not authorize termination. Results arrive automatically; polling is not required. Terminal steering is unconfirmed injection, not a native inbox or delivery guarantee; native inbox and stop controls are not implemented. Native Pi resume after exit requires a retained loadout; Claude and unknown runners are unsupported for resume. Newly fanout-authorized coordinators receive this tool; older retained resume allowlists are not expanded.
 
 ### Terminal backends

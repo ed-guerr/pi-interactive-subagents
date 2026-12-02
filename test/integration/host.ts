@@ -4,8 +4,8 @@ import { isAbsolute, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { validateIntegrationConfig } from "./config.ts";
 
-type Message = { customType: string; details?: { name?: string; sessionId?: string; task?: string }; [key: string]: any };
-type Correlation = { customType: string; name: string; sessionId: string; task?: string };
+type Message = { customType: string; details?: { name?: string; sessionId?: string; attemptId?: string; taskDigest?: string }; [key: string]: any };
+type Correlation = { customType: string; name: string; sessionId: string; attemptId?: string; taskDigest?: string };
 type Waiter = { match: Correlation; resolve: (message: Message) => void; reject: (error: Error) => void; cleanup: () => void };
 
 /** Buffered observation, not an exactly-once transport or proof of model delivery. */
@@ -19,7 +19,7 @@ export class EventMailbox {
     this.capacity = capacity;
   }
   private matches(event: Message, match: Correlation): boolean {
-    return event.customType === match.customType && event.details?.name === match.name && event.details?.sessionId === match.sessionId && (match.task === undefined || event.details?.task === match.task);
+    return event.customType === match.customType && event.details?.name === match.name && event.details?.sessionId === match.sessionId && (match.attemptId === undefined || event.details?.attemptId === match.attemptId) && (match.taskDigest === undefined || event.details?.taskDigest === match.taskDigest);
   }
   publish(event: Message): void {
     if (this.failure) throw this.failure;
@@ -40,7 +40,7 @@ export class EventMailbox {
   waitFor(match: Correlation, timeoutMs: number, signal?: AbortSignal): Promise<Message> {
     if (this.failure) return Promise.reject(this.failure);
     if (!match.customType || !match.name || !match.sessionId) return Promise.reject(new Error("Exact event type, name and sessionId are required"));
-    if (match.customType === "subagent_result" && (typeof match.task !== "string" || !match.task.trim())) return Promise.reject(new Error("Exact nonempty attempt task is required for result correlation"));
+    if (match.customType === "subagent_result" && (typeof match.attemptId !== "string" || !match.attemptId || typeof match.taskDigest !== "string" || !/^[a-f0-9]{64}$/.test(match.taskDigest))) return Promise.reject(new Error("Exact attempt ID and task digest are required for result correlation"));
     if (!Number.isFinite(timeoutMs) || timeoutMs <= 0 || timeoutMs > 2_147_483_647) return Promise.reject(new Error("Timeout must be finite and positive"));
     if (signal?.aborted) return Promise.reject(new Error("Mailbox wait aborted"));
     const index = this.buffer.findIndex((event) => this.matches(event, match));

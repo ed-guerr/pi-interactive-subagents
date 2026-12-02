@@ -443,18 +443,11 @@ export function resetSessionIndexCache(): void {
  * the UI; counting newlines is dramatically cheaper.
  */
 export function countSessionEntryLines(sessionFile: string): number {
-  try {
-    const raw = readFileSync(sessionFile, "utf8");
-    // Count non-blank lines, mirroring getNewEntries' `.filter(line => line.trim())`
-    // but skipping the per-line JSON.parse that makes resume slow on big files.
-    let count = 0;
-    for (const line of raw.split("\n")) {
-      if (line.trim()) count++;
-    }
-    return count;
-  } catch {
-    return 0;
-  }
+  const raw = readFileSync(sessionFile, "utf8");
+  // Match getNewEntries without parsing; failures must stop dispatch.
+  let count = 0;
+  for (const line of raw.split("\n")) if (line.trim()) count++;
+  return count;
 }
 
 export function getNewEntries(sessionFile: string, afterLine: number): SessionEntry[] {

@@ -2146,32 +2146,53 @@ describe("private routing", () => {
   });
 });
 
+describe("correction result correlation", () => {
+  it("matches exact attempt and digest even for early buffered results", async () => {
+    const box = new EventMailbox(5);
+    const digest = createHash("sha256").update("secret task").digest("hex");
+    const event = (id: string, taskDigest: string) => ({ customType: "subagent_result", details: { name: "child", sessionId: "session", attemptId: id, taskDigest }, content: id });
+    box.publish(event("old", digest)); box.publish(event("new", "0".repeat(64))); box.publish(event("new", digest));
+    assert.equal((await box.waitFor({ customType: "subagent_result", name: "child", sessionId: "session", attemptId: "new", taskDigest: digest }, 100)).content, "new");
+    box.close();
+  });
+  it("uses production registered renderer outcome, not absent exit code", () => {
+    const mock = createMockExtensionApi(); subagentsModule.default(mock.api);
+    const renderer = mock.registeredMessageRenderers.find(r => r.name === "subagent_result").renderer;
+    const theme: any = { bg: (_: string, s: string) => s, fg: (_: string, s: string) => s, bold: (s: string) => s };
+    for (const outcome of ["failed", "cancelled", "unknown"]) {
+      const lines = renderer({ details: { name: "child", outcome }, content: "result" }, { expanded: true }, theme).render(80).join("\n");
+      assert.ok(lines.includes(outcome)); assert.ok(!lines.includes("✓"));
+    }
+  });
+});
+
 describe("integration component A", () => {
-  const event = (name: string, sessionId: string, content: string) => ({ customType: "subagent_result", details: { name, sessionId, task: `task-${sessionId}` }, content });
+  const digest = (sessionId: string) => createHash("sha256").update(`task-${sessionId}`).digest("hex");
+  const event = (name: string, sessionId: string, content: string) => ({ customType: "subagent_result", details: { name, sessionId, attemptId: `attempt-${sessionId}`, taskDigest: digest(sessionId) }, content });
   it("buffers early events and correlates duplicate names and sessions", async () => {
     const box = new EventMailbox(4);
     box.publish(event("A", "1", "first"));
     box.publish(event("A", "1", "duplicate"));
-    await assert.rejects(box.waitFor({ customType: "subagent_result", name: "A", sessionId: "1" }, 100), /task/i);
-    const waiting = box.waitFor({ customType: "subagent_result", name: "B", sessionId: "2", task: "task-2" }, 1000);
+    await assert.rejects(box.waitFor({ customType: "subagent_result", name: "A", sessionId: "1" }, 100), /attempt/i);
+    const waiting = box.waitFor({ customType: "subagent_result", name: "B", sessionId: "2", attemptId: "attempt-2", taskDigest: digest("2") }, 1000);
     box.publish(event("B", "2", "second"));
     assert.equal((await waiting).content, "second");
-    assert.equal((await box.waitFor({ customType: "subagent_result", name: "A", sessionId: "1", task: "task-1" }, 100)).content, "first");
+    assert.equal((await box.waitFor({ customType: "subagent_result", name: "A", sessionId: "1", attemptId: "attempt-1", taskDigest: digest("1") }, 100)).content, "first");
     box.close();
   });
   it("fails closed on overflow and closure", async () => {
     const box = new EventMailbox(1);
     box.publish(event("A", "1", "one"));
     assert.throws(() => box.publish(event("A", "1", "two")), /overflow/i);
-    await assert.rejects(box.waitFor({ customType: "subagent_result", name: "A", sessionId: "1", task: "task-1" }, 100), /overflow/i);
+    await assert.rejects(box.waitFor({ customType: "subagent_result", name: "A", sessionId: "1", attemptId: "attempt-1", taskDigest: digest("1") }, 100), /overflow/i);
     const other = new EventMailbox(1);
-    const pending = other.waitFor({ customType: "subagent_result", name: "A", sessionId: "1", task: "task-1" }, 1000);
+    const pending = other.waitFor({ customType: "subagent_result", name: "A", sessionId: "1", attemptId: "attempt-1", taskDigest: digest("1") }, 1000);
     other.close();
     await assert.rejects(pending, /closed/i);
   });
   it("bounds deadlines, rejects invalid timeouts and removes abort listeners", async () => {
     const box = new EventMailbox(2);
-    const match = { customType: "subagent_result", name: "A", sessionId: "1", task: "task-1" };
+    const match = { customType: "subagent_result", name: "A", sessionId: "1", attemptId: "attempt-1", taskDigest: digest("1") };
     await assert.rejects(box.waitFor(match, Infinity), /timeout/i);
     const controller = new AbortController();
     let listeners = 0;
@@ -2474,7 +2495,7 @@ describe("integration component D assertions", () => {
       { type: "message", message: { role: "user", content: [{ type: "text", text: "task NOT_FINAL" }] } },
       { type: "message", message: { role: "assistant", content: [{ type: "text", text: "FINAL_ABC" }], stopReason: "stop" } },
     ];
-    const result = { customType: "subagent_result", details: { name: "child", task: "fixture-task", sessionId: "session-a", sessionFile: "/fixture/child.jsonl", exitCode: 0 }, content: "FINAL_ABC" };
+    const result = { customType: "subagent_result", details: { name: "child", attemptId: "attempt-a", taskDigest: createHash("sha256").update("fixture-task").digest("hex"), sessionId: "session-a", sessionFile: "/fixture/child.jsonl", outcome: "complete", reportedExitCode: 0 }, content: "FINAL_ABC" };
     const probe = { version: 1, runId: "run-a", attemptId: "attempt-a", name: "child", sessionSha256: sessionFingerprint("/fixture/child.jsonl"), cliSha256: "a".repeat(64), wrapperPid: 1, rootPid: 2, phase: "exit-observed", exitCode: 0, signal: null };
     return { receipt, entries, result, probe, marker: "FINAL_ABC", name: "child", task: "fixture-task", runId: "run-a", cliSha256: "a".repeat(64) };
   }
@@ -2501,7 +2522,8 @@ describe("integration component D assertions", () => {
     assert.throws(() => assertCompletion({ ...e, marker: "NOT_FINAL" }), /assistant/i);
     assert.throws(() => assertCompletion({ ...e, receipt: { details: { ...e.receipt.details, status: "failed" } } }), /receipt/i);
     assert.throws(() => assertCompletion({ ...e, result: { ...e.result, details: { ...e.result.details, sessionId: "other" } } }), /result/i);
-    assert.throws(() => assertCompletion({ ...e, result: { ...e.result, details: { ...e.result.details, task: "other-attempt" } } }), /result/i);
+    assert.throws(() => assertCompletion({ ...e, result: { ...e.result, details: { ...e.result.details, attemptId: "old-attempt" } } }), /result/i);
+    assert.throws(() => assertCompletion({ ...e, result: { ...e.result, details: { ...e.result.details, taskDigest: "0".repeat(64) } } }), /result/i);
     assert.throws(() => assertCompletion({ ...e, probe: { ...e.probe, exitCode: 1 } }), /probe/i);
     assert.throws(() => assertCompletion({ ...e, probe: { ...e.probe, phase: "unknown", exitCode: undefined, signal: undefined } }), /probe/i);
   });
@@ -2546,7 +2568,7 @@ describe("integration final foundations", () => {
           entries.push({ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: marker }] } }); flush();
           const id = `attempt-${count}`;
           writeFileSync(join(runDir, `${id}.json`), JSON.stringify({ version: 1, runId: "run-a", attemptId: id, name: "child", sessionSha256: sessionFingerprint(childPath), cliSha256: probe.cliSha256, wrapperPid: 1, rootPid: 2, phase: "exit-observed", exitCode: 0, signal: null }));
-          const result = { customType: "subagent_result", details: { name: "child", task, sessionId: "session-a", sessionFile: childPath, exitCode: 0 }, content: marker };
+          const result = { customType: "subagent_result", details: { name: "child", attemptId: id, taskDigest: createHash("sha256").update(task).digest("hex"), sessionId: "session-a", sessionFile: childPath, outcome: "complete", reportedExitCode: 0 }, content: marker };
           if (kind === "resume" && count === 1) { oldResult = { ...result, content: "OLD_MARKER NEW_MARKER" }; api.sendMessage(oldResult); api.sendMessage(oldResult); }
           else api.sendMessage(result);
         };
@@ -2574,11 +2596,15 @@ describe("integration final foundations", () => {
         if (kind === "completion") await completionScenario(ctx, params, "FINAL_MARKER");
         else if (kind === "question") {
           const answer = await questionScenario(ctx, params, "QUESTION", "REPLY", "FINAL_REPLY");
-          assert.equal(answer.result.details.task, "question");
+          assert.equal(answer.result.details.taskDigest, createHash("sha256").update("question").digest("hex"));
+          assert.equal(answer.result.details.attemptId, "attempt-1");
+          assert.equal(answer.result.details.task, undefined, "result metadata must not copy the task prompt");
         }
         else if (kind === "resume") {
           const output = await restrictedResumeScenario(ctx, params, "resume-followup", "OLD_MARKER", "NEW_MARKER", ["read", "integration_active_tools"]);
-          assert.equal(output.resumed.result.details.task, "resume-followup");
+          assert.equal(output.resumed.result.details.taskDigest, createHash("sha256").update("resume-followup").digest("hex"));
+          assert.equal(output.resumed.result.details.attemptId, "attempt-2");
+          assert.equal(output.resumed.result.details.task, undefined, "result metadata must not copy the task prompt");
           assert.equal(output.resumed.result.content, "NEW_MARKER");
         } else {
           await assert.rejects(restrictedResumeScenario(ctx, params, "same-task", "OLD_MARKER", "NEW_MARKER", ["read", "integration_active_tools"]), /restricted resume scenario failed/i);
@@ -2891,6 +2917,16 @@ describe("resumeSubagent characterization", () => {
     return { dir, session, artifacts, root, request, events, deps, ctx, command: () => command, options: () => options, registered: () => registered, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
   }
 
+  it("rejects resume boundary read failure before any dispatch even if a later read succeeds", async () => {
+    const f = fixture(); const original = fs.readFileSync; let failed = false;
+    try {
+      fs.readFileSync = ((path: any, ...args: any[]) => { if (String(path) === f.session && !failed) { failed = true; throw Object.assign(new Error("injected"), { code: "EIO" }); } return (original as any)(path, ...args); }) as typeof fs.readFileSync;
+      syncBuiltinESMExports();
+      await assert.rejects(resume(f.request, f.ctx, f.deps), /injected/);
+      assert.equal(countSessionEntryLines(f.session), 2); assert.deepEqual(f.events, []); assert.equal(f.registered(), undefined);
+    } finally { fs.readFileSync = original; syncBuiltinESMExports(); f.cleanup(); }
+  });
+
   it("replays restricted snapshot and captures boundary before dispatch append", async () => {
     const f = fixture();
     try {
@@ -3046,6 +3082,28 @@ describe("launchSubagent characterization", () => {
     return { dir, agentDir, sessions, artifacts, root, parent, events, deps, params, ctx, command: () => command, surface: () => dispatchedSurface, registered: () => registered, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
   }
 
+  it("does not create or dispatch a surface on boundary failure, including pre-created surfaces", async () => {
+    for (const precreated of [false, true]) {
+      const f = fixture({ sessionMode: "fork" }, "tmux"); const original = fs.readFileSync;
+      try {
+        fs.readFileSync = ((path: any, ...args: any[]) => { if (String(path).startsWith(f.sessions + "/")) throw Object.assign(new Error("boundary failure"), { code: "EIO" }); return (original as any)(path, ...args); }) as typeof fs.readFileSync;
+        syncBuiltinESMExports();
+        await assert.rejects(launchSubagent(f.params, f.ctx, precreated ? { surface: "existing" } : undefined, f.deps), /boundary failure/);
+        assert.ok(!f.events.some(x => ["create", "wait", "send", "spawn", "register"].includes(x)));
+      } finally { fs.readFileSync = original; syncBuiltinESMExports(); f.cleanup(); }
+    }
+  });
+
+  it("rejects unreadable fork seed before dispatch even if a later read succeeds", async () => {
+    const f = fixture({ sessionMode: "fork" }); const original = fs.readFileSync; let failedPath = "";
+    try {
+      fs.readFileSync = ((path: any, ...args: any[]) => { const p = String(path); if (!failedPath && p.startsWith(f.sessions + "/") && p.endsWith(".jsonl")) { failedPath = p; throw Object.assign(new Error("injected"), { code: "EIO" }); } return (original as any)(path, ...args); }) as typeof fs.readFileSync;
+      syncBuiltinESMExports();
+      await assert.rejects(launchSubagent(f.params, f.ctx, undefined, f.deps), /injected/);
+      assert.ok(failedPath); assert.ok(countSessionEntryLines(failedPath) > 0); assert.ok(!f.events.includes("spawn") && !f.events.includes("send")); assert.equal(f.registered(), undefined);
+    } finally { fs.readFileSync = original; syncBuiltinESMExports(); f.cleanup(); }
+  });
+
   it("gates registration from actual fresh leaf and fanout launch environments", async () => {
     for (const [defs, allowed] of [[{}, false], [{ subagentAgents: ["scout"] }, true], [{ tools: "read,subagent_status" }, true]] as const) {
       const f = fixture(defs);
@@ -3107,6 +3165,36 @@ describe("launchSubagent characterization", () => {
     });
   }
 
+  it("captures seeded attempt boundary before dispatch for fork and lineage-only", async () => {
+    const { publishWatchedResult, readAttemptResult } = await import("../pi-extension/subagents/results.ts");
+    for (const backend of ["rex", "tmux"]) for (const mode of ["fork", "lineage-only"]) for (const fresh of [false, true]) {
+      const f = fixture({ sessionMode: mode }, backend);
+      try {
+        writeFileSync(f.parent, [SESSION_HEADER, USER_MSG, ASSISTANT_MSG, { ...USER_MSG, id: "last", parentId: "a1" }].map(x => JSON.stringify(x)).join("\n") + "\n");
+        const dispatch = () => {
+          const file = join(f.sessions, readdirSync(f.sessions).find(x => x.endsWith(".jsonl"))!);
+          if (fresh) appendFileSync(file, JSON.stringify(ASSISTANT_MSG_2) + "\n");
+        };
+        f.deps.backend.spawnSurfaceOnePhase = () => { dispatch(); return "rex-surface"; };
+        f.deps.backend.sendLongCommand = () => { dispatch(); };
+        const running = await launchSubagent(f.params, f.ctx, undefined, f.deps);
+        const contents = readFileSync(running.sessionFile, "utf8");
+        if (mode === "fork") assert.match(contents, /Here is my plan/);
+        const signal = new AbortController().signal;
+        const result = await watchSubagent(running, signal, {
+          getExitProbe: () => null, getModuleAbortSignal: () => signal,
+          pollForExit: async () => ({ exitCode: 0 }), observeRunningSubagent: () => {},
+          deliverPendingQuestion: () => {}, readScreen: () => "", copyClaudeSession: () => ({ state: "missing" }),
+          closeSurface: () => {}, remove: () => {}, release: () => {},
+        });
+        assert.equal(result.output, fresh ? "Updated plan with details." : undefined);
+        assert.equal(result.outputKind, fresh ? "assistant" : "missing");
+        const publication = publishWatchedResult(running, result, { resumed: false }, () => {});
+        assert.equal(readAttemptResult(publication.resultRef, running).outcome, fresh ? "complete" : "unknown");
+      } finally { f.cleanup(); }
+    }
+  });
+
   it("uses shell delay only for newly created surfaces, and registers after send", async () => {
     for (const precreated of [false, true]) {
       const f = fixture({}, "tmux");
@@ -3144,7 +3232,7 @@ describe("launchSubagent characterization", () => {
         if (failure === "rex") f.deps.backend.spawnSurfaceOnePhase = () => { f.events.push("spawn"); throw error; };
         if (failure === "register") f.deps.register = () => { f.events.push("register"); throw error; };
         await assert.rejects(launchSubagent(f.params, f.ctx, undefined, f.deps), failure === "seed" ? /ENOENT/ : (err: unknown) => err === error);
-        assert.deepEqual(f.events, failure === "seed" ? ["defaults", "artifact-dir", "paths", "session-dir", "backend", "create", "wait"] : failure === "rex" ? ["defaults", "artifact-dir", "paths", "session-dir", "backend", "spawn"] : ["defaults", "artifact-dir", "paths", "session-dir", "backend", "spawn", "register"]);
+        assert.deepEqual(f.events, failure === "seed" ? ["defaults", "artifact-dir", "paths", "session-dir"] : failure === "rex" ? ["defaults", "artifact-dir", "paths", "session-dir", "backend", "spawn"] : ["defaults", "artifact-dir", "paths", "session-dir", "backend", "spawn", "register"]);
         assert.equal(existsSync(f.artifacts), failure !== "seed");
         if (failure === "register") assert.equal(f.surface(), "rex-surface");
         assert.equal(f.registered(), undefined);
@@ -3393,11 +3481,11 @@ describe("session.ts", () => {
       assert.equal(countSessionEntryLines(file), 4);
     });
 
-    it("countSessionEntryLines ignores blank lines and returns 0 for missing files", () => {
+    it("countSessionEntryLines ignores blank lines and rejects missing files", () => {
       const file = join(dir, "blanks.jsonl");
       writeFileSync(file, JSON.stringify({ type: "session", id: "x" }) + "\n\n\n");
       assert.equal(countSessionEntryLines(file), 1);
-      assert.equal(countSessionEntryLines(join(dir, "does-not-exist.jsonl")), 0);
+      assert.throws(() => countSessionEntryLines(join(dir, "does-not-exist.jsonl")), /ENOENT/);
     });
   });
 
@@ -6145,7 +6233,7 @@ describe("watchSubagent characterization", () => {
       observeRunningSubagent: () => events.push("activity"),
       deliverPendingQuestion: () => events.push("question"),
       readScreen: () => "screen __SUBAGENT_DONE_123__\n",
-      copyClaudeSession: () => { events.push("copy"); return "transcript-id"; },
+      copyClaudeSession: () => { events.push("copy"); return { state: "available", path: "/tmp/transcript-id" }; },
       closeSurface: (surface: string) => { assert.equal(surface, running.surface); events.push("close"); },
       remove: (id: string) => { assert.equal(id, running.id); events.push("remove"); },
       release: (id: string) => { assert.equal(id, running.id); events.push("release"); },
@@ -6165,8 +6253,22 @@ describe("watchSubagent characterization", () => {
     assert.equal(result.sessionId, "sess-001");
     assert.equal(result.sessionFile, f.running.sessionFile);
     assert.equal(result.exitCode, 0);
+    assert.equal(result.reportedExitCode, 0); assert.equal(result.output, "Here is my plan..."); assert.equal(result.outputKind, "assistant");
     assert.ok(result.stats);
     assert.deepEqual(f.events, ["probe", "one-phase", "activity", "question", "close", "remove", "release"]);
+  });
+
+  it("characterizes resumed watcher extraction before the resume delivery boundary", async () => {
+    const f = fixture();
+    f.running.sessionFile = createSessionFile(dir, [SESSION_HEADER, USER_MSG, ASSISTANT_MSG]);
+    // The watcher reads the whole session; the caller must restrict a resumed
+    // attempt to entries after its pre-launch boundary before publication.
+    const boundary = countSessionEntryLines(f.running.sessionFile);
+    const result = await run(f);
+    assert.equal(result.summary, "Here is my plan...");
+    assert.equal(findLastAssistantMessage(getNewEntries(f.running.sessionFile, boundary)), null);
+    appendFileSync(f.running.sessionFile, JSON.stringify(ASSISTANT_MSG_2) + "\n");
+    assert.equal(findLastAssistantMessage(getNewEntries(f.running.sessionFile, boundary)), "Updated plan with details.");
   });
 
   it("uses Pi missing and empty output fallbacks and error message", async () => {
@@ -6180,6 +6282,7 @@ describe("watchSubagent characterization", () => {
       f.deps.pollForExit = async () => ({ exitCode, errorMessage });
       const result = await run(f);
       assert.equal(result.summary, expected);
+      assert.equal(result.output, undefined); assert.equal(result.outputKind, "missing");
       assert.equal(result.errorMessage, errorMessage);
     }
   });
@@ -6190,7 +6293,7 @@ describe("watchSubagent characterization", () => {
     writeFileSync(f.running.sentinelFile + ".transcript", "path");
     f.deps.copyClaudeSession = (path: string) => {
       assert.ok(existsSync(path)); assert.ok(existsSync(path + ".transcript"));
-      f.events.push("copy"); return "transcript-id";
+      f.events.push("copy"); return { state: "available", path: "/tmp/transcript-id" };
     };
     // Inspect cleanup before fixture directory removal.
     f.deps.closeSurface = (surface: string) => {
@@ -6226,7 +6329,45 @@ describe("watchSubagent characterization", () => {
     assert.equal(result.errorMessage, "provider error");
   });
 
-  it("classifies caller abort differently from module abort and poll failure", async () => {
+  it("excludes inherited fork content when an initial attempt has no new output", async () => {
+    const f = fixture();
+    f.running.sessionFile = createSessionFile(dir, [{ ...SESSION_HEADER, parentSession: "/parent.jsonl" }, USER_MSG, ASSISTANT_MSG]);
+    f.running.entryCountBefore = countSessionEntryLines(f.running.sessionFile);
+    const result = await run(f);
+    assert.equal(result.output, undefined);
+    assert.equal(result.outputKind, "missing");
+    assert.equal(result.summary, "Sub-agent exited without output");
+  });
+
+  it("publishes initial and resumed aborted partial assistant output as cancelled", async () => {
+    const { publishWatchedResult, readAttemptResult } = await import("../pi-extension/subagents/results.ts");
+    const f = fixture(); f.running.task = "";
+    const aborted = { type: "message", message: { role: "assistant", content: [{ type: "text", text: "partial" }], stopReason: "aborted" } };
+    f.running.sessionFile = createSessionFile(dir, [SESSION_HEADER, aborted]);
+    const result = await run(f); assert.equal(result.assistantAborted, true);
+    let message: any; const first = publishWatchedResult(f.running, result, { resumed: false }, m => { message = m; });
+    assert.equal(readAttemptResult(first.resultRef, f.running).outcome, "cancelled"); assert.equal(message.details.taskDigest, createHash("sha256").update("").digest("hex"));
+    const resumed = { ...f.running, id: "resume-aborted" };
+    const second = publishWatchedResult(resumed, result, { resumed: true, entryCountBefore: 1 }, () => {});
+    assert.equal(readAttemptResult(second.resultRef, resumed).outcome, "cancelled");
+  });
+
+  it("publishes actual watcher evidence and excludes old output on resume", async () => {
+    const { publishWatchedResult, readAttemptResult } = await import("../pi-extension/subagents/results.ts");
+    const f = fixture();
+    f.running.sessionFile = createSessionFile(dir, [SESSION_HEADER, USER_MSG, ASSISTANT_MSG]);
+    const boundary = countSessionEntryLines(f.running.sessionFile);
+    const result = await run(f);
+    const initial = publishWatchedResult(f.running, result, { resumed: false }, () => {});
+    assert.equal(readAttemptResult(initial.resultRef, f.running).outcome, "complete");
+    const resumed = { ...f.running, id: "resume-id" };
+    let message: any;
+    const p = publishWatchedResult(resumed, result, { resumed: true, entryCountBefore: boundary }, m => { message = m; });
+    assert.equal(readAttemptResult(p.resultRef, resumed).outcome, "unknown");
+    assert.ok(!message.content.includes("Here is my plan..."));
+  });
+
+  it("classifies caller and module abort differently from poll failure", async () => {
     for (const kind of ["caller", "module", "failure"]) {
       dir = newDir(); const f = fixture(); const caller = new AbortController();
       f.deps.pollForExit = async (_surface: string, signal: AbortSignal) => {
@@ -6236,7 +6377,8 @@ describe("watchSubagent characterization", () => {
         throw new Error("poll failed");
       };
       const result = await run(f, caller.signal);
-      assert.equal(result.error, kind === "caller" ? "cancelled" : "poll failed");
+      assert.equal(result.error, kind === "failure" ? "poll failed" : "cancelled");
+      assert.equal(result.reportedExitCode, undefined); assert.equal(result.outputKind, "missing");
       assert.deepEqual(f.events, ["close", "remove", "release"]);
     }
   });
@@ -6250,6 +6392,295 @@ describe("watchSubagent characterization", () => {
   });
 });
 
+
+describe("durable result publication", () => {
+  for (const kind of ["pointer", "target"]) {
+    it(`does not block on a FIFO CLI transcript ${kind}`, { skip: process.platform === "win32" }, () => {
+      const dir = realpathSync(createTestDir());
+      try {
+        const sentinel = join(dir, "sentinel"), source = join(dir, "source");
+        const fifo = kind === "pointer" ? sentinel + ".transcript" : source;
+        execFileSync("mkfifo", [fifo], { timeout: 5000, stdio: "pipe" });
+        if (kind === "target") writeFileSync(sentinel + ".transcript", source);
+        const script = `
+          const { captureCliTranscript } = await import(process.argv[1]);
+          process.stdout.write(JSON.stringify(captureCliTranscript(process.argv[2], process.argv[3], "fifo-attempt")));
+        `;
+        const output = execFileSync(process.execPath, ["--input-type=module", "-e", script,
+          new URL("../pi-extension/subagents/runtime.ts", import.meta.url).href, sentinel, join(dir, "session")], {
+          timeout: 5000, killSignal: "SIGKILL", encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+          env: { HOME: dir, PATH: process.env.PATH ?? "", LANG: "C", NO_COLOR: "1" },
+        });
+        assert.deepEqual(JSON.parse(output), { state: "copy-failed" });
+        assert.equal(readdirSync(dir).some(name => name.startsWith(".pending-") || name.includes(".cli-")), false);
+      } finally { rmSync(dir, { recursive: true, force: true }); }
+    });
+  }
+
+  it("publishes a private verified CLI transcript through the watcher with a symlinked parent", async () => {
+    const { captureCliTranscript, watchSubagent } = await import("../pi-extension/subagents/runtime.ts");
+    const { publishWatchedResult, readAttemptResult } = await import("../pi-extension/subagents/results.ts");
+    const dir = realpathSync(createTestDir()), link = join(dir, "alias"), real = join(dir, "real"); mkdirSync(real); symlinkSync(real, link);
+    const source = join(dir, "source"), sentinel = join(dir, "sentinel"); writeFileSync(source, "secret", { mode: 0o644 }); chmodSync(source, 0o644); writeFileSync(sentinel + ".transcript", source); writeFileSync(sentinel, "answer");
+    const running: any = { id: "a", name: "worker", task: "x", cli: "claude", sentinelFile: sentinel, sessionFile: join(link, "session"), surface: "fake", startTime: 1, interactive: false };
+    const signal = new AbortController().signal; let sent = 0;
+    try {
+      const result = await watchSubagent(running, signal, { getExitProbe: () => null, getModuleAbortSignal: () => signal, pollForExit: async () => ({ exitCode: 0 }), observeRunningSubagent: () => {}, deliverPendingQuestion: () => {}, readScreen: () => "", copyClaudeSession: captureCliTranscript, closeSurface: () => {}, remove: () => {}, release: () => {} });
+      const p = publishWatchedResult(running, result, { resumed: false }, () => sent++);
+      const transcript: any = readAttemptResult(p.resultRef, running).transcript;
+      assert.equal(transcript.path, join(real, "session") + `.cli-${createHash("sha256").update("a").digest("hex")}.jsonl`);
+      assert.equal(fs.statSync(transcript.path).mode & 0o777, 0o600); assert.equal(transcript.bytes, 6); assert.equal(transcript.sha256, createHash("sha256").update("secret").digest("hex"));
+      writeFileSync(transcript.path, "change");
+      assert.throws(() => readAttemptResult(p.resultRef, running), /transcript|digest|artifact/i);
+      assert.throws(() => publishWatchedResult(running, result, { resumed: false }, () => sent++), /transcript|artifact/i); assert.equal(sent, 1);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it("never exposes copied transcript bytes at insecure mode, including failed publication", async () => {
+    const { captureCliTranscript } = await import("../pi-extension/subagents/runtime.ts");
+    const dir = realpathSync(createTestDir()), source = join(dir, "source"), sentinel = join(dir, "sentinel"), session = join(dir, "session");
+    writeFileSync(source, "secret", { mode: 0o644 }); chmodSync(source, 0o644); writeFileSync(sentinel + ".transcript", source);
+    const oldCopy = fs.copyFileSync, oldLink = fs.linkSync, oldWrite = fs.writeSync, oldSync = fs.fsyncSync; let observedInsecure = false, injected = false, wrote = false;
+    try {
+      fs.copyFileSync = ((a: any, b: any, ...args: any[]) => { const r = (oldCopy as any)(a, b, ...args); if ((fs.statSync(b).mode & 0o777) !== 0o600) observedInsecure = true; return r; }) as typeof fs.copyFileSync;
+      fs.writeSync = ((fd: number, ...args: any[]) => { wrote = true; if ((fs.fstatSync(fd).mode & 0o777) !== 0o600) observedInsecure = true; return (oldWrite as any)(fd, ...args); }) as typeof fs.writeSync;
+      fs.linkSync = ((a: any, b: any) => { if (String(b).includes(".cli-")) { injected = true; throw Object.assign(new Error("fault"), { code: "EIO" }); } return oldLink(a, b); }) as typeof fs.linkSync; syncBuiltinESMExports();
+      assert.equal(captureCliTranscript(sentinel, session, "a").state, "copy-failed"); assert.equal(injected, true); assert.equal(wrote, true); assert.equal(observedInsecure, false);
+      fs.linkSync = oldLink; fs.fsyncSync = (() => { throw Object.assign(new Error("fsync fault"), { code: "EIO" }); }) as typeof fs.fsyncSync; syncBuiltinESMExports();
+      assert.equal(captureCliTranscript(sentinel, session, "b").state, "copy-failed"); assert.equal(existsSync(sentinel + ".transcript"), true);
+      for (const name of readdirSync(dir).filter(n => n.startsWith(".pending-"))) assert.equal(fs.statSync(join(dir, name)).mode & 0o777, 0o600);
+    } finally { fs.copyFileSync = oldCopy; fs.linkSync = oldLink; fs.writeSync = oldWrite; fs.fsyncSync = oldSync; syncBuiltinESMExports(); rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it("retains a stable CLI transcript on overflow and reports failed copy", async () => {
+    const { captureCliTranscript } = await import("../pi-extension/subagents/runtime.ts");
+    const { publishAttemptResult, readAttemptResult } = await import("../pi-extension/subagents/results.ts");
+    const dir = realpathSync(createTestDir());
+    try {
+      const sentinel = join(dir, "sentinel"), source = join(dir, "transcript.jsonl"), sessionFile = join(dir, "synthetic.jsonl");
+      writeFileSync(source, "transcript"); writeFileSync(sentinel + ".transcript", source);
+      const capture = captureCliTranscript(sentinel, sessionFile, "attempt");
+      assert.equal(capture.state, "available"); assert.equal(readFileSync(capture.path!, "utf8"), "transcript");
+      const conflict = captureCliTranscript(sentinel, sessionFile, "attempt"); assert.equal(conflict.state, "copy-failed");
+      const running: any = { id: "attempt", name: "worker", task: "x", cli: "claude", surface: "fake", startTime: 1, sessionFile, interactive: false };
+      const result: any = { name: "worker", task: "x", output: "x".repeat(16 * 1024 * 1024 + 1), outputKind: "cli-capture", transcript: capture, summary: "x", exitCode: 0, reportedExitCode: 0, elapsed: 1 };
+      let message: any; const p = publishAttemptResult(running, result, { resumed: false }, m => { message = m; });
+      assert.equal((readAttemptResult(p.resultRef, running) as any).transcript.path, capture.path);
+      assert.ok(message.content.includes(capture.path)); assert.ok(!message.content.includes("original session reference are retained"));
+      unlinkSync(sentinel + ".transcript"); assert.equal(captureCliTranscript(sentinel, sessionFile, "next").state, "missing");
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("preserves aborted assistant evidence and accepts an empty task", async () => {
+    const { extractAssistantEvidence } = await import("../pi-extension/subagents/runtime.ts");
+    const { publishAttemptResult, readAttemptResult } = await import("../pi-extension/subagents/results.ts");
+    const dir = realpathSync(createTestDir());
+    try {
+      const evidence = extractAssistantEvidence([{ type: "message", message: { role: "assistant", content: [{ type: "text", text: "partial" }], stopReason: "aborted" } } as any]);
+      assert.equal((evidence as any).aborted, true);
+      const running: any = { id: "empty", name: "worker", task: "", surface: "fake", startTime: 123, sessionFile: join(dir, "session"), interactive: false };
+      let message: any;
+      const result: any = { name: "worker", task: "", summary: "partial", output: "partial", outputKind: "assistant", exitCode: 0, reportedExitCode: 0, elapsed: 1, assistantAborted: true };
+      const p = publishAttemptResult(running, result, { resumed: false }, m => { message = m; });
+      assert.equal(readAttemptResult(p.resultRef, running).outcome, "cancelled");
+      assert.equal(message.details.attemptId, "empty");
+      assert.equal(message.details.taskDigest, createHash("sha256").update("").digest("hex"));
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+  function fixture() {
+    const dir = realpathSync(createTestDir());
+    const running: any = { id: "attempt-1", name: "worker", task: "private prompt", surface: "fake", startTime: 123, sessionFile: join(dir, "session.jsonl"), interactive: false };
+    const result: any = { name: running.name, task: running.task, summary: "answer", output: "answer", outputKind: "assistant", exitCode: 0, reportedExitCode: 0, elapsed: 1, sessionFile: running.sessionFile };
+    return { dir, running, result };
+  }
+
+  it("publishes bounded unicode output before one notification and validates deduplication", async () => {
+    const { publishAttemptResult, readAttemptResult } = await import("../pi-extension/subagents/results.ts");
+    const f = fixture();
+    try {
+      f.result.output = "🙂".repeat(10000); f.result.summary = f.result.output;
+      const sent: any[] = [];
+      const publish = () => publishAttemptResult(f.running, f.result, { resumed: false }, (message: any) => {
+        const envelope = readAttemptResult(message.details.resultRef, f.running);
+        assert.equal(readFileSync(envelope.output.path, "utf8"), f.result.output);
+        sent.push(message);
+      });
+      const first = publish(); const second = publish();
+      assert.equal(first.notified, true); assert.equal(second.notified, false); assert.equal(sent.length, 1);
+      assert.ok(Buffer.byteLength(sent[0].content) < 16384);
+      assert.ok(!JSON.stringify(sent[0].details).includes(f.result.output));
+      assert.ok(!readFileSync(first.resultRef, "utf8").includes(f.running.task));
+      assert.ok(Buffer.byteLength(readAttemptResult(first.resultRef, f.running).summary) <= 8192);
+      assert.throws(() => publishAttemptResult(f.running, { ...f.result, output: "changed" }, { resumed: false }, () => {}), /conflict/i);
+    } finally { rmSync(f.dir, { recursive: true, force: true }); }
+  });
+
+  it("retains honest overflow, failure, cancellation and missing evidence", async () => {
+    const { publishAttemptResult, readAttemptResult } = await import("../pi-extension/subagents/results.ts");
+    const f = fixture();
+    try {
+      for (const [n, result, outcome, state] of [
+        [1, { output: "x".repeat(16 * 1024 * 1024 + 1), outputKind: "assistant" }, "complete", "overflow"],
+        [2, { output: undefined, outputKind: "missing", summary: "no output" }, "unknown", "missing"],
+        [3, { error: "cancelled", output: undefined, outputKind: "missing" }, "cancelled", "missing"],
+        [4, { errorMessage: "secret provider error", output: "answer", outputKind: "assistant" }, "failed", "available"],
+      ] as any[]) {
+        const running = { ...f.running, id: `attempt-${n}` };
+        let message: any;
+        const p = publishAttemptResult(running, { ...f.result, ...result }, { resumed: true }, (m: any) => { message = m; });
+        const envelope = readAttemptResult(p.resultRef, running);
+        assert.equal(envelope.outcome, outcome); assert.equal(envelope.output.state, state);
+        assert.equal(envelope.verification, "unavailable");
+        assert.ok(!JSON.stringify(message).includes("secret provider error"));
+        assert.ok(!message.content.includes("<your follow-up>"));
+        if (state === "overflow") assert.equal(envelope.output.path, undefined);
+      }
+    } finally { rmSync(f.dir, { recursive: true, force: true }); }
+  });
+
+  it("does not retry a thrown notification or accept altered and partial artifacts", async () => {
+    const { publishAttemptResult, readAttemptResult } = await import("../pi-extension/subagents/results.ts");
+    const f = fixture();
+    try {
+      let calls = 0;
+      assert.throws(() => publishAttemptResult(f.running, f.result, { resumed: false }, () => { calls++; throw new Error("secret"); }), /notification/i);
+      const p = publishAttemptResult(f.running, f.result, { resumed: false }, () => { calls++; });
+      assert.equal(calls, 1); assert.equal(p.notified, false);
+      const envelope = readAttemptResult(p.resultRef, f.running);
+      assert.equal(envelope.outcome, "complete");
+      writeFileSync(envelope.output.path, "corrupt");
+      assert.throws(() => readAttemptResult(p.resultRef, f.running), /output|artifact/i);
+      assert.throws(() => publishAttemptResult(f.running, f.result, { resumed: false }, () => {}), /output|artifact/i);
+      const other = { ...f.running, id: "partial" };
+      let ref = "";
+      const otherResult = publishAttemptResult(other, f.result, { resumed: false }, (m: any) => { ref = m.details.resultRef; });
+      unlinkSync(otherResult.resultRef);
+      assert.throws(() => publishAttemptResult(other, f.result, { resumed: false }, () => {}), /partial|envelope/i);
+      assert.ok(ref);
+    } finally { rmSync(f.dir, { recursive: true, force: true }); }
+  });
+
+  it("shares initial and resumed publication without carrying forward a stale response", async () => {
+    const { publishWatchedResult, readAttemptResult } = await import("../pi-extension/subagents/results.ts");
+    const f = fixture();
+    try {
+      f.running.sessionFile = createSessionFile(f.dir, [SESSION_HEADER, USER_MSG, ASSISTANT_MSG]);
+      f.result.sessionFile = f.running.sessionFile;
+      const boundary = countSessionEntryLines(f.running.sessionFile);
+      const initial = publishWatchedResult(f.running, f.result, { resumed: false }, () => {});
+      assert.equal(readAttemptResult(initial.resultRef, f.running).output.state, "available");
+      const resumed = { ...f.running, id: "resumed" };
+      let message: any;
+      const p = publishWatchedResult(resumed, { ...f.result, output: "stale prior response" }, { resumed: true, entryCountBefore: boundary, sessionId: "sess-001" }, m => { message = m; });
+      const e = readAttemptResult(p.resultRef, resumed);
+      assert.equal(e.outcome, "unknown"); assert.equal(e.output.state, "missing");
+      assert.ok(!message.content.includes("stale prior response")); assert.equal(message.details.sessionId, "sess-001");
+      appendFileSync(f.running.sessionFile, JSON.stringify(ASSISTANT_MSG_2) + "\n");
+      const next = { ...f.running, id: "resumed-next" };
+      const q = publishWatchedResult(next, f.result, { resumed: true, entryCountBefore: boundary }, () => {});
+      const fresh = readAttemptResult(q.resultRef, next);
+      assert.equal(readFileSync(fresh.output.path!, "utf8"), "Updated plan with details.");
+      assert.notEqual(q.resultRef, initial.resultRef);
+      assert.throws(() => publishWatchedResult(next, f.result, { resumed: true, entryCountBefore: -1 }, () => {}), /boundary/);
+    } finally { rmSync(f.dir, { recursive: true, force: true }); }
+  });
+
+  it("distinguishes session provider-error fallback and watcher cancellation from output", async () => {
+    const { publishWatchedResult, readAttemptResult } = await import("../pi-extension/subagents/results.ts");
+    const f = fixture();
+    try {
+      const errorEntry = { type: "message", message: { role: "assistant", content: [], stopReason: "error", errorMessage: "secret token" } };
+      f.running.sessionFile = createSessionFile(f.dir, [SESSION_HEADER, ASSISTANT_MSG, errorEntry]);
+      f.result.sessionFile = f.running.sessionFile;
+      let message: any;
+      const p = publishWatchedResult(f.running, f.result, { resumed: true, entryCountBefore: 2 }, m => { message = m; });
+      const e = readAttemptResult(p.resultRef, f.running);
+      assert.equal(e.outcome, "failed"); assert.equal(e.output.state, "missing"); assert.ok(!message.content.includes("secret token"));
+      const cancelled = { ...f.running, id: "cancel" };
+      const c = publishWatchedResult(cancelled, { ...f.result, error: "cancelled", reportedExitCode: undefined }, { resumed: true, entryCountBefore: 1 }, () => {});
+      const ce = readAttemptResult(c.resultRef, cancelled);
+      assert.equal(ce.outcome, "cancelled"); assert.equal(ce.output.state, "missing"); assert.equal(ce.process.reportedExitCode, null); assert.equal(ce.process.osExit, "unavailable");
+    } finally { rmSync(f.dir, { recursive: true, force: true }); }
+  });
+
+  it("rejects conflicting identity, missing output, corrupt schema, and unsafe roots", async () => {
+    const { publishAttemptResult, readAttemptResult } = await import("../pi-extension/subagents/results.ts");
+    const f = fixture();
+    try {
+      const p = publishAttemptResult(f.running, f.result, { resumed: false }, () => {});
+      assert.throws(() => publishAttemptResult({ ...f.running, task: "different" }, { ...f.result, task: "different" }, { resumed: false }, () => {}), /partial|identity/i);
+      const e = readAttemptResult(p.resultRef, f.running);
+      unlinkSync(e.output.path!);
+      assert.throws(() => readAttemptResult(p.resultRef, f.running), /ENOENT|output/i);
+      writeFileSync(e.output.path!, "answer", { mode: 0o600 });
+      const parsed = JSON.parse(readFileSync(p.resultRef, "utf8")); parsed.version = 99;
+      writeFileSync(p.resultRef, JSON.stringify(parsed));
+      assert.throws(() => readAttemptResult(p.resultRef, f.running), /schema/i);
+      const g = fixture();
+      try {
+        symlinkSync(g.dir, `${g.running.sessionFile}.results`);
+        assert.throws(() => publishAttemptResult(g.running, g.result, { resumed: false }, () => {}), /symlink|artifact/i);
+      } finally { rmSync(g.dir, { recursive: true, force: true }); }
+      const h = fixture();
+      try {
+        mkdirSync(`${h.running.sessionFile}.results`, { mode: 0o700 });
+        assert.throws(() => publishAttemptResult(h.running, h.result, { resumed: false }, () => {}), /ENOENT/);
+      } finally { rmSync(h.dir, { recursive: true, force: true }); }
+    } finally { rmSync(f.dir, { recursive: true, force: true }); }
+  });
+
+  it("retains failed fsync and publication states without notifying or adopting them", async () => {
+    const { publishAttemptResult } = await import("../pi-extension/subagents/results.ts");
+    const originalWrite = fs.writeFileSync, originalSync = fs.fsyncSync, originalLink = fs.linkSync;
+    for (const faultAt of ["output-sync", "envelope-sync", "output-link", "envelope-link", "intent-sync"]) {
+      const f = fixture(); let calls = 0, injected = false; const labels = new Map<number, string>();
+      try {
+        fs.writeFileSync = ((fd: any, data: any, ...rest: any[]) => {
+          if (typeof fd === "number") { const text = Buffer.isBuffer(data) ? data.toString("utf8") : String(data); labels.set(fd, text === "answer" ? "output" : text.includes('"binding"') ? "envelope" : text.includes('"resultDigest"') ? "intent" : "other"); }
+          return (originalWrite as any)(fd, data, ...rest);
+        }) as typeof fs.writeFileSync;
+        fs.fsyncSync = ((fd: number) => { if (!injected && `${labels.get(fd)}-sync` === faultAt) { injected = true; throw Object.assign(new Error("injected fsync"), { code: "EIO" }); } return originalSync(fd); }) as typeof fs.fsyncSync;
+        fs.linkSync = ((a: any, b: any) => { if (!injected && ((String(b).endsWith("/output.txt") && faultAt === "output-link") || (String(b).endsWith("/result.json") && faultAt === "envelope-link"))) { injected = true; throw Object.assign(new Error("injected link"), { code: "EIO" }); } return originalLink(a, b); }) as typeof fs.linkSync;
+        syncBuiltinESMExports();
+        assert.throws(() => publishAttemptResult(f.running, f.result, { resumed: false }, () => calls++), /injected/);
+        assert.equal(injected, true); assert.equal(calls, 0);
+        fs.writeFileSync = originalWrite; fs.fsyncSync = originalSync; fs.linkSync = originalLink; syncBuiltinESMExports();
+        assert.throws(() => publishAttemptResult(f.running, f.result, { resumed: false }, () => calls++), /partial|intent/i);
+        assert.equal(calls, 0);
+      } finally { fs.writeFileSync = originalWrite; fs.fsyncSync = originalSync; fs.linkSync = originalLink; syncBuiltinESMExports(); rmSync(f.dir, { recursive: true, force: true }); }
+    }
+  });
+
+  it("does not resend if syncing an already-published intent fails", async () => {
+    const { publishAttemptResult, readAttemptResult } = await import("../pi-extension/subagents/results.ts");
+    const f = fixture(), originalUnlink = fs.unlinkSync, originalSync = fs.fsyncSync;
+    let armed = false, injected = false, calls = 0;
+    try {
+      fs.unlinkSync = ((path: any) => { const r = originalUnlink(path); if (String(path).includes(".pending-")) armed = true; return r; }) as typeof fs.unlinkSync;
+      let publishes = 0;
+      fs.fsyncSync = ((fd: number) => { if (armed) { armed = false; if (++publishes === 4) { injected = true; throw Object.assign(new Error("injected directory fsync"), { code: "EIO" }); } } return originalSync(fd); }) as typeof fs.fsyncSync;
+      syncBuiltinESMExports();
+      assert.throws(() => publishAttemptResult(f.running, f.result, { resumed: false }, () => calls++), /injected/);
+      assert.equal(injected, true); assert.equal(calls, 0);
+      fs.unlinkSync = originalUnlink; fs.fsyncSync = originalSync; syncBuiltinESMExports();
+      const p = publishAttemptResult(f.running, f.result, { resumed: false }, () => calls++);
+      assert.equal(p.notified, false); assert.equal(calls, 0); assert.equal(readAttemptResult(p.resultRef, f.running).outcome, "complete");
+    } finally { fs.unlinkSync = originalUnlink; fs.fsyncSync = originalSync; syncBuiltinESMExports(); rmSync(f.dir, { recursive: true, force: true }); }
+  });
+
+  it("rejects symlinks and insecure artifact permissions", async () => {
+    const { publishAttemptResult, readAttemptResult } = await import("../pi-extension/subagents/results.ts");
+    const f = fixture();
+    try {
+      const p = publishAttemptResult(f.running, f.result, { resumed: false }, () => {});
+      const envelope = readAttemptResult(p.resultRef, f.running);
+      chmodSync(envelope.output.path, 0o644);
+      assert.throws(() => readAttemptResult(p.resultRef, f.running), /permission|mode/i);
+      chmodSync(envelope.output.path, 0o600);
+      unlinkSync(envelope.output.path); symlinkSync(f.running.sessionFile, envelope.output.path);
+      assert.throws(() => readAttemptResult(p.resultRef, f.running), /symlink|artifact|open/i);
+    } finally { rmSync(f.dir, { recursive: true, force: true }); }
+  });
+});
 
 describe("correlated native questions", () => {
   it("retains old incarnations, rejects older receiver capability and malformed notification", async () => {

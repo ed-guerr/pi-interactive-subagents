@@ -1,5 +1,7 @@
-import { existsSync, readFileSync, unlinkSync } from "node:fs";
-import { findLastAssistantMessage, getNewEntries, getSessionId, summarizeSessionStats, type SessionStats } from "./session.ts";
+import { existsSync, readFileSync, unlinkSync, constants, openSync, closeSync, readSync, writeSync, fstatSync, fsyncSync, linkSync, realpathSync, lstatSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { basename, dirname, isAbsolute, join } from "node:path";
+import { findLastAssistantMessage, getNewEntries, getSessionId, summarizeSessionStats, type SessionEntry, type SessionStats } from "./session.ts";
 import type { ExitProbe, PollOptions, PollResult } from "./mux.ts";
 import type { SubagentStatusState } from "./status.ts";
 import type { SubagentActivityState } from "./activity.ts";
@@ -8,17 +10,100 @@ export interface SubagentResult {
   name: string;
   task: string;
   summary: string;
+  /** Actual response/capture, never a generated fallback or provider error. */
+  output?: string;
+  outputKind?: "assistant" | "cli-capture" | "missing";
   sessionFile?: string;
   /** Canonical session header id, used for follow-ups via subagent_message. */
   sessionId?: string;
   claudeSessionId?: string;
   exitCode: number;
+  /** Only set when PollResult reported a code; it is not OS-exit proof. */
+  reportedExitCode?: number;
+  providerErrorFromSession?: boolean;
+  assistantAborted?: boolean;
+  transcript?: CliTranscript;
   elapsed: number;
   error?: string;
   /** Provider/agent error message when auto-retry exhausted (overload, rate limit, etc.). */
   errorMessage?: string;
   /** Aggregate usage/model/tool stats parsed from the completed session file. */
   stats?: SessionStats;
+}
+
+/** Follow the existing last-assistant extraction order, but do not classify
+ * its generated provider-error fallback as assistant output. */
+export function extractAssistantEvidence(entries: SessionEntry[]): { output?: string; providerError: boolean; aborted?: boolean } {
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i] as any;
+    if (entry.type !== "message" || entry.message?.role !== "assistant") continue;
+    const text = entry.message.content.filter((block: any) => block.type === "text" && typeof block.text === "string" && block.text.trim() !== "").map((block: any) => block.text).join("\n");
+    const providerError = entry.message.stopReason === "error";
+    const aborted = entry.message.stopReason === "aborted";
+    if (text.trim()) return { output: text, providerError, ...(aborted ? { aborted: true } : {}) };
+    if (providerError || aborted) return { providerError, ...(aborted ? { aborted: true } : {}) };
+  }
+  return { providerError: false };
+}
+
+export type CliTranscript = { state: "available"; path: string; bytes: number; sha256: string } | { state: "missing" | "copy-failed"; path?: never };
+/** Canonical binding shared by transcript capture and result publication. */
+export function canonicalResultSessionPath(sessionFile: string): string {
+  if (typeof sessionFile !== "string" || !sessionFile || Buffer.byteLength(sessionFile) > 4096 || sessionFile.includes("\0") || !isAbsolute(sessionFile)) throw new Error("Invalid result session reference");
+  const path = join(realpathSync(dirname(sessionFile)), basename(sessionFile));
+  if (/[\x00-\x1f\x7f]/.test(path) || Buffer.byteLength(path) > 4096) throw new Error("Invalid result session reference");
+  try {
+    const st = lstatSync(path);
+    if (st.isSymbolicLink() || !st.isFile() || (typeof process.getuid === "function" && st.uid !== process.getuid())) throw new Error("Invalid result session reference");
+  } catch (e: any) { if (e?.code !== "ENOENT") throw e; }
+  return path;
+}
+/** Copy into an attempt-specific path without replacing uncertain earlier captures. */
+export function captureCliTranscript(sentinel: string, sessionFile: string, attemptId: string): CliTranscript {
+  // Reject unsupported nonblocking capture rather than risk waiting on a FIFO
+  // before fstat can validate either externally supplied file descriptor.
+  if (typeof constants.O_NONBLOCK !== "number" || constants.O_NONBLOCK === 0) return { state: "copy-failed" };
+  const readFlags = constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW || 0);
+  let source: string;
+  try {
+    const fd = openSync(sentinel + ".transcript", readFlags);
+    try {
+      const st = fstatSync(fd);
+      if (!st.isFile() || st.size > 4096) throw new Error("Invalid CLI capture pointer");
+      const buffer = Buffer.alloc(4097); let n = 0, count: number;
+      while (n < buffer.length && (count = readSync(fd, buffer, n, buffer.length - n, null)) > 0) n += count;
+      if (n > 4096 || n !== st.size) throw new Error("Invalid CLI capture pointer length");
+      source = new TextDecoder("utf-8", { fatal: true }).decode(buffer.subarray(0, n)).trim();
+    } finally { closeSync(fd); }
+  } catch (e: any) { return { state: e?.code === "ENOENT" ? "missing" : "copy-failed" }; }
+  if (!source || !isAbsolute(source)) return { state: "missing" };
+  try {
+    const canonical = canonicalResultSessionPath(sessionFile), dir = dirname(canonical);
+    const path = `${canonical}.cli-${createHash("sha256").update(attemptId).digest("hex")}.jsonl`;
+    const temp = join(dir, `.pending-${randomBytes(16).toString("hex")}`);
+    const input = openSync(source, readFlags);
+    try {
+      const before = fstatSync(input), limit = 16 * 1024 * 1024;
+      if (!before.isFile() || before.size > limit) throw new Error("Invalid CLI capture");
+      const output = openSync(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW || 0), 0o600);
+      let bytes = 0; const digest = createHash("sha256"), buffer = Buffer.alloc(64 * 1024);
+      try {
+        for (;;) {
+          const n = readSync(input, buffer, 0, buffer.length, null); if (!n) break;
+          bytes += n; if (bytes > limit) throw new Error("CLI capture exceeds limit");
+          digest.update(buffer.subarray(0, n));
+          let offset = 0; while (offset < n) { const written = writeSync(output, buffer, offset, n - offset); if (!written) throw new Error("Short CLI capture write"); offset += written; }
+        }
+        const after = fstatSync(input);
+        if (bytes !== before.size || after.size !== before.size || after.mtimeMs !== before.mtimeMs || after.ctimeMs !== before.ctimeMs) throw new Error("CLI capture changed");
+        fsyncSync(output);
+      } finally { closeSync(output); }
+      linkSync(temp, path);
+      const directory = openSync(dir, constants.O_RDONLY | (constants.O_DIRECTORY || 0) | (constants.O_NOFOLLOW || 0));
+      try { fsyncSync(directory); unlinkSync(temp); fsyncSync(directory); } finally { closeSync(directory); }
+      return { state: "available", path, bytes, sha256: digest.digest("hex") };
+    } finally { closeSync(input); }
+  } catch { return { state: "copy-failed" }; }
 }
 
 /** State for a launched (but not yet completed) subagent. */
@@ -31,6 +116,8 @@ export interface RunningSubagent {
   surface: string;
   startTime: number;
   sessionFile: string;
+  /** Number of seeded session entries present before initial dispatch. */
+  entryCountBefore?: number;
   launchScriptFile?: string;
   activityFile?: string;
   activity?: SubagentActivityState;
@@ -56,7 +143,7 @@ export interface WatcherDependencies {
   observeRunningSubagent(running: RunningSubagent): void;
   deliverPendingQuestion(running: RunningSubagent): void;
   readScreen(surface: string, lines: number): string;
-  copyClaudeSession(sentinelFile: string): string | null;
+  copyClaudeSession(sentinelFile: string, sessionFile: string, attemptId: string): CliTranscript;
   closeSurface(surface: string): void;
   remove(id: string): unknown;
   release(id: string): void;
@@ -102,6 +189,7 @@ export async function watchSubagent(
           .trimEnd();
       }
 
+      const output = summary || undefined;
       if (!summary) {
         summary = result.exitCode !== 0
           ? `Claude Code exited with code ${result.exitCode}`
@@ -109,24 +197,33 @@ export async function watchSubagent(
       }
 
       // Copy Claude session transcript
-      let sessionId: string | null = null;
+      let transcript: CliTranscript = { state: "missing" };
       if (running.sentinelFile) {
-        sessionId = deps.copyClaudeSession(running.sentinelFile);
-        try { unlinkSync(running.sentinelFile); } catch {}
-        try { unlinkSync(running.sentinelFile + ".transcript"); } catch {}
+        transcript = deps.copyClaudeSession(running.sentinelFile, sessionFile, running.id);
+        if (transcript.state === "available") {
+          try { unlinkSync(running.sentinelFile); } catch {}
+          try { unlinkSync(running.sentinelFile + ".transcript"); } catch {}
+        }
       }
 
       deps.closeSurface(surface);
       deps.remove(running.id);
       deps.release(running.id);
 
-      return { name, task, summary, exitCode: result.exitCode, elapsed, ...(sessionId ? { claudeSessionId: sessionId } : {}) };
+      return { name, task, summary, output, outputKind: output ? "cli-capture" : "missing", exitCode: result.exitCode, reportedExitCode: result.exitCode, elapsed, ...(result.errorMessage ? { errorMessage: result.errorMessage } : {}), transcript, ...(transcript.state === "available" ? { claudeSessionId: basename(transcript.path) } : {}) };
     }
 
     // Pi subagent result extraction
     let summary: string;
+    let output: string | undefined;
+    let providerErrorFromSession = false;
+    let assistantAborted = false;
     if (existsSync(sessionFile)) {
-      const allEntries = getNewEntries(sessionFile, 0);
+      const allEntries = getNewEntries(sessionFile, running.entryCountBefore ?? 0);
+      const evidence = extractAssistantEvidence(allEntries);
+      output = evidence.output;
+      providerErrorFromSession = evidence.providerError;
+      assistantAborted = evidence.aborted ?? false;
       summary =
         findLastAssistantMessage(allEntries) ??
         (result.errorMessage
@@ -153,11 +250,15 @@ export async function watchSubagent(
       name,
       task,
       summary,
+      output,
+      outputKind: output ? "assistant" : "missing",
+      ...(assistantAborted ? { assistantAborted: true } : {}),
       sessionFile,
       ...(subagentSessionId ? { sessionId: subagentSessionId } : {}),
       exitCode: result.exitCode,
+      reportedExitCode: result.exitCode,
       elapsed,
-      ...(result.errorMessage ? { errorMessage: result.errorMessage } : {}),
+      ...(result.errorMessage ? { errorMessage: result.errorMessage } : providerErrorFromSession ? { errorMessage: "Provider/agent error in session", providerErrorFromSession: true } : {}),
       ...(stats ? { stats } : {}),
     };
   } catch (err: any) {
@@ -167,11 +268,12 @@ export async function watchSubagent(
     deps.remove(running.id);
     deps.release(running.id);
 
-    if (signal.aborted) {
+    if (signal.aborted || deps.getModuleAbortSignal().aborted) {
       return {
         name,
         task,
         summary: "Subagent cancelled.",
+        outputKind: "missing",
         exitCode: 1,
         elapsed: Math.floor((Date.now() - startTime) / 1000),
         error: "cancelled",
@@ -182,6 +284,7 @@ export async function watchSubagent(
       name,
       task,
       summary: `Subagent error: ${err?.message ?? String(err)}`,
+      outputKind: "missing",
       exitCode: 1,
       elapsed: Math.floor((Date.now() - startTime) / 1000),
       error: err?.message ?? String(err),

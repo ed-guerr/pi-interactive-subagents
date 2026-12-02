@@ -2,7 +2,7 @@ import { dirname, join } from "node:path";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { shellEscape } from "./mux.ts";
 import { buildSubagentToolAllowlist, applySandboxToParts as applyLaunchSandboxToParts, buildPiPromptArgs, buildSubagentEnvParts, statusAllowedByLoadout } from "./launch-policy.ts";
-import { seedSubagentSessionFile, writeSubagentLoadout, type SubagentLoadout } from "./session.ts";
+import { countSessionEntryLines, seedSubagentSessionFile, writeSubagentLoadout, type SubagentLoadout } from "./session.ts";
 import { getSubagentActivityFile } from "./activity.ts";
 import { createStatusState } from "./status.ts";
 import type { RunningSubagent } from "./runtime.ts";
@@ -150,6 +150,20 @@ export async function launchSubagent(
   ].join("-");
   const subagentSessionFile = join(sessionDir, `${timestamp}_${uuid}.jsonl`);
 
+  const launchBehavior = resolveLaunchBehavior(params, agentDefs);
+
+  if (launchBehavior.seededSessionMode) {
+    seedSubagentSessionFile({
+      mode: launchBehavior.seededSessionMode,
+      parentSessionFile: sessionFile,
+      childSessionFile: subagentSessionFile,
+      childCwd: targetCwdForSession,
+    });
+  }
+
+  // Establish the strict boundary before allocating or dispatching a surface.
+  const entryCountBefore = launchBehavior.seededSessionMode ? countSessionEntryLines(subagentSessionFile) : 0;
+
   // Use pre-created surface (parallel mode) or create a new one.
   //
   // tmux / pre-created surfaces: split a shell pane, then type the command
@@ -169,17 +183,6 @@ export async function launchSubagent(
     if (!surfacePreCreated) {
       await deps.waitForShell();
     }
-  }
-
-  const launchBehavior = resolveLaunchBehavior(params, agentDefs);
-
-  if (launchBehavior.seededSessionMode) {
-    seedSubagentSessionFile({
-      mode: launchBehavior.seededSessionMode,
-      parentSessionFile: sessionFile,
-      childSessionFile: subagentSessionFile,
-      childCwd: targetCwdForSession,
-    });
   }
 
   const activityFile = getSubagentActivityFile(artifactDir, id);
@@ -428,6 +431,7 @@ export async function launchSubagent(
     sessionFile: subagentSessionFile,
     launchScriptFile,
     activityFile,
+    entryCountBefore,
     interactive: effectiveInteractive,
     onePhase,
     statusState: createStatusState({

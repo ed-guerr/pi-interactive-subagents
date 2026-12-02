@@ -1,5 +1,6 @@
 /** Test-only scenario building blocks. No backend operations occur on import. */
 import { lstatSync, readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { ProbeLaunchGate, readProbe, type PreparedProbe, type ProbeIdentity } from "./probe.ts";
 import { assertCompletion, assertQuestion, assertRestrictedResume, assertActiveTools } from "./scenarios.ts";
@@ -85,7 +86,7 @@ export async function finishStarted(host: Host, gate: ProbeLaunchGate, probe: Pr
   const deadline = deadlineFor(timeout);
   try {
     const initial = await waitForSession(attempt.identity.sessionPath, remaining(deadline));
-    const result = await host.mailbox.waitFor({ customType: "subagent_result", name: attempt.identity.name, sessionId: initial[0].id, task: attempt.task }, remaining(deadline));
+    const result = await host.mailbox.waitFor({ customType: "subagent_result", name: attempt.identity.name, sessionId: initial[0].id, attemptId: attempt.identity.attemptId, taskDigest: createHash("sha256").update(attempt.task).digest("hex") }, remaining(deadline));
     const root = await waitProbe(probe, attempt.identity, deadline);
     const entries = await waitForSession(attempt.identity.sessionPath, remaining(deadline));
     if (host.fault()) throw new Error("Host capture fault; outcome uncertain");

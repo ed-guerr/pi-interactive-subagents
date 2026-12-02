@@ -5142,8 +5142,8 @@ describe("tool registration", () => {
     const props = messageTool.parameters.properties;
     assert.deepEqual(
       Object.keys(props).sort(),
-      ["message", "name"],
-      "only name/message should remain (sessionId dropped)",
+      ["delivery", "message", "name"],
+      "delivery is optional; sessionId remains absent",
     );
     assert.equal(props.message.type, "string");
     assert.equal(props.name.type, "string");
@@ -6242,5 +6242,345 @@ describe("watchSubagent characterization", () => {
     const result = await run(f);
     assert.equal(result.error, "close failed");
     assert.deepEqual(f.events, ["shell", "activity", "question", "close", "close", "remove", "release"]);
+  });
+});
+
+
+describe("native messaging production protocol", () => {
+  for (const order of ["evidence-first", "unclaimed-first"]) for (const evidence of ["claim", "receipt"]) for (const variant of ["identical", "conflicting"]) {
+    it(`fails closed on orphan ${evidence} before dispatch, ${order}, ${variant} duplicate`, async () => {
+      const { startNativeReceiver, sendNativeMessage } = await import("../pi-extension/subagents/native-messaging.ts");
+      const dir = realpathSync(createTestDir()), sessionFile = join(dir, "child.jsonl"), sent: string[] = [];
+      const receiver = startNativeReceiver({ sessionFile, attempt: "a", send(text: string) { sent.push(text); }, onError() {}, intervalMs: 10000 });
+      const abort = new AbortController(); let pending: Promise<void> | undefined;
+      try {
+        pending = assert.rejects(sendNativeMessage({ sessionFile, attempt: "a", message: "original", signal: abort.signal }), /uncertain/);
+        const root = `${sessionFile}.native-messaging`, manifest = JSON.parse(readFileSync(join(root, "current.json"), "utf8")), store = join(root, manifest.incarnation);
+        const envelope = JSON.parse(readFileSync(join(store, "0", "envelope.json"), "utf8"));
+        const orphan = order === "evidence-first" ? "0" : "1", unclaimed = order === "evidence-first" ? "1" : "0";
+        if (orphan === "0") renameSync(join(store, "0"), join(store, "1"));
+        mkdirSync(join(store, orphan), { mode: 0o700 });
+        const record = { ...envelope, message: variant === "identical" ? envelope.message : "different", ...(evidence === "claim" ? { state: "dispatching" } : { status: "runtime-observed" }) };
+        writeFileSync(join(store, orphan, `${evidence}.json`), JSON.stringify(record), { mode: 0o600 });
+        await assert.rejects(receiver.scan(), /malformed or mismatched native (claim|receipt)/i);
+        assert.equal(sent.length, 0);
+        assert.equal(existsSync(join(store, unclaimed, "receipt.json")), false);
+        assert.equal(existsSync(join(store, `id-${envelope.id}.json`)), false);
+        assert.deepEqual(JSON.parse(readFileSync(join(store, orphan, `${evidence}.json`), "utf8")), record);
+      } finally { abort.abort(); await pending; receiver.stop(); rmSync(dir, { recursive: true, force: true }); }
+    });
+  }
+  it("waits for a genuinely empty unpublished slot", async () => {
+    const { startNativeReceiver } = await import("../pi-extension/subagents/native-messaging.ts");
+    const dir = realpathSync(createTestDir()), sessionFile = join(dir, "child.jsonl"), sent: string[] = [];
+    const receiver = startNativeReceiver({ sessionFile, attempt: "a", send(text: string) { sent.push(text); }, onError() {}, intervalMs: 10000 });
+    try {
+      const root = `${sessionFile}.native-messaging`, manifest = JSON.parse(readFileSync(join(root, "current.json"), "utf8"));
+      mkdirSync(join(root, manifest.incarnation, "0"), { mode: 0o700 });
+      await receiver.scan(); assert.deepEqual(sent, []);
+    } finally { receiver.stop(); rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("fails closed on a receipt without its slot claim", async () => {
+    const { startNativeReceiver, sendNativeMessage } = await import("../pi-extension/subagents/native-messaging.ts");
+    const dir = realpathSync(createTestDir()), sessionFile = join(dir, "child.jsonl"), sent: string[] = [];
+    const receiver = startNativeReceiver({ sessionFile, attempt: "a", send(text: string) { sent.push(text); }, onError() {}, intervalMs: 10000 });
+    const abort = new AbortController(); let pending: Promise<unknown> | undefined;
+    try {
+      pending = sendNativeMessage({ sessionFile, attempt: "a", message: "original", signal: abort.signal }).catch(() => undefined);
+      const root = `${sessionFile}.native-messaging`, manifest = JSON.parse(readFileSync(join(root, "current.json"), "utf8")), slot = join(root, manifest.incarnation, "0");
+      const envelope = JSON.parse(readFileSync(join(slot, "envelope.json"), "utf8"));
+      writeFileSync(join(slot, "receipt.json"), JSON.stringify({ ...envelope, status: "runtime-observed" }), { mode: 0o600 });
+      await assert.rejects(receiver.scan(), /malformed or mismatched native receipt/i);
+      assert.equal(sent.length, 0); assert.equal(existsSync(join(slot, "claim.json")), false);
+    } finally { abort.abort(); await pending; receiver.stop(); rmSync(dir, { recursive: true, force: true }); }
+  });
+  for (const order of ["claimed-first", "unclaimed-first"]) for (const variant of ["identical", "conflicting"]) for (const intentState of ["missing", "mismatched", "malformed"]) {
+    it(`fails closed before dispatch for ${intentState} claimed intent, ${order}, ${variant} duplicate`, async () => {
+      const { startNativeReceiver, sendNativeMessage } = await import("../pi-extension/subagents/native-messaging.ts");
+      const dir = realpathSync(createTestDir()), sessionFile = join(dir, "child.jsonl"), sent: string[] = [];
+      const receiver = startNativeReceiver({ sessionFile, attempt: "a", send(text: string) { sent.push(text); }, onError() {}, intervalMs: 10000 });
+      const abort = new AbortController(); let pending: Promise<void> | undefined;
+      try {
+        pending = assert.rejects(sendNativeMessage({ sessionFile, attempt: "a", message: "original", signal: abort.signal }), /uncertain/);
+        await receiver.scan();
+        assert.equal(sent.length, 1);
+        const root = `${sessionFile}.native-messaging`, manifest = JSON.parse(readFileSync(join(root, "current.json"), "utf8")), store = join(root, manifest.incarnation);
+        const envelope = JSON.parse(readFileSync(join(store, "0", "envelope.json"), "utf8"));
+        const intent = join(store, `id-${envelope.id}.json`);
+        if (intentState === "missing") unlinkSync(intent);
+        else writeFileSync(intent, intentState === "malformed" ? "{" : JSON.stringify({ ...envelope, message: "wrong", state: "dispatching" }));
+        const claimed = order === "claimed-first" ? "0" : "1", duplicate = order === "claimed-first" ? "1" : "0";
+        if (claimed === "1") renameSync(join(store, "0"), join(store, "1"));
+        mkdirSync(join(store, duplicate), { mode: 0o700 });
+        writeFileSync(join(store, duplicate, "envelope.json"), JSON.stringify({ ...envelope, message: variant === "identical" ? envelope.message : "different" }), { mode: 0o600 });
+        await assert.rejects(receiver.scan(), /ENOENT|conflicting native message identity|malformed native messaging JSON/i);
+        assert.equal(sent.length, 1, "partial claimed state must not dispatch again");
+        assert.equal(existsSync(join(store, duplicate, "receipt.json")), false);
+        assert.equal(existsSync(join(store, claimed, "receipt.json")), false);
+        assert.ok(existsSync(join(store, claimed, "claim.json")), "claim evidence remains");
+        if (intentState === "missing") assert.equal(existsSync(intent), false, "intent must not be reconstructed");
+      } finally { abort.abort(); await pending; receiver.stop(); rmSync(dir, { recursive: true, force: true }); }
+    });
+  }
+  it("does not dispatch duplicate message identities across slots", async () => {
+    const { startNativeReceiver, sendNativeMessage } = await import("../pi-extension/subagents/native-messaging.ts");
+    const dir = realpathSync(createTestDir()), sessionFile = join(dir, "child.jsonl");
+    const sent: string[] = [];
+    const receiver = startNativeReceiver({ sessionFile, attempt: "a", send(text: string) { sent.push(text); }, onError() {}, intervalMs: 10000 });
+    const abort = new AbortController();
+    let settled: Promise<unknown> | undefined;
+    try {
+      const pending = sendNativeMessage({ sessionFile, attempt: "a", message: "hello", signal: abort.signal, timeoutMs: 500 });
+      settled = pending.catch(() => undefined);
+      const root = `${sessionFile}.native-messaging`;
+      const manifest = JSON.parse(readFileSync(join(root, "current.json"), "utf8"));
+      const store = join(root, manifest.incarnation);
+      mkdirSync(join(store, "1"), { mode: 0o700 });
+      writeFileSync(join(store, "1", "envelope.json"), readFileSync(join(store, "0", "envelope.json")), { mode: 0o600 });
+      await receiver.scan();
+      assert.equal(sent.length, 1, "identical message identity must dispatch at most once");
+      await receiver.observe({ role: "user", content: [{ type: "text", text: sent[0] }] });
+      const receipt = JSON.parse(readFileSync(join(store, "0", "receipt.json"), "utf8"));
+      assert.equal(receipt.status, "runtime-observed");
+      assert.equal(existsSync(join(store, "1", "receipt.json")), false);
+    } finally { abort.abort(); await settled; receiver.stop(); rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("fails closed on a conflicting duplicate identity", async () => {
+    const { startNativeReceiver, sendNativeMessage } = await import("../pi-extension/subagents/native-messaging.ts");
+    const dir = realpathSync(createTestDir()), sessionFile = join(dir, "child.jsonl"), sent: string[] = [];
+    const receiver = startNativeReceiver({ sessionFile, attempt: "a", send(text: string) { sent.push(text); }, onError() {}, intervalMs: 10000 });
+    const abort = new AbortController(); let pending: Promise<void> | undefined;
+    try {
+      pending = assert.rejects(sendNativeMessage({ sessionFile, attempt: "a", message: "original", signal: abort.signal }), /uncertain/);
+      await receiver.scan();
+      const root = `${sessionFile}.native-messaging`, manifest = JSON.parse(readFileSync(join(root, "current.json"), "utf8")), store = join(root, manifest.incarnation);
+      const envelope = JSON.parse(readFileSync(join(store, "0", "envelope.json"), "utf8")); envelope.message = "different";
+      mkdirSync(join(store, "1"), { mode: 0o700 }); writeFileSync(join(store, "1", "envelope.json"), JSON.stringify(envelope), { mode: 0o600 });
+      await assert.rejects(receiver.scan(), /conflicting native message identity/i);
+      assert.equal(sent.length, 1); assert.equal(existsSync(join(store, "1", "receipt.json")), false);
+    } finally { abort.abort(); await pending; receiver.stop(); rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("rejects oversized encoded records without poisoning the receiver", async () => {
+    const { startNativeReceiver, sendNativeMessage } = await import("../pi-extension/subagents/native-messaging.ts");
+    const dir = realpathSync(createTestDir()), sessionFile = join(dir, "child.jsonl"); let sent = "";
+    const receiver = startNativeReceiver({ sessionFile, attempt: "a", send(text: string) { sent = text; }, onError() {}, intervalMs: 10000 });
+    try {
+      await assert.rejects(sendNativeMessage({ sessionFile, attempt: "a", message: "\0".repeat(7000), timeoutMs: 30 }), /encoded|record.*size/i);
+      const pending = sendNativeMessage({ sessionFile, attempt: "a", message: "é\n\0ok", timeoutMs: 500 });
+      await receiver.scan();
+      await receiver.observe({ role: "user", content: [{ type: "text", text: sent }] });
+      assert.equal((await pending).status, "runtime-observed");
+    } finally { receiver.stop(); rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("syncs created directory entries before dispatch", async () => {
+    const { startNativeReceiver, sendNativeMessage } = await import("../pi-extension/subagents/native-messaging.ts");
+    const dir = realpathSync(createTestDir()), sessionFile = join(dir, "child.jsonl");
+    const original = fs.fsyncSync; const synced: string[] = []; let atSend: string[] = [];
+    const inode = (p: string) => { const s = statSync(p); return `${s.dev}:${s.ino}`; };
+    fs.fsyncSync = ((fd: number) => { const s = fstatSync(fd); synced.push(`${s.dev}:${s.ino}`); return original(fd); }) as typeof fs.fsyncSync;
+    syncBuiltinESMExports();
+    let receiver: ReturnType<typeof startNativeReceiver> | undefined; const abort = new AbortController();
+    try {
+      receiver = startNativeReceiver({ sessionFile, attempt: "a", send() { atSend = [...synced]; }, onError() {}, intervalMs: 10000 });
+      const pending = assert.rejects(sendNativeMessage({ sessionFile, attempt: "a", message: "x", signal: abort.signal }), /uncertain/);
+      await receiver.scan(); abort.abort(); await pending;
+      const root = `${sessionFile}.native-messaging`, manifest = JSON.parse(readFileSync(join(root, "current.json"), "utf8"));
+      const store = join(root, manifest.incarnation), slot = join(store, "0");
+      const parent = atSend.indexOf(inode(dir)), rootSync = atSend.indexOf(inode(root)), storeSync = atSend.indexOf(inode(store)), slotSync = atSend.indexOf(inode(slot));
+      assert.ok(parent >= 0 && rootSync > parent && storeSync > rootSync && slotSync > storeSync, `directory sync ordering ${parent},${rootSync},${storeSync},${slotSync}`);
+    } finally { abort.abort(); receiver?.stop(); fs.fsyncSync = original; syncBuiltinESMExports(); rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("observes only the exact user payload; void send is not acceptance", async () => {
+    const { startNativeReceiver, sendNativeMessage } = await import("../pi-extension/subagents/native-messaging.ts");
+    const dir = realpathSync(createTestDir()), sessionFile = join(dir, "child.jsonl");
+    const sent: string[] = [];
+    const receiver = startNativeReceiver({ sessionFile, attempt: "attempt1", send: (text: string) => { sent.push(text); }, onError: (e: Error) => { throw e; }, intervalMs: 10000 });
+    try {
+      const pending = sendNativeMessage({ sessionFile, attempt: "attempt1", message: "line one\nline two", timeoutMs: 500 });
+      await receiver.scan();
+      assert.equal(sent.length, 1);
+      await receiver.observe({ role: "user", content: [{ type: "text", text: sent[0] + "wrong" }] });
+      await receiver.scan();
+      assert.equal(sent.length, 1, "claimed message must not redispatch");
+      await receiver.observe({ role: "user", content: [{ type: "text", text: sent[0] }] });
+      const result = await pending;
+      assert.equal(result.status, "runtime-observed");
+      assert.match(sent[0], /line one\nline two/);
+    } finally { receiver.stop(); rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("reports unobserved void dispatch as uncertain and rejects the wrong attempt", async () => {
+    const { startNativeReceiver, sendNativeMessage } = await import("../pi-extension/subagents/native-messaging.ts");
+    const dir = realpathSync(createTestDir()), sessionFile = join(dir, "child.jsonl");
+    const receiver = startNativeReceiver({ sessionFile, attempt: "attempt1", send() {}, onError() {}, intervalMs: 10000 });
+    try {
+      await assert.rejects(sendNativeMessage({ sessionFile, attempt: "wrong", message: "hello", timeoutMs: 30 }), /identity/i);
+      const pending = sendNativeMessage({ sessionFile, attempt: "attempt1", message: "hello", timeoutMs: 30 });
+      await receiver.scan();
+      await assert.rejects(pending, /uncertain/i);
+    } finally { receiver.stop(); rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
+
+describe("native messaging registered routing", () => {
+  it("keeps a question pending across delayed native input propagation", async () => {
+    const { sendNativeMessage } = await import("../pi-extension/subagents/native-messaging.ts");
+    const dir = realpathSync(createTestDir()), sessionFile = join(dir, "child.jsonl");
+    const saved = [process.env.PI_SUBAGENT_SESSION, process.env.PI_SUBAGENT_ID, process.env.PI_SUBAGENT_AUTO_EXIT];
+    process.env.PI_SUBAGENT_SESSION = sessionFile; process.env.PI_SUBAGENT_ID = "a"; process.env.PI_SUBAGENT_AUTO_EXIT = "1";
+    const handlers = new Map<string, Function[]>(), tools: any[] = []; let shutdown = 0;
+    let release!: () => void, entered!: () => void;
+    const gate = new Promise<void>(r => { release = r; }), reached = new Promise<void>(r => { entered = r; });
+    const emit = async (name: string, event: any, ctx: any) => { for (const fn of handlers.get(name) ?? []) await fn(event, ctx); };
+    const ctx = { sessionManager: { getSessionFile: () => sessionFile }, ui: { setWidget() {} }, shutdown() { shutdown++; } };
+    const child = { on(name: string, fn: Function) { handlers.set(name, [...(handlers.get(name) ?? []), fn]); }, registerTool(tool: any) { tools.push(tool); }, registerShortcut() {}, getAllTools() { return []; }, sendUserMessage(text: string) { void emit("input", { source: "extension", text }, ctx); } } as any;
+    child.on("input", async () => { entered(); await gate; });
+    let abort = new AbortController(); let pending: Promise<void> | undefined;
+    try {
+      subagentDoneExtension(child); await emit("session_start", {}, ctx);
+      pending = assert.rejects(sendNativeMessage({ sessionFile, attempt: "a", message: "guidance", signal: abort.signal, timeoutMs: 1000 }), /uncertain/);
+      await Promise.race([reached, new Promise<never>((_, reject) => setTimeout(() => reject(new Error("native input not reached")), 500))]);
+      await tools.find(t => t.name === "ask_question").execute("q", { question: "Which?" });
+      release(); await new Promise<void>(r => setImmediate(r));
+      await emit("agent_start", {}, ctx);
+      await emit("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] }, ctx);
+      assert.equal(shutdown, 0, "native guidance must not resolve the pending question");
+      await emit("input", { source: "interactive", text: "answer" }, ctx);
+      await emit("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] }, ctx);
+      assert.equal(shutdown, 1, "human reply still resolves the question");
+    } finally {
+      release(); abort.abort(); await pending; await emit("session_shutdown", {}, ctx);
+      restoreEnvVar("PI_SUBAGENT_SESSION", saved[0]); restoreEnvVar("PI_SUBAGENT_ID", saved[1]); restoreEnvVar("PI_SUBAGENT_AUTO_EXIT", saved[2]); rmSync(dir, { recursive: true, force: true });
+    }
+  });
+  it("reports safe nested native validation causes", async () => {
+    const { sendNativeMessage } = await import("../pi-extension/subagents/native-messaging.ts");
+    const dir = realpathSync(createTestDir()), sessionFile = join(dir, "child.jsonl");
+    const saved = [process.env.PI_SUBAGENT_SESSION, process.env.PI_SUBAGENT_ID]; process.env.PI_SUBAGENT_SESSION = sessionFile; process.env.PI_SUBAGENT_ID = "a";
+    const handlers = new Map<string, Function[]>(), errors: string[] = []; const old = console.error;
+    let reported!: () => void; const errorSeen = new Promise<void>(r => { reported = r; });
+    const ctx = { sessionManager: { getSessionFile: () => sessionFile }, ui: { setWidget() {} } };
+    const child = { on(name: string, fn: Function) { handlers.set(name, [...(handlers.get(name) ?? []), fn]); }, registerTool() {}, registerShortcut() {}, getAllTools() { return []; }, sendUserMessage() { throw new Error("secret prompt credential"); } } as any;
+    const emit = async (name: string, event: any) => { for (const fn of handlers.get(name) ?? []) await fn(event, ctx); };
+    console.error = (...args: any[]) => { errors.push(args.join(" ")); reported(); };
+    try {
+      subagentDoneExtension(child); await emit("session_start", {});
+      const root = `${sessionFile}.native-messaging`, manifest = JSON.parse(readFileSync(join(root, "current.json"), "utf8"));
+      const store = join(root, manifest.incarnation);
+      mkdirSync(join(store, "0"), { mode: 0o700 }); writeFileSync(join(store, "0", "envelope.json"), "{", { mode: 0o600 });
+      await Promise.race([errorSeen, new Promise<never>((_, reject) => setTimeout(() => reject(new Error("native error not reported")), 1000))]);
+      assert.match(errors.join("\n"), /Malformed native messaging JSON record/);
+      assert.match(errors.join("\n"), /inspect/i);
+    } finally { await emit("session_shutdown", {}); console.error = old; restoreEnvVar("PI_SUBAGENT_SESSION", saved[0]); restoreEnvVar("PI_SUBAGENT_ID", saved[1]); rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("redacts SDK exception text from child diagnostics", async () => {
+    const { sendNativeMessage } = await import("../pi-extension/subagents/native-messaging.ts");
+    const dir = realpathSync(createTestDir()), sessionFile = join(dir, "child.jsonl"), saved = [process.env.PI_SUBAGENT_SESSION, process.env.PI_SUBAGENT_ID];
+    process.env.PI_SUBAGENT_SESSION = sessionFile; process.env.PI_SUBAGENT_ID = "a";
+    const handlers = new Map<string, Function[]>(), errors: string[] = []; const old = console.error;
+    const ctx = { sessionManager: { getSessionFile: () => sessionFile }, ui: { setWidget() {} } };
+    const child = { on(name: string, fn: Function) { handlers.set(name, [...(handlers.get(name) ?? []), fn]); }, registerTool() {}, registerShortcut() {}, getAllTools() { return []; }, sendUserMessage() { throw new Error("secret prompt credential"); } } as any;
+    const emit = async (name: string, event: any) => { for (const fn of handlers.get(name) ?? []) await fn(event, ctx); };
+    console.error = (...args: any[]) => { errors.push(args.join(" ")); };
+    try {
+      subagentDoneExtension(child); await emit("session_start", {});
+      await assert.rejects(sendNativeMessage({ sessionFile, attempt: "a", message: "sensitive input", timeoutMs: 1000 }), /SDK dispatch failed/);
+      assert.match(errors.join("\n"), /Native SDK invocation failed/);
+      assert.doesNotMatch(errors.join("\n"), /secret|credential|sensitive input/);
+    } finally { await emit("session_shutdown", {}); console.error = old; restoreEnvVar("PI_SUBAGENT_SESSION", saved[0]); restoreEnvVar("PI_SUBAGENT_ID", saved[1]); rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("routes the registered parent tool through the registered child lifecycle", async () => {
+    const dir = realpathSync(createTestDir()), sessionFile = join(dir, "child.jsonl");
+    const savedSession = process.env.PI_SUBAGENT_SESSION, savedId = process.env.PI_SUBAGENT_ID;
+    process.env.PI_SUBAGENT_SESSION = sessionFile; process.env.PI_SUBAGENT_ID = "attempt1";
+    const handlers = new Map<string, Function[]>();
+    const emit = async (name: string, ...args: any[]) => { for (const fn of handlers.get(name) ?? []) await fn(...args); };
+    let sends = 0; const childTools: any[] = [];
+    const child = { on(name: string, fn: Function) { handlers.set(name, [...(handlers.get(name) ?? []), fn]); }, registerTool(tool: any) { childTools.push(tool); }, registerShortcut() {}, getAllTools() { return []; }, sendUserMessage(text: string, options: any) { sends++; assert.equal(options.deliverAs, "steer"); void emit("message_end", { message: { role: "user", content: [{ type: "text", text }] } }); } } as any;
+    const context = { sessionManager: { getSessionFile: () => sessionFile }, ui: { setWidget() {} } };
+    const map = (subagentsModule.__test__ as any).runningSubagents as Map<string, any>;
+    const parent = createMockExtensionApi();
+    try {
+      subagentDoneExtension(child); await emit("session_start", {}, context);
+      subagentsModule.default(parent.api);
+      map.set("attempt1", { id: "attempt1", name: "native-test", sessionFile });
+      const tool = parent.registeredTools.find((t: any) => t.name === "subagent_message");
+      const result = await tool.execute("id", { name: "native-test", message: "first\nsecond", delivery: "native" }, undefined, undefined, {});
+      assert.equal(result.details.status, "runtime-observed"); assert.equal(sends, 1);
+      await childTools.find((t) => t.name === "ask_question").execute("q", { question: "Which?" });
+      await assert.rejects(tool.execute("id", { name: "native-test", message: "guidance", delivery: "native" }, undefined, undefined, {}), /failed|uncertain/i);
+      assert.equal(sends, 1, "native guidance must not resolve a pending question");
+      map.delete("attempt1");
+      await assert.rejects(tool.execute("id", { name: "native-test", message: "x", delivery: "native" }, undefined, undefined, {}), /currently running/);
+      map.set("attempt1", { id: "attempt1", name: "native-test", sessionFile, cli: "claude" });
+      await assert.rejects(tool.execute("id", { name: "native-test", message: "x", delivery: "native" }, undefined, undefined, {}), /currently running/);
+      assert.equal(sends, 1);
+    } finally {
+      await emit("session_shutdown", {}); map.delete("attempt1");
+      restoreEnvVar("PI_SUBAGENT_SESSION", savedSession); restoreEnvVar("PI_SUBAGENT_ID", savedId);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+  it("retains old incarnation work without redispatch after restart and abort", async () => {
+    const { startNativeReceiver, sendNativeMessage } = await import("../pi-extension/subagents/native-messaging.ts");
+    const dir = realpathSync(createTestDir()), sessionFile = join(dir, "child.jsonl"); let calls = 0;
+    const first = startNativeReceiver({ sessionFile, attempt: "a", send() { calls++; }, onError() {}, intervalMs: 10000 });
+    let second: ReturnType<typeof startNativeReceiver> | undefined;
+    try {
+      const abort = new AbortController();
+      const pending = sendNativeMessage({ sessionFile, attempt: "a", message: "one", signal: abort.signal, timeoutMs: 500 });
+      await first.scan(); assert.equal(calls, 1); first.stop();
+      second = startNativeReceiver({ sessionFile, attempt: "a", send() { calls++; }, onError() {}, intervalMs: 10000 });
+      await second.scan(); assert.equal(calls, 1); abort.abort();
+      await assert.rejects(pending, /uncertain/);
+    } finally { first.stop(); second?.stop(); rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("rejects unsafe store permissions and malformed manifests", async () => {
+    const { startNativeReceiver, sendNativeMessage } = await import("../pi-extension/subagents/native-messaging.ts");
+    const dir = realpathSync(createTestDir()), sessionFile = join(dir, "child.jsonl");
+    const receiver = startNativeReceiver({ sessionFile, attempt: "a", send() {}, onError() {}, intervalMs: 10000 });
+    const root = `${sessionFile}.native-messaging`;
+    try {
+      chmodSync(root, 0o755); await assert.rejects(sendNativeMessage({ sessionFile, attempt: "a", message: "one" }), /Unsafe/);
+      chmodSync(root, 0o700); writeFileSync(join(root, "current.json"), "not json");
+      await assert.rejects(sendNativeMessage({ sessionFile, attempt: "a", message: "one" }), /JSON/);
+    } finally { receiver.stop(); rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
+
+describe("native messaging failure boundaries", () => {
+  it("refuses symlinks and explicit capacity exhaustion", async () => {
+    const { startNativeReceiver, sendNativeMessage } = await import("../pi-extension/subagents/native-messaging.ts");
+    const dir = realpathSync(createTestDir()), sessionFile = join(dir, "child.jsonl");
+    const receiver = startNativeReceiver({ sessionFile, attempt: "a", send() {}, onError() {}, intervalMs: 10000 });
+    const root = `${sessionFile}.native-messaging`;
+    try {
+      const manifest = JSON.parse(readFileSync(join(root, "current.json"), "utf8"));
+      const store = join(root, manifest.incarnation);
+      for (let i = 0; i < 128; i++) mkdirSync(join(store, String(i)), { mode: 0o700 });
+      await assert.rejects(sendNativeMessage({ sessionFile, attempt: "a", message: "x" }), /capacity/i);
+      rmSync(join(root, "current.json")); symlinkSync(join(dir, "elsewhere"), join(root, "current.json"));
+      await assert.rejects(sendNativeMessage({ sessionFile, attempt: "a", message: "x" }));
+      assert.throws(() => startNativeReceiver({ sessionFile, attempt: "a", send() {}, onError() {} }));
+    } finally { receiver.stop(); rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("leaves a claimed message uncertain on receipt persistence failure or shutdown", async () => {
+    const { startNativeReceiver, sendNativeMessage } = await import("../pi-extension/subagents/native-messaging.ts");
+    const dir = realpathSync(createTestDir()), sessionFile = join(dir, "child.jsonl"); let text = "";
+    const receiver = startNativeReceiver({ sessionFile, attempt: "a", send(value: string) { text = value; }, onError() {}, intervalMs: 10000 });
+    try {
+      const pending = sendNativeMessage({ sessionFile, attempt: "a", message: "x", timeoutMs: 60 });
+      await receiver.scan();
+      const root = `${sessionFile}.native-messaging`, manifest = JSON.parse(readFileSync(join(root, "current.json"), "utf8"));
+      const slot = join(root, manifest.incarnation, "0");
+      writeFileSync(join(slot, "receipt.json"), "invalid", { mode: 0o600 });
+      await assert.rejects(receiver.observe({ role: "user", content: [{ type: "text", text }] }));
+      await assert.rejects(pending, /receipt error.*uncertain/);
+      receiver.stop();
+      await receiver.observe({ role: "user", content: [{ type: "text", text }] });
+      assert.equal(readFileSync(join(slot, "receipt.json"), "utf8"), "invalid");
+      assert.ok(existsSync(join(slot, "claim.json")));
+    } finally { receiver.stop(); rmSync(dir, { recursive: true, force: true }); }
   });
 });

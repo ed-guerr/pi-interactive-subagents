@@ -110,6 +110,8 @@ export function parseDeniedTools(rawValue: string | undefined): string[] {
     .filter(Boolean);
 }
 
+import { NativeQuestionPendingError, startNativeReceiver } from "./native-messaging.ts";
+
 export default function (pi: ExtensionAPI) {
   let toolNames: string[] = [];
   let denied: string[] = [];
@@ -183,10 +185,35 @@ export default function (pi: ExtensionAPI) {
   // lands — on `input` (covers a reply steered into the current run) and on
   // `agent_start` (covers a reply that starts a fresh turn after parking).
   let awaitingAnswer = false;
+  let nativeReceiver: ReturnType<typeof startNativeReceiver> | undefined;
+  const nativeError = (error: Error) => {
+    // Only fixed internal diagnostics and a bounded set of OS codes are safe;
+    // SDK exception text can contain arbitrary user data or credentials.
+    const known = new Set(["Could not start native messaging receiver", "Native receiver scan failed; pending delivery is uncertain", "Native observation persistence failed; delivery is uncertain", "Native SDK invocation failed", "Invalid native messaging identity", "Unsafe native messaging session directory", "Unsafe native messaging session file", "Unsafe native messaging directory", "Unsafe native messaging record", "Malformed native messaging JSON record", "Malformed native receiver manifest", "Native receiver incarnation superseded", "Malformed or mismatched native envelope", "Malformed or mismatched native claim", "Conflicting native message identity", "Encoded native messaging record exceeds size limit"]);
+    const codes = new Set(["EACCES", "EPERM", "ENOENT", "EEXIST", "ENOSPC", "EIO", "EROFS", "EMFILE", "ENFILE", "ELOOP"]);
+    const details: string[] = []; let cause: unknown = error;
+    for (let depth = 0; cause instanceof Error && depth < 4; depth++) {
+      if (known.has(cause.message)) details.push(cause.message);
+      const code = (cause as NodeJS.ErrnoException).code;
+      if (typeof code === "string" && codes.has(code)) details.push(code);
+      cause = cause.cause;
+    }
+    console.error(`Native messaging receiver error: ${details.join(": ") || "unclassified error"}; inspect retained records before retrying`);
+  };
 
   // Show widget + status bar on session start
   pi.on("session_start", (_event, ctx) => {
     recorder.sessionStart();
+    const sessionFile = process.env.PI_SUBAGENT_SESSION;
+    const attempt = process.env.PI_SUBAGENT_ID;
+    if (sessionFile && attempt && ctx.sessionManager?.getSessionFile() === sessionFile) {
+      try {
+        nativeReceiver = startNativeReceiver({ sessionFile, attempt, onError: nativeError, send(text) {
+          if (awaitingAnswer) throw new NativeQuestionPendingError("Native guidance cannot answer a pending question; use the existing reply route");
+          pi.sendUserMessage(text, { deliverAs: "steer" });
+        } });
+      } catch (error) { nativeError(new Error("Could not start native messaging receiver", { cause: error })); }
+    }
     const tools = pi.getAllTools();
     toolNames = tools.map((t) => t.name).sort();
     denied = parseDeniedTools(deniedToolsValue);
@@ -194,8 +221,11 @@ export default function (pi: ExtensionAPI) {
     renderWidget(ctx, null);
   });
 
-  pi.on("input", () => {
+  pi.on("input", (event) => {
     recorder.input();
+    // Extension-generated guidance is not a human/terminal answer, including
+    // when an earlier input handler delayed it until after ask_question.
+    if (event?.source === "extension") return;
     // A submitted message is the orchestrator's (or a human's) reply — the
     // pending ask_question has been answered, however it was delivered. Clear
     // here, not only on agent_start, because a reply steered in *mid-run* is
@@ -217,9 +247,8 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("agent_start", () => {
     agentStarted = true;
-    // A new turn is starting — any pending ask_question has now been answered
-    // (or superseded), so let auto-exit resume normally when this turn ends.
-    awaitingAnswer = false;
+    // Only a qualifying input can resolve a question. agent_start carries no
+    // source and may belong to delayed extension guidance.
     recorder.agentStart();
   });
 
@@ -316,7 +345,14 @@ export default function (pi: ExtensionAPI) {
     recorder.toolExecutionEnd((event as any).toolCallId, (event as any).toolName);
   });
 
+  pi.on("message_end", async (event) => {
+    try { await nativeReceiver?.observe(event.message); }
+    catch (error) { nativeError(new Error("Native observation persistence failed; delivery is uncertain", { cause: error })); }
+  });
+
   pi.on("session_shutdown", (event) => {
+    nativeReceiver?.stop();
+    nativeReceiver = undefined;
     recorder.sessionShutdown((event as any).reason);
   });
 

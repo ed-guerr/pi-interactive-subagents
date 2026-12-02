@@ -1,6 +1,8 @@
 import type { ExtensionAPI, ExtensionContext } from "@mariozechner/pi-coding-agent";
 import { keyHint } from "@mariozechner/pi-coding-agent";
 import { Type, type Static } from "@sinclair/typebox";
+import { StringEnum } from "@mariozechner/pi-ai";
+import { sendNativeMessage } from "./native-messaging.ts";
 import { Box, Text, truncateToWidth, visibleWidth } from "@mariozechner/pi-tui";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1384,6 +1386,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           description:
             "The message to deliver: a follow-up instruction for a running subagent, or the next task for a resumed session.",
         }),
+        delivery: Type.Optional(StringEnum(["native", "terminal"] as const)),
       }),
 
       renderCall(args, theme) {
@@ -1432,6 +1435,17 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           return { content: [{ type: "text" as const, text: err }], details: { error: err } };
         }
 
+        if (params.delivery === "native") {
+          const running = Array.from(runningSubagents.values()).find((r) => r.name === requestedName);
+          if (!running || running.cli) throw new Error(`Native delivery requires a currently running native Pi child named "${requestedName}"; it will not resume or use a terminal.`);
+          try {
+            const receipt = await sendNativeMessage({ sessionFile: running.sessionFile, attempt: running.id, message: params.message, signal: _signal });
+            return { content: [{ type: "text" as const, text: `Native message ${receipt.id}: runtime-observed (not proof of understanding or transcript persistence).` }], details: { ...receipt, name: requestedName } };
+          } catch (cause) {
+            const reason = cause instanceof Error ? cause.message : "unknown error";
+            throw new Error(`Native delivery to "${requestedName}" failed or is uncertain: ${reason}. No terminal fallback or automatic retry.`, { cause });
+          }
+        }
         if (!isMuxAvailable()) {
           return muxUnavailableResult();
         }

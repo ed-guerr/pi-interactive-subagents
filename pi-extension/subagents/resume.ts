@@ -1,4 +1,6 @@
 import { dirname, join } from "node:path";
+import { randomBytes } from "node:crypto";
+import { assertUnmanagedResume, openDelegationTree, reserveResume, unwindDelegation } from "./delegation-limits.ts";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { shellEscape } from "./mux.ts";
 import { applySandboxToParts as applyLaunchSandboxToParts, buildSubagentEnvParts, statusAllowedByLoadout } from "./launch-policy.ts";
@@ -29,11 +31,19 @@ export type ResumeLaunchDependencies = Pick<LaunchDependencies, "backend" | "wai
 };
 
 export async function resumeSubagent(
-  { name, message, sessionFile: sessionPath, loadout, id, startTime }: ResumeLaunchRequest,
-  ctx: { sessionManager: { getSessionId(): string; getSessionDir(): string } },
+  { name, message, sessionFile: sessionPath, loadout: originalLoadout, id, startTime }: ResumeLaunchRequest,
+  ctx: { cwd?: string; sessionManager: { getSessionId(): string; getSessionDir(): string; getSessionFile?(): string | null } },
   deps: ResumeLaunchDependencies,
 ): Promise<{ running: RunningSubagent; entryCountBefore: number }> {
   const { autoExit, interactive } = resolveResumeLaunchBehavior();
+  const parentSession = ctx.sessionManager.getSessionFile?.();
+  if (!parentSession && process.env.PI_SUBAGENT_TREE_GRANT) throw new Error("Inherited delegation grant requires a persistent parent session");
+  const tree = parentSession ? await openDelegationTree({ cwd: ctx.cwd!, sessionFile: parentSession, inherited: process.env.PI_SUBAGENT_TREE_GRANT, legacyChild: process.env.PI_SUBAGENT === "1" }) : null;
+  const managed = tree ? await reserveResume(tree, sessionPath, randomBytes(16).toString("hex")) : undefined;
+  let phase: "preparing" | "backend-uncertain" = "preparing";
+  try {
+  if (!managed) assertUnmanagedResume(sessionPath, originalLoadout, ctx.cwd, !!parentSession || !ctx.sessionManager.getSessionFile);
+  const loadout: SubagentLoadout = managed ? managed.loadout : originalLoadout;
   // Record entry count before resuming so we can extract new messages.
   // Count lines cheaply (no per-line JSON.parse) so resuming a large
   // transcript doesn't block the UI.
@@ -46,6 +56,7 @@ export async function resumeSubagent(
   const resumeOnePhase = deps.backend.getMuxBackend() === "rex";
   let surface: string | undefined;
   if (!resumeOnePhase) {
+    phase = "backend-uncertain";
     surface = deps.backend.createSurface(name);
     await deps.waitForShell();
   }
@@ -99,6 +110,7 @@ export async function resumeSubagent(
     id,
     activityFile,
   });
+  if (managed) resumeEnvParts.push(`PI_SUBAGENT_TREE_GRANT=${shellEscape(managed.grant)}`);
   const resumeEnvPrefix = resumeEnvParts.join(" ") + " ";
 
   // Resume in the subagent's original cwd so its tools (safe_bash, edits)
@@ -123,6 +135,7 @@ export async function resumeSubagent(
     `# Surface: ${surface ?? "(rex block, assigned at spawn)"}`,
     ...(resumeMsgFile ? [`# Resume message file: ${resumeMsgFile}`] : []),
   ].join("\n");
+  phase = "backend-uncertain";
   if (resumeOnePhase) {
     surface = deps.backend.spawnSurfaceOnePhase(name, command, {
       scriptPath: launchScriptFile,
@@ -146,6 +159,7 @@ export async function resumeSubagent(
     sessionFile: sessionPath,
     launchScriptFile,
     activityFile,
+    delegationReservation: managed?.reservation,
     interactive,
     onePhase: resumeOnePhase,
     statusState: createStatusState({
@@ -155,4 +169,11 @@ export async function resumeSubagent(
   };
   deps.register(running);
   return { running, entryCountBefore };
+  } catch (cause) {
+    if (managed && phase === "preparing") {
+      try { await unwindDelegation(managed.reservation); }
+      catch (unwindError) { throw new AggregateError([cause, unwindError], `Resume preparation failed and reservation recovery is uncertain for ${sessionPath}; inspect retained tree and grant`); }
+    }
+    throw cause;
+  }
 }

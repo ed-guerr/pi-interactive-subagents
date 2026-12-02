@@ -1,4 +1,6 @@
 import { dirname, join } from "node:path";
+import { randomBytes } from "node:crypto";
+import { openDelegationTree, reserveDelegation, bindDelegation, unwindDelegation } from "./delegation-limits.ts";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { shellEscape } from "./mux.ts";
 import { buildSubagentToolAllowlist, applySandboxToParts as applyLaunchSandboxToParts, buildPiPromptArgs, buildSubagentEnvParts, statusAllowedByLoadout } from "./launch-policy.ts";
@@ -149,7 +151,14 @@ export async function launchSubagent(
     Math.random().toString(16).slice(2, 6),
   ].join("-");
   const subagentSessionFile = join(sessionDir, `${timestamp}_${uuid}.jsonl`);
+  const tree = await openDelegationTree({ cwd: ctx.cwd, sessionFile, inherited: process.env.PI_SUBAGENT_TREE_GRANT, legacyChild: process.env.PI_SUBAGENT === "1" });
+  if (tree && options?.surface) throw new Error("Managed delegation cannot use a pre-created surface");
+  if (tree && agentDefs?.cli === "claude") throw new Error("Managed delegation does not support external CLI runners");
+  if (tree) mkdirSync(sessionDir, { recursive: true });
+  const reservation = tree ? await reserveDelegation(tree, { childSession: subagentSessionFile, attempt: randomBytes(16).toString("hex"), depth: tree.depth + 1 }) : undefined;
 
+  let phase: "preparing" | "backend-uncertain" = "preparing";
+  try {
   const launchBehavior = resolveLaunchBehavior(params, agentDefs);
 
   if (launchBehavior.seededSessionMode) {
@@ -178,7 +187,7 @@ export async function launchSubagent(
   const surfacePreCreated = !!options?.surface;
   const onePhase = !surfacePreCreated && deps.backend.getMuxBackend() === "rex";
   let surface: string | undefined = options?.surface;
-  if (!onePhase) {
+  if (!onePhase && !reservation) {
     surface = surface ?? deps.backend.createSurface(params.name);
     if (!surfacePreCreated) {
       await deps.waitForShell();
@@ -334,7 +343,18 @@ export async function launchSubagent(
     cwd: effectiveCwd ?? null,
     agentDir: resolvedAgentDir,
   };
-  writeSubagentLoadout(subagentSessionFile, loadout);
+  let delegationGrant: string | undefined;
+  if (reservation) {
+    mkdirSync(sessionDir, { recursive: true });
+    delegationGrant = await bindDelegation(reservation, loadout);
+    if (!onePhase) {
+      phase = "backend-uncertain";
+      surface = deps.backend.createSurface(params.name);
+      await deps.waitForShell();
+    }
+  } else {
+    writeSubagentLoadout(subagentSessionFile, loadout);
+  }
 
   // Apply model, identity, and the default-deny tool/extension restriction via
   // the shared helper (same code path resume uses — they can't drift).
@@ -357,6 +377,7 @@ export async function launchSubagent(
     // new block itself — the child resolves its surface id at runtime.
     surface: onePhase ? '"$REX_BLOCK"' : shellEscape(surface!),
   });
+  if (delegationGrant) envParts.push(`PI_SUBAGENT_TREE_GRANT=${shellEscape(delegationGrant)}`);
   const envPrefix = envParts.join(" ") + " ";
 
   // Pass task and skill prompts to the sub-agent.
@@ -408,6 +429,7 @@ export async function launchSubagent(
     `# Session: ${subagentSessionFile}`,
     `# Surface: ${surface ?? "(rex block, assigned at spawn)"}`,
   ].join("\n");
+  phase = "backend-uncertain";
   if (onePhase) {
     surface = deps.backend.spawnSurfaceOnePhase(params.name, command, {
       scriptPath: launchScriptFile,
@@ -431,6 +453,7 @@ export async function launchSubagent(
     sessionFile: subagentSessionFile,
     launchScriptFile,
     activityFile,
+    delegationReservation: reservation,
     entryCountBefore,
     interactive: effectiveInteractive,
     onePhase,
@@ -442,4 +465,11 @@ export async function launchSubagent(
 
   deps.register(running);
   return running;
+  } catch (cause) {
+    if (reservation && phase === "preparing") {
+      try { await unwindDelegation(reservation); }
+      catch (unwindError) { throw new AggregateError([cause, unwindError], `Launch preparation failed and reservation recovery is uncertain for ${reservation.session}; inspect retained tree`); }
+    }
+    throw cause;
+  }
 }

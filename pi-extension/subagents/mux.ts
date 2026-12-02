@@ -24,7 +24,7 @@ import {
   readScreenAsync as tmuxReadScreenAsync,
   closeSurface as tmuxCloseSurface,
   shellEscape,
-  type PollResult,
+  type PollResult as BasePollResult,
 } from "./tmux.ts";
 import {
   isRexAvailable,
@@ -41,7 +41,9 @@ import {
 export type MuxBackend = "tmux" | "rex";
 
 export { shellEscape };
-export type { PollResult };
+// Only a numeric one-phase exit probe is evidence that the pane program exited.
+// Other existing completion signals retain their historical reason/exitCode.
+export type PollResult = BasePollResult & { completionEvidence?: "exit-probe" };
 
 function muxPreference(): MuxBackend | null {
   const pref = (process.env.PI_SUBAGENT_MUX ?? "").trim().toLowerCase();
@@ -245,6 +247,7 @@ export async function pollForExit(
   surface: string,
   signal: AbortSignal,
   options: PollOptions,
+  screenReader: (surface: string, lines: number) => Promise<string> = readScreenAsync,
 ): Promise<PollResult> {
   const start = Date.now();
 
@@ -278,7 +281,7 @@ export async function pollForExit(
     if (options.exitProbe) {
       const probed = options.exitProbe(surface);
       if (typeof probed === "number") {
-        return { reason: "sentinel", exitCode: probed };
+        return { reason: "sentinel", exitCode: probed, ...(Number.isSafeInteger(probed) ? { completionEvidence: "exit-probe" as const } : {}) };
       }
       if (probed === "running") {
         // Still running — the probe is authoritative for this tick.
@@ -292,7 +295,7 @@ export async function pollForExit(
 
     // Slow path: read terminal screen for sentinel (crash detection)
     try {
-      const screen = await readScreenAsync(surface, 5);
+      const screen = await screenReader(surface, 5);
       const match = screen.match(/__SUBAGENT_DONE_(\d+)__/);
       if (match) {
         return { reason: "sentinel", exitCode: parseInt(match[1], 10) };

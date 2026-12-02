@@ -2,6 +2,8 @@ import {
   appendFileSync,
   closeSync,
   copyFileSync,
+  constants,
+  fstatSync,
   existsSync,
   mkdirSync,
   openSync,
@@ -134,11 +136,19 @@ export function writeSubagentLoadout(sessionFile: string, loadout: SubagentLoado
 /** Read a subagent's loadout snapshot, or null if absent/unparseable. */
 export function readSubagentLoadout(sessionFile: string): SubagentLoadout | null {
   try {
-    const p = loadoutSidecarPath(sessionFile);
-    if (!existsSync(p)) return null;
-    const parsed = JSON.parse(readFileSync(p, "utf8"));
-    if (!parsed || typeof parsed !== "object") return null;
-    return parsed as SubagentLoadout;
+    if (!constants.O_NONBLOCK || !constants.O_NOFOLLOW) return null;
+    const fd = openSync(loadoutSidecarPath(sessionFile), constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+    try {
+      const before = fstatSync(fd);
+      if (!before.isFile() || before.size > 2 * 1024 * 1024 || (before.mode & 0o022) || (typeof process.getuid === "function" && before.uid !== process.getuid())) return null;
+      const data = Buffer.alloc(before.size + 1); let n = 0;
+      while (n < data.length) { const count = readSync(fd, data, n, data.length - n, null); if (!count) break; n += count; }
+      const after = fstatSync(fd);
+      if (n !== before.size || after.size !== before.size || after.mtimeMs !== before.mtimeMs || after.ctimeMs !== before.ctimeMs) return null;
+      const parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(data.subarray(0, n)));
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+      return parsed as SubagentLoadout;
+    } finally { closeSync(fd); }
   } catch {
     return null;
   }

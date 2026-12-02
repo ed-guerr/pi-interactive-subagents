@@ -29,6 +29,223 @@ import { prepareOwnedTmuxPlan, startOwnedTmuxContext } from "./integration/owned
 import { openOwnedClaimJournal } from "./integration/owned-claim-journal.ts";
 import { invokeStarted, waitForSession, completionScenario, questionScenario, restrictedResumeScenario } from "./integration/scenario-runner.ts";
 
+describe("delegation tree limits", () => {
+  for (const kind of ["configuration", "state", "grant"]) {
+    it(`rejects a FIFO delegation ${kind} without blocking`, { skip: process.platform === "win32" }, async () => {
+      const { openDelegationTree } = await import("../pi-extension/subagents/delegation-limits.ts");
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "tree-fifo-")));
+      try {
+        mkdirSync(join(root, ".pi"), { mode: 0o700 });
+        const config = join(root, ".pi/subagent-limits.json"), session = join(root, "parent.jsonl");
+        writeFileSync(config, JSON.stringify({ version: 1, maxActive: 1, maxDepth: 1, maxTotalLaunches: 2 }), { mode: 0o600 });
+        writeFileSync(session, "", { mode: 0o600 });
+        let fifo = kind === "configuration" ? config : session + ".delegation-grant.json";
+        if (kind === "state") {
+          const tree = (await openDelegationTree({ cwd: root, sessionFile: session }))!;
+          fifo = join(tree.directory, "state.json");
+        }
+        if (existsSync(fifo)) unlinkSync(fifo);
+        // Local fixture creation only: no terminal service or backend is invoked.
+        execFileSync("mkfifo", [fifo], { env: { PATH: "/usr/bin:/bin", HOME: root }, timeout: 5000, killSignal: "SIGKILL", stdio: "pipe" });
+        const script = `
+          const { openDelegationTree } = await import(process.argv[1]);
+          try {
+            await openDelegationTree({ cwd: process.argv[2], sessionFile: process.argv[3] });
+            process.stdout.write(JSON.stringify({ rejected: false }));
+          } catch (error) {
+            process.stdout.write(JSON.stringify({ rejected: true, error: String(error.message) }));
+          }
+        `;
+        const output = execFileSync(process.execPath, ["--input-type=module", "-e", script,
+          new URL("../pi-extension/subagents/delegation-limits.ts", import.meta.url).href, root, session], {
+          env: { HOME: root }, timeout: 5000, killSignal: "SIGKILL", encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+        });
+        const result = JSON.parse(output);
+        assert.equal(result.rejected, true);
+        assert.equal(result.error, `Unsafe delegation file: ${fifo}`);
+        assert.equal(statSync(fifo).isFIFO(), true);
+        assert.equal(existsSync(session + ".loadout.json"), false);
+        const treeDir = session + ".delegation-tree";
+        if (existsSync(treeDir)) assert.equal(existsSync(join(treeDir, "lock")), false);
+      } finally { rmSync(root, { recursive: true, force: true }); }
+    });
+  }
+
+  it("refuses a retained managed loadout without its inherited grant", async () => {
+    const { openDelegationTree, reserveDelegation, bindDelegation } = await import("../pi-extension/subagents/delegation-limits.ts");
+    const root = mkdtempSync(join(tmpdir(), "tree-missing-grant-"));
+    try {
+      mkdirSync(join(root, ".pi"));
+      writeFileSync(join(root, ".pi/subagent-limits.json"), JSON.stringify({ version: 1, maxActive: 2, maxDepth: 2, maxTotalLaunches: 2 }));
+      const parent = join(root, "parent.jsonl"), child = join(root, "child.jsonl");
+      writeFileSync(parent, ""); writeFileSync(child, "");
+      const tree = (await openDelegationTree({ cwd: root, sessionFile: parent }))!;
+      const reservation = await reserveDelegation(tree, { childSession: child, attempt: "child", depth: 1 });
+      const inherited = await bindDelegation(reservation, { toolAllowlist: "read" });
+      chmodSync(child + ".loadout.json", 0o644);
+      await assert.rejects(openDelegationTree({ cwd: root, sessionFile: child, inherited }), /unsafe delegation file/i);
+      unlinkSync(child + ".delegation-grant.json");
+      await assert.rejects(openDelegationTree({ cwd: root, sessionFile: child, legacyChild: true }), /managed|grant/i);
+      assert.equal(existsSync(child + ".delegation-anchor.json"), false);
+      const uncertain = join(root, "uncertain.jsonl"); writeFileSync(uncertain, ""); writeFileSync(uncertain + ".loadout.json", "{", { mode: 0o600 });
+      await assert.rejects(openDelegationTree({ cwd: root, sessionFile: uncertain, legacyChild: true }), /malformed/i);
+      assert.equal(existsSync(uncertain + ".delegation-anchor.json"), false);
+      const writable = join(root, "writable.jsonl"); writeFileSync(writable, ""); writeFileSync(writable + ".loadout.json", "{}", { mode: 0o600 }); chmodSync(writable + ".loadout.json", 0o664);
+      await assert.rejects(openDelegationTree({ cwd: root, sessionFile: writable, legacyChild: true }), /unsafe delegation file/i);
+      assert.equal(existsSync(writable + ".delegation-anchor.json"), false);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("recovers the same root after correcting invalid initial policy", async () => {
+    const { openDelegationTree } = await import("../pi-extension/subagents/delegation-limits.ts");
+    const root = mkdtempSync(join(tmpdir(), "tree-policy-recovery-"));
+    try {
+      mkdirSync(join(root, ".pi")); const config = join(root, ".pi/subagent-limits.json");
+      for (const [i, invalid] of ["{", JSON.stringify({ version: 2 })].entries()) {
+        const session = join(root, `${i}.jsonl`); writeFileSync(session, ""); writeFileSync(config, invalid);
+        await assert.rejects(openDelegationTree({ cwd: root, sessionFile: session }));
+        assert.equal(existsSync(session + ".delegation-anchor.json"), false);
+        assert.equal(existsSync(session + ".delegation-tree"), false);
+        writeFileSync(config, JSON.stringify({ version: 1, maxActive: 1, maxDepth: 1, maxTotalLaunches: 1 }));
+        assert.ok(await openDelegationTree({ cwd: root, sessionFile: session }));
+      }
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("freezes policy per root, validates strict input, and retains unconfigured roots", async () => {
+    const { openDelegationTree, reserveDelegation } = await import("../pi-extension/subagents/delegation-limits.ts");
+    const root = mkdtempSync(join(tmpdir(), "tree-policy-"));
+    try {
+      mkdirSync(join(root, ".pi")); const config = join(root, ".pi/subagent-limits.json");
+      const unconfigured = join(root, "unconfigured.jsonl"); writeFileSync(unconfigured, "");
+      assert.equal(await openDelegationTree({ cwd: root, sessionFile: unconfigured }), null);
+      writeFileSync(config, JSON.stringify({ version: 1, maxActive: 1, maxDepth: 1, maxTotalLaunches: 2 }));
+      assert.equal(await openDelegationTree({ cwd: root, sessionFile: unconfigured }), null);
+      const first = join(root, "first.jsonl"), second = join(root, "second.jsonl"); writeFileSync(first, ""); writeFileSync(second, "");
+      const tree = (await openDelegationTree({ cwd: root, sessionFile: first }))!;
+      const alias = join(root, "alias"); symlinkSync(root, alias);
+      assert.equal((await openDelegationTree({ cwd: alias, sessionFile: join(alias, "first.jsonl") }))!.directory, tree.directory);
+      writeFileSync(config, JSON.stringify({ version: 1, maxActive: 0, maxDepth: 0, maxTotalLaunches: 0 }));
+      const other = (await openDelegationTree({ cwd: root, sessionFile: second }))!;
+      await reserveDelegation(tree, { childSession: join(root, "child.jsonl"), attempt: "first", depth: 1 });
+      await assert.rejects(reserveDelegation(other, { childSession: join(root, "child2.jsonl"), attempt: "second", depth: 1 }), /depth/i);
+      unlinkSync(config); assert.ok(await openDelegationTree({ cwd: root, sessionFile: first }));
+      for (const [i, policy] of [{ version: 2, maxActive: 1, maxDepth: 1, maxTotalLaunches: 1 }, { version: 1, maxActive: -1, maxDepth: 1, maxTotalLaunches: 1 }, { version: 1, maxActive: 1.5, maxDepth: 1, maxTotalLaunches: 1 }, { version: 1, maxActive: 1, maxDepth: 1, maxTotalLaunches: 1, extra: 1 }].entries()) {
+        writeFileSync(config, JSON.stringify(policy)); const path = join(root, `invalid-${i}.jsonl`); writeFileSync(path, "");
+        await assert.rejects(openDelegationTree({ cwd: root, sessionFile: path }), /invalid/i);
+      }
+      unlinkSync(config); const target = join(root, "target.json"); writeFileSync(target, "{}"); symlinkSync(target, config);
+      const symlinkRoot = join(root, "symlink-root.jsonl"); writeFileSync(symlinkRoot, "");
+      await assert.rejects(openDelegationTree({ cwd: root, sessionFile: symlinkRoot }));
+      unlinkSync(join(first + ".delegation-tree", "state.json"));
+      await assert.rejects(openDelegationTree({ cwd: root, sessionFile: first }), /missing/i);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+  it("does not let late or duplicate pre-dispatch unwind release another attempt", async () => {
+    const { openDelegationTree, reserveDelegation, unwindDelegation } = await import("../pi-extension/subagents/delegation-limits.ts");
+    const root = mkdtempSync(join(tmpdir(), "tree-unwind-"));
+    try {
+      mkdirSync(join(root, ".pi")); writeFileSync(join(root, ".pi/subagent-limits.json"), JSON.stringify({ version: 1, maxActive: 1, maxDepth: 1, maxTotalLaunches: 1 }));
+      const parent = join(root, "parent"); writeFileSync(parent, "");
+      const tree = (await openDelegationTree({ cwd: root, sessionFile: parent }))!;
+      const first = await reserveDelegation(tree, { childSession: join(root, "child"), attempt: "first", depth: 1 });
+      await unwindDelegation(first);
+      const second = await reserveDelegation(tree, { childSession: join(root, "child"), attempt: "second", depth: 1 });
+      await assert.rejects(unwindDelegation(first), /matches/i);
+      await assert.rejects(reserveDelegation(tree, { childSession: join(root, "other"), attempt: "third", depth: 1 }), /active/i);
+      await unwindDelegation(second);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("binds descendant identity and enforces inherited limits across cwd", async () => {
+    const { openDelegationTree, reserveDelegation, bindDelegation, finishDelegation } = await import("../pi-extension/subagents/delegation-limits.ts");
+    const root = mkdtempSync(join(tmpdir(), "tree-child-"));
+    try {
+      mkdirSync(join(root, ".pi")); writeFileSync(join(root, ".pi/subagent-limits.json"), JSON.stringify({ version: 1, maxActive: 2, maxDepth: 2, maxTotalLaunches: 3 }));
+      const parent = join(root, "parent.jsonl"), child = join(root, "child.jsonl"); writeFileSync(parent, ""); writeFileSync(child, "");
+      const tree = (await openDelegationTree({ cwd: root, sessionFile: parent }))!;
+      const a = await reserveDelegation(tree, { childSession: child, attempt: "a", depth: 1 });
+      const grant = await bindDelegation(a, { toolAllowlist: "read", spawnable: ["nested"] });
+      const nested = (await openDelegationTree({ cwd: "/", sessionFile: child, inherited: grant }))!;
+      const b = await reserveDelegation(nested, { childSession: join(root, "grandchild.jsonl"), attempt: "b", depth: 2 });
+      await assert.rejects(reserveDelegation(tree, { childSession: join(root, "sibling.jsonl"), attempt: "c", depth: 1 }), /active/i);
+      await assert.rejects(openDelegationTree({ cwd: root, sessionFile: join(root, "different.jsonl"), inherited: grant }), /grant/i);
+      await finishDelegation(a); await finishDelegation(a);
+      await assert.rejects(openDelegationTree({ cwd: root, sessionFile: child, inherited: grant }), /state/i);
+      await finishDelegation(b);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+  it("retains honest state through partial write, rename, and directory fsync failures", async () => {
+    const { openDelegationTree, reserveDelegation } = await import("../pi-extension/subagents/delegation-limits.ts");
+    const root = mkdtempSync(join(tmpdir(), "tree-fault-"));
+    const originals = { write: fs.writeFileSync, rename: fs.renameSync, fsync: fs.fsyncSync };
+    const restore = () => { fs.writeFileSync = originals.write; fs.renameSync = originals.rename; fs.fsyncSync = originals.fsync; syncBuiltinESMExports(); };
+    try {
+      mkdirSync(join(root, ".pi")); writeFileSync(join(root, ".pi/subagent-limits.json"), JSON.stringify({ version: 1, maxActive: 2, maxDepth: 1, maxTotalLaunches: 3 }));
+      const session = join(root, "root.jsonl"); writeFileSync(session, "");
+      const tree = (await openDelegationTree({ cwd: root, sessionFile: session }))!, state = join(tree.directory, "state.json");
+      const old = readFileSync(state, "utf8");
+      fs.writeFileSync = ((fd: any, data: any, ...args: any[]) => {
+        if (typeof fd === "number" && typeof data === "string" && data.includes('"attempt":"partial"')) { (originals.write as any)(fd, data.slice(0, 20), ...args); throw Object.assign(new Error("partial write"), { code: "ENOSPC" }); }
+        return (originals.write as any)(fd, data, ...args);
+      }) as typeof fs.writeFileSync; syncBuiltinESMExports();
+      await assert.rejects(reserveDelegation(tree, { childSession: join(root, "partial"), attempt: "partial", depth: 1 }), /partial write/);
+      restore(); assert.equal(readFileSync(state, "utf8"), old);
+      fs.renameSync = ((from: any, to: any) => { if (String(to) === state) throw Object.assign(new Error("rename failure"), { code: "EIO" }); return originals.rename(from, to); }) as typeof fs.renameSync; syncBuiltinESMExports();
+      await assert.rejects(reserveDelegation(tree, { childSession: join(root, "rename"), attempt: "rename", depth: 1 }), /rename failure/);
+      restore(); assert.equal(readFileSync(state, "utf8"), old);
+      fs.fsyncSync = ((fd: number) => { if (fstatSync(fd).isFile()) throw Object.assign(new Error("file fsync failure"), { code: "EIO" }); return originals.fsync(fd); }) as typeof fs.fsyncSync; syncBuiltinESMExports();
+      await assert.rejects(reserveDelegation(tree, { childSession: join(root, "fsync"), attempt: "fsync", depth: 1 }), /file fsync failure/);
+      restore(); assert.equal(readFileSync(state, "utf8"), old);
+      let renamed = false;
+      fs.renameSync = ((from: any, to: any) => { const result = originals.rename(from, to); if (String(to) === state) renamed = true; return result; }) as typeof fs.renameSync;
+      fs.fsyncSync = ((fd: number) => { if (renamed && fstatSync(fd).isDirectory()) throw Object.assign(new Error("directory fsync failure"), { code: "EIO" }); return originals.fsync(fd); }) as typeof fs.fsyncSync; syncBuiltinESMExports();
+      await assert.rejects(reserveDelegation(tree, { childSession: join(root, "uncertain"), attempt: "uncertain", depth: 1 }), /directory fsync failure/);
+      restore();
+      const saved = JSON.parse(readFileSync(state, "utf8")); assert.equal(saved.attempts.length, 1); assert.equal(saved.attempts[0].attempt, "uncertain"); assert.equal(saved.attempts[0].active, true);
+      assert.ok(readdirSync(tree.directory).some(n => n.startsWith(".pending-")));
+    } finally { restore(); rmSync(root, { recursive: true, force: true }); }
+  });
+  it("serializes competing processes against one active slot", async () => {
+    const { openDelegationTree } = await import("../pi-extension/subagents/delegation-limits.ts");
+    const root = mkdtempSync(join(tmpdir(), "tree-race-"));
+    try {
+      mkdirSync(join(root, ".pi")); writeFileSync(join(root, ".pi/subagent-limits.json"), JSON.stringify({ version: 1, maxActive: 1, maxDepth: 1, maxTotalLaunches: 2 }));
+      const session = join(root, "root.jsonl"); writeFileSync(session, "");
+      const tree = (await openDelegationTree({ cwd: root, sessionFile: session }))!;
+      const url = new URL("../pi-extension/subagents/delegation-limits.ts", import.meta.url).href;
+      const script = `import { reserveDelegation } from ${JSON.stringify(url)}; const tree = JSON.parse(process.argv[1]); try { await reserveDelegation(tree, { childSession: process.argv[2], attempt: process.argv[3], depth: 1 }); process.exitCode = 0; } catch (e) { if (!/active/i.test(String(e))) { console.error(e); process.exitCode = 2; } else process.exitCode = 1; }`;
+      const run = (id: string) => new Promise<number>((resolve, reject) => {
+        const child = spawn(process.execPath, ["--input-type=module", "-e", script, JSON.stringify(tree), join(root, `${id}.jsonl`), id], { env: { HOME: root }, stdio: ["ignore", "ignore", "pipe"] });
+        let errors = ""; child.stderr.on("data", chunk => { errors += chunk; });
+        const timer = setTimeout(() => { child.kill(); reject(new Error("owned test child timed out")); }, 5000);
+        child.on("error", e => { clearTimeout(timer); reject(e); });
+        child.on("exit", code => { clearTimeout(timer); if (code === null || code === 2) reject(new Error(`test child: ${errors}`)); else resolve(code); });
+      });
+      assert.deepEqual((await Promise.all([run("one"), run("two")])).sort(), [0, 1]);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+  it("pins policy and enforces active, depth and cumulative admissions", async () => {
+    const { openDelegationTree, reserveDelegation, finishDelegation } = await import("../pi-extension/subagents/delegation-limits.ts");
+    const root = mkdtempSync(join(tmpdir(), "tree-limits-"));
+    try {
+      mkdirSync(join(root, ".pi"));
+      writeFileSync(join(root, ".pi/subagent-limits.json"), JSON.stringify({ version: 1, maxActive: 1, maxDepth: 2, maxTotalLaunches: 2 }));
+      const session = join(root, "root.jsonl"); writeFileSync(session, "");
+      const tree = await openDelegationTree({ cwd: root, sessionFile: session });
+      assert.ok(tree);
+      const first = await reserveDelegation(tree!, { childSession: join(root, "child.jsonl"), attempt: "a", depth: 1 });
+      await assert.rejects(reserveDelegation(tree!, { childSession: join(root, "other.jsonl"), attempt: "b", depth: 1 }), /active/i);
+      await finishDelegation(first);
+      await finishDelegation(first);
+      const second = await reserveDelegation(tree!, { childSession: join(root, "child.jsonl"), attempt: "c", depth: 1 });
+      await finishDelegation(second);
+      await assert.rejects(reserveDelegation(tree!, { childSession: join(root, "other.jsonl"), attempt: "d", depth: 1 }), /total/i);
+      await assert.rejects(reserveDelegation(tree!, { childSession: join(root, "other.jsonl"), attempt: "e", depth: 3 }), /depth/i);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+});
+
 describe("owned Rex anchor preparation", () => {
   const hash = (p: string) => createHash("sha256").update(readFileSync(p)).digest("hex");
   function fixture() {
@@ -3081,6 +3298,285 @@ describe("launchSubagent characterization", () => {
     const ctx = { cwd: dir, sessionManager: { getSessionFile: () => parent, getSessionId: () => "parent", getSessionDir: () => dir } };
     return { dir, agentDir, sessions, artifacts, root, parent, events, deps, params, ctx, command: () => command, surface: () => dispatchedSurface, registered: () => registered, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
   }
+
+  it("allows a safely readable ordinary child loadout to launch a nested subagent", async () => {
+    const { writeSubagentLoadout } = await import("../pi-extension/subagents/session.ts");
+    const f = fixture({ tools: "read", subagentAgents: ["nested"] }, "rex");
+    const oldSubagent = process.env.PI_SUBAGENT, oldGrant = process.env.PI_SUBAGENT_TREE_GRANT, oldAllowed = process.env.PI_SUBAGENT_ALLOWED;
+    delete process.env.PI_SUBAGENT_TREE_GRANT; process.env.PI_SUBAGENT = "1"; process.env.PI_SUBAGENT_ALLOWED = "nested";
+    try {
+      const loadout = { agent: "parent", toolAllowlist: "read", model: null, thinking: null, systemPromptMode: null, identity: null, spawnable: ["nested"], autoExit: true, cwd: f.dir, agentDir: null };
+      const mask = process.umask(0o022);
+      try { writeSubagentLoadout(f.parent, loadout); } finally { process.umask(mask); }
+      assert.equal(statSync(f.parent + ".loadout.json").mode & 0o777, 0o644);
+      assert.deepEqual(JSON.parse(readFileSync(f.parent + ".loadout.json", "utf8")).spawnable, ["nested"]);
+      const running = await launchSubagent({ ...f.params, agent: "nested" }, f.ctx, undefined, f.deps);
+      assert.equal(running.delegationReservation, undefined);
+      assert.match(f.command(), /--no-extensions/); assert.match(f.command(), /--tools\s+['"]?read/);
+      assert.match(f.command(), /PI_SUBAGENT_ALLOWED=/);
+      const state = JSON.parse(readFileSync(join(f.parent + ".delegation-tree", "state.json"), "utf8"));
+      assert.equal(state.policy, null); assert.deepEqual(state.attempts, []);
+      assert.equal(f.events.filter(e => e === "spawn").length, 1);
+    } finally {
+      if (oldSubagent === undefined) delete process.env.PI_SUBAGENT; else process.env.PI_SUBAGENT = oldSubagent;
+      if (oldGrant === undefined) delete process.env.PI_SUBAGENT_TREE_GRANT; else process.env.PI_SUBAGENT_TREE_GRANT = oldGrant;
+      if (oldAllowed === undefined) delete process.env.PI_SUBAGENT_ALLOWED; else process.env.PI_SUBAGENT_ALLOWED = oldAllowed;
+      f.cleanup();
+    }
+  });
+
+  it("refunds a provably pre-backend launch failure", async () => {
+    const f = fixture({}, "rex"), old = process.env.PI_SUBAGENT, grant = process.env.PI_SUBAGENT_TREE_GRANT;
+    delete process.env.PI_SUBAGENT; delete process.env.PI_SUBAGENT_TREE_GRANT;
+    try {
+      mkdirSync(join(f.dir, ".pi"));
+      writeFileSync(join(f.dir, ".pi/subagent-limits.json"), JSON.stringify({ version: 1, maxActive: 1, maxDepth: 1, maxTotalLaunches: 1 }));
+      writeFileSync(f.artifacts, "not a directory");
+      await assert.rejects(launchSubagent(f.params, f.ctx, undefined, f.deps));
+      assert.ok(!f.events.some(e => ["create", "send", "spawn"].includes(e)));
+      unlinkSync(f.artifacts);
+      const running = await launchSubagent(f.params, f.ctx, undefined, f.deps);
+      assert.ok(running.delegationReservation);
+    } finally {
+      if (old === undefined) delete process.env.PI_SUBAGENT; else process.env.PI_SUBAGENT = old;
+      if (grant === undefined) delete process.env.PI_SUBAGENT_TREE_GRANT; else process.env.PI_SUBAGENT_TREE_GRANT = grant;
+      f.cleanup();
+    }
+  });
+
+  it("refuses a managed descendant with missing grant before backend mutation", async () => {
+    const f = fixture({}, "rex"), old = process.env.PI_SUBAGENT, grant = process.env.PI_SUBAGENT_TREE_GRANT;
+    delete process.env.PI_SUBAGENT; delete process.env.PI_SUBAGENT_TREE_GRANT;
+    try {
+      mkdirSync(join(f.dir, ".pi")); writeFileSync(join(f.dir, ".pi/subagent-limits.json"), JSON.stringify({ version: 1, maxActive: 2, maxDepth: 2, maxTotalLaunches: 2 }));
+      const child = await launchSubagent(f.params, f.ctx, undefined, f.deps);
+      writeFileSync(child.sessionFile, "{}"); unlinkSync(child.sessionFile + ".delegation-grant.json");
+      process.env.PI_SUBAGENT = "1";
+      const ctx = { ...f.ctx, sessionManager: { ...f.ctx.sessionManager, getSessionFile: () => child.sessionFile } };
+      const before = f.events.filter(e => ["create", "send", "spawn"].includes(e)).length;
+      await assert.rejects(launchSubagent(f.params, ctx, undefined, f.deps), /managed|grant/i);
+      assert.equal(f.events.filter(e => ["create", "send", "spawn"].includes(e)).length, before);
+      assert.equal(existsSync(child.sessionFile + ".delegation-anchor.json"), false);
+    } finally {
+      if (old === undefined) delete process.env.PI_SUBAGENT; else process.env.PI_SUBAGENT = old;
+      if (grant === undefined) delete process.env.PI_SUBAGENT_TREE_GRANT; else process.env.PI_SUBAGENT_TREE_GRANT = grant;
+      f.cleanup();
+    }
+  });
+
+  it("refunds pre-dispatch seed, count, bind and sandbox failures", async () => {
+    const old = process.env.PI_SUBAGENT, grant = process.env.PI_SUBAGENT_TREE_GRANT;
+    const originalRead = fs.readFileSync, originalRename = fs.renameSync;
+    delete process.env.PI_SUBAGENT; delete process.env.PI_SUBAGENT_TREE_GRANT;
+    try {
+      for (const failure of ["seed", "count", "bind", "sandbox"]) {
+        const f = fixture({ tools: "custom", ...((failure === "seed" || failure === "count") ? { sessionMode: "fork" } : {}) }, "rex");
+        try {
+          mkdirSync(join(f.dir, ".pi")); writeFileSync(join(f.dir, ".pi/subagent-limits.json"), JSON.stringify({ version: 1, maxActive: 1, maxDepth: 1, maxTotalLaunches: 1 }));
+          const params = f.params;
+          const beforeParent = readFileSync(f.parent, "utf8");
+          const resolveTool = f.deps.configuration.getToolExtensionPath;
+          if (failure === "seed" || failure === "count") {
+            fs.readFileSync = ((path: any, ...args: any[]) => {
+              if (failure === "seed" && path === f.parent) throw new Error("seed failed");
+              if (failure === "count" && typeof path === "string" && path.startsWith(f.sessions + "/") && path.endsWith(".jsonl")) throw new Error("count failed");
+              return (originalRead as any)(path, ...args);
+            }) as typeof fs.readFileSync; syncBuiltinESMExports();
+          }
+          if (failure === "bind") {
+            fs.renameSync = ((from: any, to: any) => { if (String(to).endsWith(".loadout.json")) throw new Error("bind failed"); return originalRename(from, to); }) as typeof fs.renameSync; syncBuiltinESMExports();
+          }
+          if (failure === "sandbox") f.deps.configuration.getToolExtensionPath = () => { throw new Error("sandbox failed"); };
+          await assert.rejects(launchSubagent(params, f.ctx, undefined, f.deps));
+          assert.ok(!f.events.some(e => ["create", "send", "spawn"].includes(e)), failure);
+          fs.readFileSync = originalRead; fs.renameSync = originalRename; syncBuiltinESMExports();
+          writeFileSync(f.parent, beforeParent); f.deps.configuration.getToolExtensionPath = resolveTool;
+          assert.ok((await launchSubagent(params, f.ctx, undefined, f.deps)).delegationReservation, failure);
+        } finally { fs.readFileSync = originalRead; fs.renameSync = originalRename; syncBuiltinESMExports(); f.cleanup(); }
+      }
+    } finally {
+      if (old === undefined) delete process.env.PI_SUBAGENT; else process.env.PI_SUBAGENT = old;
+      if (grant === undefined) delete process.env.PI_SUBAGENT_TREE_GRANT; else process.env.PI_SUBAGENT_TREE_GRANT = grant;
+    }
+  });
+
+  it("restores the prior resume grant and admission after pre-backend failure", async () => {
+    const f = fixture({ tools: "read", subagentAgents: ["nested"] }, "rex"), old = process.env.PI_SUBAGENT, grant = process.env.PI_SUBAGENT_TREE_GRANT;
+    delete process.env.PI_SUBAGENT; delete process.env.PI_SUBAGENT_TREE_GRANT;
+    try {
+      mkdirSync(join(f.dir, ".pi"));
+      writeFileSync(join(f.dir, ".pi/subagent-limits.json"), JSON.stringify({ version: 1, maxActive: 1, maxDepth: 1, maxTotalLaunches: 2 }));
+      const first = await launchSubagent(f.params, f.ctx, undefined, f.deps);
+      const { finishDelegation } = await import("../pi-extension/subagents/delegation-limits.ts");
+      await finishDelegation(first.delegationReservation!);
+      writeFileSync(first.sessionFile, "{}\n");
+      const loadoutRaw = readFileSync(first.sessionFile + ".loadout.json", "utf8"), grantRaw = readFileSync(first.sessionFile + ".delegation-grant.json", "utf8");
+      const request = { name: first.name, message: "continue", sessionFile: first.sessionFile, loadout: JSON.parse(loadoutRaw), id: "resume", startTime: Date.now() };
+      const backend = f.deps.backend.getMuxBackend;
+      f.deps.backend.getMuxBackend = () => { throw new Error("query failed"); };
+      await assert.rejects(resume(request, f.ctx, f.deps), /query failed/);
+      assert.equal(readFileSync(first.sessionFile + ".loadout.json", "utf8"), loadoutRaw);
+      assert.equal(readFileSync(first.sessionFile + ".delegation-grant.json", "utf8"), grantRaw);
+      f.deps.backend.getMuxBackend = backend;
+      assert.ok((await resume(request, f.ctx, f.deps)).running.delegationReservation);
+    } finally {
+      if (old === undefined) delete process.env.PI_SUBAGENT; else process.env.PI_SUBAGENT = old;
+      if (grant === undefined) delete process.env.PI_SUBAGENT_TREE_GRANT; else process.env.PI_SUBAGENT_TREE_GRANT = grant;
+      f.cleanup();
+    }
+  });
+
+  it("retains an inspectable resume when grant restoration fails", async () => {
+    const f = fixture({ tools: "read" }, "rex"), old = process.env.PI_SUBAGENT, grant = process.env.PI_SUBAGENT_TREE_GRANT;
+    const rename = fs.renameSync;
+    delete process.env.PI_SUBAGENT; delete process.env.PI_SUBAGENT_TREE_GRANT;
+    try {
+      mkdirSync(join(f.dir, ".pi")); writeFileSync(join(f.dir, ".pi/subagent-limits.json"), JSON.stringify({ version: 1, maxActive: 1, maxDepth: 1, maxTotalLaunches: 2 }));
+      const first = await launchSubagent(f.params, f.ctx, undefined, f.deps);
+      const { finishDelegation } = await import("../pi-extension/subagents/delegation-limits.ts"); await finishDelegation(first.delegationReservation!);
+      writeFileSync(first.sessionFile, "{}\n");
+      const oldGrant = readFileSync(first.sessionFile + ".delegation-grant.json", "utf8");
+      const loadout = JSON.parse(readFileSync(first.sessionFile + ".loadout.json", "utf8"));
+      f.deps.backend.getMuxBackend = () => {
+        fs.renameSync = ((from: any, to: any) => { if (String(to).endsWith(".delegation-grant.json")) throw new Error("restore failed"); return rename(from, to); }) as typeof fs.renameSync;
+        syncBuiltinESMExports(); throw new Error("resume query failed");
+      };
+      await assert.rejects(resume({ name: first.name, message: "continue", sessionFile: first.sessionFile, loadout, id: "retry", startTime: Date.now() }, f.ctx, f.deps), (error: any) => {
+        assert.match(error.message, /recovery is uncertain/); assert.match(String(error.errors[0]), /resume query failed/); assert.match(String(error.errors[1]), /restore failed/); return true;
+      });
+      fs.renameSync = rename; syncBuiltinESMExports();
+      assert.notEqual(readFileSync(first.sessionFile + ".delegation-grant.json", "utf8"), oldGrant);
+      const state = JSON.parse(readFileSync(join(f.parent + ".delegation-tree", "state.json"), "utf8"));
+      assert.equal(state.attempts.length, 2); assert.equal(state.attempts[0].active, false); assert.equal(state.attempts[1].active, true);
+    } finally {
+      fs.renameSync = rename; syncBuiltinESMExports();
+      if (old === undefined) delete process.env.PI_SUBAGENT; else process.env.PI_SUBAGENT = old;
+      if (grant === undefined) delete process.env.PI_SUBAGENT_TREE_GRANT; else process.env.PI_SUBAGENT_TREE_GRANT = grant;
+      f.cleanup();
+    }
+  });
+
+  it("reports both preparation and uncertain unwind persistence failures", async () => {
+    const f = fixture({}, "rex"), old = process.env.PI_SUBAGENT, grant = process.env.PI_SUBAGENT_TREE_GRANT;
+    const rename = fs.renameSync;
+    delete process.env.PI_SUBAGENT; delete process.env.PI_SUBAGENT_TREE_GRANT;
+    try {
+      mkdirSync(join(f.dir, ".pi")); writeFileSync(join(f.dir, ".pi/subagent-limits.json"), JSON.stringify({ version: 1, maxActive: 1, maxDepth: 1, maxTotalLaunches: 1 }));
+      f.deps.backend.getMuxBackend = () => {
+        fs.renameSync = ((from: any, to: any) => { if (String(to).endsWith("state.json")) throw new Error("unwind rename failed"); return rename(from, to); }) as typeof fs.renameSync;
+        syncBuiltinESMExports(); throw new Error("backend query failed");
+      };
+      await assert.rejects(launchSubagent(f.params, f.ctx, undefined, f.deps), (error: any) => {
+        assert.match(error.message, /recovery is uncertain/);
+        assert.match(String(error.errors[0]), /backend query failed/);
+        assert.match(String(error.errors[1]), /unwind rename failed/);
+        return true;
+      });
+      fs.renameSync = rename; syncBuiltinESMExports();
+      const state = JSON.parse(readFileSync(join(f.parent + ".delegation-tree", "state.json"), "utf8"));
+      assert.equal(state.attempts.length, 1); assert.equal(state.attempts[0].active, true);
+      assert.ok(!f.events.some(e => ["create", "send", "spawn"].includes(e)));
+    } finally {
+      fs.renameSync = rename; syncBuiltinESMExports();
+      if (old === undefined) delete process.env.PI_SUBAGENT; else process.env.PI_SUBAGENT = old;
+      if (grant === undefined) delete process.env.PI_SUBAGENT_TREE_GRANT; else process.env.PI_SUBAGENT_TREE_GRANT = grant;
+      f.cleanup();
+    }
+  });
+
+  it("retains the reservation when a two-phase backend mutates then throws", async () => {
+    const f = fixture({}, "tmux"), old = process.env.PI_SUBAGENT, grant = process.env.PI_SUBAGENT_TREE_GRANT;
+    delete process.env.PI_SUBAGENT; delete process.env.PI_SUBAGENT_TREE_GRANT;
+    try {
+      mkdirSync(join(f.dir, ".pi")); writeFileSync(join(f.dir, ".pi/subagent-limits.json"), JSON.stringify({ version: 1, maxActive: 1, maxDepth: 1, maxTotalLaunches: 1 }));
+      f.deps.backend.createSurface = () => { f.events.push("create"); throw new Error("mutated then failed"); };
+      await assert.rejects(launchSubagent(f.params, f.ctx, undefined, f.deps), /mutated then failed/);
+      await assert.rejects(launchSubagent(f.params, f.ctx, undefined, f.deps), /active/i);
+      assert.equal(f.events.filter(e => e === "create").length, 1);
+    } finally {
+      if (old === undefined) delete process.env.PI_SUBAGENT; else process.env.PI_SUBAGENT = old;
+      if (grant === undefined) delete process.env.PI_SUBAGENT_TREE_GRANT; else process.env.PI_SUBAGENT_TREE_GRANT = grant;
+      f.cleanup();
+    }
+  });
+
+  it("enforces configured launch and resume admission before backend calls", async () => {
+    const f = fixture({ tools: "read", subagentAgents: ["nested"], autoExit: true }, "rex");
+    const oldSubagent = process.env.PI_SUBAGENT, oldGrant = process.env.PI_SUBAGENT_TREE_GRANT;
+    delete process.env.PI_SUBAGENT; delete process.env.PI_SUBAGENT_TREE_GRANT;
+    try {
+      mkdirSync(join(f.dir, ".pi"));
+      writeFileSync(join(f.dir, ".pi/subagent-limits.json"), JSON.stringify({ version: 1, maxActive: 1, maxDepth: 2, maxTotalLaunches: 3 }));
+      const running = await launchSubagent(f.params, f.ctx, undefined, f.deps);
+      assert.ok(running.delegationReservation); assert.match(f.command(), /PI_SUBAGENT_TREE_GRANT=/);
+      const count = f.events.filter(x => x === "spawn").length;
+      await assert.rejects(launchSubagent(f.params, f.ctx, undefined, f.deps), /active/i);
+      assert.equal(f.events.filter(x => x === "spawn").length, count);
+      const { finishDelegation } = await import("../pi-extension/subagents/delegation-limits.ts");
+      await finishDelegation(running.delegationReservation!);
+      writeFileSync(running.sessionFile, JSON.stringify({ type: "session", version: 3, id: "child", cwd: f.dir }) + "\n");
+      const loadout = JSON.parse(readFileSync(running.sessionFile + ".loadout.json", "utf8"));
+      assert.equal(loadout.toolAllowlist.includes("read"), true); assert.deepEqual(loadout.spawnable, ["nested"]);
+      const unrelated = join(f.dir, "unrelated"); mkdirSync(unrelated); const otherParent = join(unrelated, "root.jsonl"); writeFileSync(otherParent, "");
+      const otherCtx = { cwd: unrelated, sessionManager: { getSessionFile: () => otherParent, getSessionId: () => "other", getSessionDir: () => unrelated } };
+      const grantPath = running.sessionFile + ".delegation-grant.json", savedGrant = readFileSync(grantPath, "utf8"); unlinkSync(grantPath);
+      await assert.rejects(resume({ name: running.name, message: "wrong root", sessionFile: running.sessionFile, loadout, id: "wrong", startTime: Date.now() }, otherCtx, f.deps), /original tree/i);
+      writeFileSync(grantPath, savedGrant, { mode: 0o600 });
+      const first = await resume({ name: running.name, message: "continue", sessionFile: running.sessionFile, loadout, id: "resume-1", startTime: Date.now() }, f.ctx, f.deps);
+      assert.ok(first.running.delegationReservation);
+      const afterResume = f.events.filter(x => x === "spawn").length;
+      await assert.rejects(resume({ name: running.name, message: "again", sessionFile: running.sessionFile, loadout, id: "resume-2", startTime: Date.now() }, f.ctx, f.deps), /active|uncertain/i);
+      assert.equal(f.events.filter(x => x === "spawn").length, afterResume);
+      await finishDelegation(first.running.delegationReservation!);
+      writeFileSync(running.sessionFile + ".loadout.json", "{}");
+      await assert.rejects(resume({ name: running.name, message: "again", sessionFile: running.sessionFile, loadout, id: "resume-3", startTime: Date.now() }, f.ctx, f.deps), /altered/i);
+      assert.equal(f.events.filter(x => x === "spawn").length, afterResume);
+    } finally {
+      if (oldSubagent === undefined) delete process.env.PI_SUBAGENT; else process.env.PI_SUBAGENT = oldSubagent;
+      if (oldGrant === undefined) delete process.env.PI_SUBAGENT_TREE_GRANT; else process.env.PI_SUBAGENT_TREE_GRANT = oldGrant;
+      f.cleanup();
+    }
+  });
+
+  it("serializes parallel production launches before backend mutation", async () => {
+    const old = process.env.PI_SUBAGENT, grant = process.env.PI_SUBAGENT_TREE_GRANT;
+    delete process.env.PI_SUBAGENT; delete process.env.PI_SUBAGENT_TREE_GRANT;
+    const f = fixture({}, "rex");
+    try {
+      mkdirSync(join(f.dir, ".pi")); writeFileSync(join(f.dir, ".pi/subagent-limits.json"), JSON.stringify({ version: 1, maxActive: 1, maxDepth: 1, maxTotalLaunches: 2 }));
+      const { openDelegationTree } = await import("../pi-extension/subagents/delegation-limits.ts");
+      await openDelegationTree({ cwd: f.dir, sessionFile: f.parent });
+      const outcomes = await Promise.allSettled([launchSubagent(f.params, f.ctx, undefined, f.deps), launchSubagent({ ...f.params, name: "other" }, f.ctx, undefined, f.deps)]);
+      assert.equal(outcomes.filter(x => x.status === "fulfilled").length, 1);
+      const rejected = outcomes.find(x => x.status === "rejected"); assert.ok(rejected && rejected.status === "rejected"); assert.match(String(rejected.reason), /active/i);
+      assert.equal(f.events.filter(x => x === "spawn").length, 1);
+    } finally {
+      if (old === undefined) delete process.env.PI_SUBAGENT; else process.env.PI_SUBAGENT = old;
+      if (grant === undefined) delete process.env.PI_SUBAGENT_TREE_GRANT; else process.env.PI_SUBAGENT_TREE_GRANT = grant;
+      f.cleanup();
+    }
+  });
+
+  it("retains uncertain configured dispatch and rejects invalid policy before mutation", async () => {
+    const old = process.env.PI_SUBAGENT, grant = process.env.PI_SUBAGENT_TREE_GRANT;
+    delete process.env.PI_SUBAGENT; delete process.env.PI_SUBAGENT_TREE_GRANT;
+    const f = fixture({}, "rex"), bad = fixture({}, "tmux");
+    try {
+      for (const item of [f, bad]) mkdirSync(join(item.dir, ".pi"));
+      writeFileSync(join(f.dir, ".pi/subagent-limits.json"), JSON.stringify({ version: 1, maxActive: 1, maxDepth: 1, maxTotalLaunches: 2 }));
+      f.deps.backend.spawnSurfaceOnePhase = () => { f.events.push("spawn"); throw new Error("uncertain dispatch"); };
+      await assert.rejects(launchSubagent(f.params, f.ctx, undefined, f.deps), /uncertain dispatch/);
+      await assert.rejects(launchSubagent(f.params, f.ctx, undefined, f.deps), /active/i);
+      assert.equal(f.events.filter(e => e === "spawn").length, 1);
+      writeFileSync(join(bad.dir, ".pi/subagent-limits.json"), '{"version":1,"maxActive":-1}');
+      await assert.rejects(launchSubagent(bad.params, bad.ctx, undefined, bad.deps), /invalid/i);
+      assert.ok(!bad.events.some(e => ["create", "send", "spawn"].includes(e)));
+    } finally {
+      if (old === undefined) delete process.env.PI_SUBAGENT; else process.env.PI_SUBAGENT = old;
+      if (grant === undefined) delete process.env.PI_SUBAGENT_TREE_GRANT; else process.env.PI_SUBAGENT_TREE_GRANT = grant;
+      f.cleanup(); bad.cleanup();
+    }
+  });
 
   it("does not create or dispatch a surface on boundary failure, including pre-created surfaces", async () => {
     for (const precreated of [false, true]) {
@@ -6243,6 +6739,54 @@ describe("watchSubagent characterization", () => {
   async function run(f: ReturnType<typeof fixture>, signal = new AbortController().signal) {
     return await watchSubagent(f.running, signal, f.deps);
   }
+
+  it("classifies actual mux probe, screen, sidecar, and hook results without backend access", async () => {
+    const { pollForExit } = await import("../pi-extension/subagents/mux.ts");
+    const signal = new AbortController().signal;
+    const screen = async () => "untrusted output __SUBAGENT_DONE_0__";
+    const numeric = await pollForExit("surface", signal, { interval: 1, exitProbe: () => 0 }, screen);
+    assert.equal(numeric.completionEvidence, "exit-probe");
+    const unknown = await pollForExit("surface", signal, { interval: 1, exitProbe: () => "unknown" }, screen);
+    assert.equal(unknown.reason, "sentinel"); assert.equal(unknown.completionEvidence, undefined);
+    const hook = join(dir, "hook"); writeFileSync(hook, "");
+    const fromHook = await pollForExit("surface", signal, { interval: 1, sentinelFile: hook, exitProbe: () => 0 }, screen);
+    assert.equal(fromHook.reason, "sentinel"); assert.equal(fromHook.completionEvidence, undefined);
+    const session = join(dir, "sidecar"); writeFileSync(session + ".exit", JSON.stringify({ type: "error" }));
+    const fromSidecar = await pollForExit("surface", signal, { interval: 1, sessionFile: session, exitProbe: () => 0 }, screen);
+    assert.equal(fromSidecar.reason, "error"); assert.equal(fromSidecar.completionEvidence, undefined);
+    const invalid = await pollForExit("surface", signal, { interval: 1, exitProbe: () => NaN }, screen);
+    assert.equal(invalid.completionEvidence, undefined);
+  });
+  it("releases only a confirmed managed completion, not cancellation or sidecar status", async () => {
+    const { openDelegationTree, reserveDelegation } = await import("../pi-extension/subagents/delegation-limits.ts");
+    mkdirSync(join(dir, ".pi")); writeFileSync(join(dir, ".pi/subagent-limits.json"), JSON.stringify({ version: 1, maxActive: 1, maxDepth: 1, maxTotalLaunches: 3 }));
+    const parent = join(dir, "root.jsonl"); writeFileSync(parent, "");
+    const tree = (await openDelegationTree({ cwd: dir, sessionFile: parent }))!;
+    const f = fixture(); f.running.delegationReservation = await reserveDelegation(tree, { childSession: f.running.sessionFile, attempt: "first", depth: 1 });
+    f.deps.pollForExit = async () => ({ reason: "error", exitCode: 1 });
+    await run(f);
+    await assert.rejects(reserveDelegation(tree, { childSession: join(dir, "other"), attempt: "second", depth: 1 }), /active/i);
+    const abort = new AbortController(); abort.abort();
+    f.deps.pollForExit = async () => { throw new Error("aborted"); };
+    assert.equal((await run(f, abort.signal)).error, "cancelled");
+    await assert.rejects(reserveDelegation(tree, { childSession: join(dir, "other"), attempt: "third", depth: 1 }), /active/i);
+    const { pollForExit } = await import("../pi-extension/subagents/mux.ts");
+    f.running.onePhase = true;
+    f.deps.pollForExit = () => pollForExit("surface", new AbortController().signal, { interval: 1, exitProbe: () => "unknown" }, async () => "__SUBAGENT_DONE_0__");
+    await run(f);
+    await assert.rejects(reserveDelegation(tree, { childSession: join(dir, "other"), attempt: "screen", depth: 1 }), /active/i);
+    for (const weak of [{ reason: "sentinel", exitCode: 0 }, { reason: "done", exitCode: 0 }, { reason: "sentinel", exitCode: 0, completionEvidence: "screen" }, { reason: "sentinel", exitCode: 0, completionEvidence: "hook" }]) {
+      f.deps.pollForExit = async () => weak;
+      await run(f);
+      await assert.rejects(reserveDelegation(tree, { childSession: join(dir, "other"), attempt: "weak", depth: 1 }), /active/i);
+    }
+    f.deps.pollForExit = () => pollForExit("surface", new AbortController().signal, { interval: 1, exitProbe: () => 0 }, async () => "");
+    await run(f);
+    const second = await reserveDelegation(tree, { childSession: join(dir, "other"), attempt: "fourth", depth: 1 });
+    await run(f); // late completion of the first attempt cannot release the second
+    await assert.rejects(reserveDelegation(tree, { childSession: join(dir, "another"), attempt: "fifth", depth: 1 }), /active/i);
+    assert.ok(second);
+  });
 
   it("reads Pi summary, identity and stats; ticks and cleans up in order", async () => {
     const f = fixture();

@@ -27,6 +27,18 @@ A durable notification intent records an **attempt**, not delivery or model acce
 
 `subagent_status({name?})` provides on-demand, bounded inspection of cached records owned by the current parent session. Records identify shortened display fields in `truncatedFields`. A missing record means not tracked, not that a child finished or stopped. Cached activity and backend hints do not verify process identity or liveness and do not authorize termination. Results arrive automatically; polling is not required. Terminal steering is unconfirmed injection, not a native inbox or delivery guarantee; native inbox and stop controls are not implemented. Native Pi resume after exit requires a retained loadout; Claude and unknown runners are unsupported for resume. Newly fanout-authorized coordinators receive this tool; older retained resume allowlists are not expanded.
 
+### Optional delegation-tree limits
+
+An operator may place `.pi/subagent-limits.json` in the root session's working directory before the first delegation, for example:
+
+```json
+{"version":1,"maxActive":3,"maxDepth":2,"maxTotalLaunches":12}
+```
+
+All fields are required. Limits are integers from 0 through 4096; zero denies the corresponding admission. The root has depth 0, and direct children have depth 1. Active counts managed attempts, including reservations, not OS processes. Initial launches and resumes consume the cumulative launch budget; a resume preserves the child's depth and sandbox. Independent root sessions have independent budgets. Policy is pinned to a root session, not reloaded when the file changes or is removed. An initially unconfigured root remains unconfigured. Legacy unconfigured descendants are not adopted into a newly configured tree.
+
+Private versioned state and an anchor are retained alongside the root session; managed children retain their exact loadout and inherited grant alongside their session. Do not delete or edit these files while the tree may be used. Interrupted launches, failed dispatches, watcher cancellation, missing state, and abandoned locks can leave admission blocked or uncertain; inspect retained artifacts before any manual recovery. The implementation does not automatically reclaim uncertain slots, clean stale locks, or restart work. Only a numeric one-phase pane-program exit probe releases its own slot; screen sentinels, sidecars, two-phase shell completions, and watcher failures retain uncertain slots. This is not proof that descendant OS processes stopped. These are cooperative managed-delegation limits, **not an OS sandbox**; arbitrary shell processes are not controlled. Managed external CLI runners and pre-created surfaces are rejected rather than treated as equivalent to native Pi delegation. State is bounded to 4096 launch attempts and 2 MiB per state file, whichever is reached first.
+
 ### Terminal backends
 
 Subagents run in the multiplexer pi itself is running in:

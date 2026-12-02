@@ -5,6 +5,7 @@ import { findLastAssistantMessage, getNewEntries, getSessionId, summarizeSession
 import type { ExitProbe, PollOptions, PollResult } from "./mux.ts";
 import type { SubagentStatusState } from "./status.ts";
 import type { SubagentActivityState } from "./activity.ts";
+import { finishDelegation, type DelegationReservation } from "./delegation-limits.ts";
 
 export interface SubagentResult {
   name: string;
@@ -108,6 +109,7 @@ export function captureCliTranscript(sentinel: string, sessionFile: string, atte
 
 /** State for a launched (but not yet completed) subagent. */
 export interface RunningSubagent {
+  delegationReservation?: DelegationReservation;
   parentSessionId?: string;
   id: string;
   name: string;
@@ -172,6 +174,9 @@ export async function watchSubagent(
     });
 
     const elapsed = Math.floor((Date.now() - startTime) / 1000);
+    // Screen sentinels, sidecars, cancellation and watcher failures do not
+    // establish that the managed pane program exited.
+    if (running.delegationReservation && running.onePhase && !running.cli && result.completionEvidence === "exit-probe") await finishDelegation(running.delegationReservation);
 
     if (running.cli === "claude") {
       // Claude Code result extraction

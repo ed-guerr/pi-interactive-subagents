@@ -29,6 +29,400 @@ import { prepareOwnedTmuxPlan, startOwnedTmuxContext } from "./integration/owned
 import { openOwnedClaimJournal } from "./integration/owned-claim-journal.ts";
 import { invokeStarted, waitForSession, completionScenario, questionScenario, restrictedResumeScenario } from "./integration/scenario-runner.ts";
 
+describe("structured output validator foundation", () => {
+  it("SV8 compares JSON data with prototype-named keys faithfully", async () => {
+    const { StructuredOutputValidator } = await import("../pi-extension/subagents/structured-output.ts");
+    const service = new StructuredOutputValidator();
+    try {
+      const cases = [
+        ['{"const":{"constructor":{}}}', '{"constructor":{}}', 'valid'],
+        ['{"const":{"valueOf":1,"toString":2,"__proto__":[{"constructor":0}]}}', '{"__proto__":[{"constructor":0}],"toString":2,"valueOf":1}', 'valid'],
+        ['{"const":{"valueOf":1}}', '{"valueOf":2}', 'invalid'],
+        ['{"enum":[{"constructor":{},"toString":1}]}', '{"toString":1,"constructor":{}}', 'valid'],
+        ['{"enum":[{"constructor":{}}]}', '{"constructor":{"x":1}}', 'invalid'],
+        ['{"type":"array","uniqueItems":true}', '[{"constructor":{}},{"constructor":{}}]', 'invalid'],
+        ['{"type":"array","uniqueItems":true}', '[{"valueOf":1},{"valueOf":2}]', 'valid'],
+        ['{"type":"array","uniqueItems":true}', '[{"__proto__":[-0]},{"__proto__":[0]}]', 'invalid'],
+        ['{"type":"array","uniqueItems":true}', '["__proto__","__proto__"]', 'invalid'],
+        ['{"const":{"hasOwnProperty":{"valueOf":false}}}', '{"hasOwnProperty":{"valueOf":false}}', 'valid'],
+        ['{"const":[-0,{"b":2,"a":1}]}', '[0,{"a":1,"b":2}]', 'valid'],
+        ['{"const":[1,2]}', '[2,1]', 'invalid'],
+      ];
+      for (const [schema, output, expected] of cases) {
+        const p = await service.prepare(schema); assert.equal(p.status, "valid", schema);
+        if (p.status === "valid") assert.equal((await service.validate(p.descriptor, output)).status, expected, `${schema} ${output}`);
+      }
+      const largeEnum = await service.prepare('{"enum":[' + Array.from({ length: 200 }, (_, i) => String(i)).join(',') + ',{"constructor":{}}]}');
+      assert.equal(largeEnum.status, "valid");
+      if (largeEnum.status === "valid") assert.equal((await service.validate(largeEnum.descriptor, '{"constructor":{}}')).status, "valid");
+    } finally { await service.dispose(); }
+  });
+
+  it("SV8 does not falsely pass optimized string uniqueness for __proto__", async () => {
+    const { StructuredOutputValidator } = await import("../pi-extension/subagents/structured-output.ts");
+    const service = new StructuredOutputValidator();
+    try {
+      const p = await service.prepare('{"type":"array","items":{"type":"string"},"uniqueItems":true}');
+      assert.equal(p.status, "valid");
+      if (p.status === "valid") {
+        const duplicate = await service.validate(p.descriptor, '["__proto__","__proto__"]');
+        assert.deepEqual(duplicate, { status: "unavailable", reason: "string-uniqueness-unsupported" });
+        assert.equal((await service.validate(p.descriptor, '["__proto__","other"]')).status, "valid");
+        assert.equal((await service.validate(p.descriptor, '["x","x"]')).status, "invalid");
+      }
+      const referenced = await service.prepare('{"definitions":{"s":{"type":"array","items":{"type":["string"]},"uniqueItems":true}},"$ref":"#/definitions/s"}');
+      assert.equal(referenced.status, "valid");
+      if (referenced.status === "valid") assert.deepEqual(await service.validate(referenced.descriptor, '["__proto__","__proto__"]'), { status: "unavailable", reason: "string-uniqueness-unsupported" });
+    } finally { await service.dispose(); }
+  });
+
+  it("SV9 supports local references to boolean schemas", async () => {
+    const { StructuredOutputValidator } = await import("../pi-extension/subagents/structured-output.ts");
+    const service = new StructuredOutputValidator();
+    try {
+      for (const value of [true, false]) {
+        for (const schema of [
+          `{"definitions":{"f":${value}},"$ref":"#/definitions/f"}`,
+          `{"definitions":{"f":${value},"alias":{"$ref":"#/definitions/f"}},"$ref":"#/definitions/alias"}`,
+          `{"definitions":{"a":{"$id":"#a","allOf":[${value}]}},"$ref":"#a"}`,
+        ]) {
+          const p = await service.prepare(schema); assert.equal(p.status, "valid", schema);
+          if (p.status === "valid") assert.equal((await service.validate(p.descriptor, 'null')).status, value ? "valid" : "invalid", schema);
+        }
+      }
+    } finally { await service.dispose(); }
+  });
+
+  it("SV9 rejects unexpected reference-table shapes and preserves protocol truth", async () => {
+    const { referencedSchemas } = await import("../pi-extension/subagents/structured-output-json.mjs");
+    const root = { refs: { yes: true, no: false, object: { schema: { type: "string" }, root: {} } } };
+    assert.deepEqual(referencedSchemas({ schemaEnv: { root } }), [true, false, { type: "string" }]);
+    for (const refs of [null, [], { x: "unexpected" }, { x: { schema: null, root: {} } }, { x: { schema: true } }]) {
+      assert.throws(() => referencedSchemas({ schemaEnv: { root: { refs } } }), /unexpected Ajv reference/);
+    }
+    const { StructuredOutputValidator } = await import("../pi-extension/subagents/structured-output.ts");
+    class Fake extends EventEmitter {
+      reply: unknown;
+      constructor(reply: unknown) { super(); this.reply = reply; }
+      postMessage() { queueMicrotask(() => this.emit("message", this.reply)); }
+      terminate() { return Promise.resolve(0); }
+    }
+    for (const [reply, reason] of [
+      [{ status: "unavailable", reason: "schema-engine-unsupported" }, "schema-engine-unsupported"],
+      [{ status: "invalid", reason: "schema-engine-unsupported" }, "malformed-reply"],
+      [{ status: "unavailable", reason: "schema-engine-unsupported", extra: true }, "malformed-reply"],
+    ] as const) {
+      const service = new StructuredOutputValidator({ workerFactory: () => new Fake(reply) as any });
+      try { assert.deepEqual(await service.prepare('true'), { status: "unavailable", reason }); }
+      finally { await service.dispose(); }
+    }
+  });
+  it("SV5 rejects a descriptor exceeding the canonical schema limit", async () => {
+    const { StructuredOutputValidator } = await import("../pi-extension/subagents/structured-output.ts");
+    const service = new StructuredOutputValidator();
+    try {
+      const result = await service.prepare('{"const":"' + '\ud800'.repeat(6000) + '"}');
+      assert.equal(result.status, "invalid");
+      if (result.status !== "valid") assert.equal(result.reason, "schema-size");
+    } finally { await service.dispose(); }
+  });
+
+  it("SV6 never silently rounds JSON numbers at schema or output boundaries", async () => {
+    const { StructuredOutputValidator } = await import("../pi-extension/subagents/structured-output.ts");
+    const service = new StructuredOutputValidator();
+    try {
+      for (const text of ['{"const":1e400}', '{"const":1e-400}', '{"const":9007199254740993}', '{"const":0.10000000000000001}']) {
+        const p = await service.prepare(text);
+        assert.equal(p.status, "invalid");
+        if (p.status !== "valid") assert.equal(p.reason, "schema-number-unsupported");
+      }
+      for (const [schema, output] of [['{"const":9007199254740992}', '9007199254740993'], ['{"const":0}', '1e-400'], ['{"const":0.1}', '0.10000000000000001']]) {
+        const p = await service.prepare(schema); assert.equal(p.status, "valid");
+        if (p.status === "valid") assert.deepEqual(await service.validate(p.descriptor, output), { status: "unavailable", reason: "output-number-unsupported" });
+      }
+      const safe = await service.prepare('{"enum":[1,0.1,"1e400",["0.10000000000000001"]]}'); assert.equal(safe.status, "valid");
+      if (safe.status === "valid") for (const value of ['1.0', '1e0', '0.1', '"1e400"', '["0.10000000000000001"]']) assert.equal((await service.validate(safe.descriptor, value)).status, "valid");
+      for (const text of ['{"const":[1e999999999999999999999]}', '{"const":' + '1'.repeat(5000) + '}']) {
+        const p = await service.prepare(text);
+        assert.deepEqual(p, { status: "invalid", reason: "schema-number-unsupported" });
+      }
+      const any = await service.prepare('true');
+      if (any.status === "valid") for (const output of ['[0,1e-9999999999999999999]', '1e400', '1'.repeat(5000)]) {
+        assert.deepEqual(await service.validate(any.descriptor, output), { status: "unavailable", reason: "output-number-unsupported" });
+      }
+      for (const [schema, reason] of [['{"type":"number","multipleOf":0.1}', 'schema-multiple-of-unsupported'], ['{"type":"number","format":"int64"}', 'schema-format-unsupported'], ['{"type":"number","format":"float"}', 'schema-format-unsupported']]) {
+        assert.deepEqual(await service.prepare(schema), { status: "invalid", reason });
+      }
+      const int32 = await service.prepare('{"type":"number","format":"int32"}'); assert.equal(int32.status, "valid");
+      if (int32.status === "valid") {
+        assert.equal((await service.validate(int32.descriptor, '2147483647')).status, "valid");
+        assert.equal((await service.validate(int32.descriptor, '2147483648')).status, "invalid");
+      }
+    } finally { await service.dispose(); }
+  });
+
+  it("SV7 supports local anchors and harmless prototype-named literal data", async () => {
+    const { StructuredOutputValidator } = await import("../pi-extension/subagents/structured-output.ts");
+    const service = new StructuredOutputValidator();
+    try {
+      const anchor = await service.prepare('{"definitions":{"a":{"$id":"#a","type":"string"}},"$ref":"#a"}');
+      assert.equal(anchor.status, "valid");
+      if (anchor.status === "valid") {
+        assert.equal((await service.validate(anchor.descriptor, '"ok"')).status, "valid");
+        assert.equal((await service.validate(anchor.descriptor, '1')).status, "invalid");
+      }
+      assert.deepEqual(await service.prepare('{"definitions":{"a":{"$id":"#a","type":"string"}},"$ref":"#a","type":"number"}'), { status: "invalid", reason: "schema-ref-siblings" });
+      assert.deepEqual(await service.prepare('{"default":{"type":"object","properties":{"__proto__":false}},"$ref":"#/default"}'), { status: "invalid", reason: "schema-prototype-key" });
+      assert.deepEqual(await service.prepare('{"definitions":{"a":{"$id":"#a","type":"object","properties":{"__proto__":false}}},"$ref":"#a"}'), { status: "invalid", reason: "schema-prototype-key" });
+      const literal = await service.prepare('{"const":{"properties":{"__proto__":1}}}');
+      assert.equal(literal.status, "valid");
+      if (literal.status === "valid") assert.equal((await service.validate(literal.descriptor, '{"properties":{"__proto__":1}}')).status, "valid");
+    } finally { await service.dispose(); }
+  });
+  it("SV1 never accepts a numeric own __proto__ against a string property schema", async () => {
+    const { StructuredOutputValidator } = await import("../pi-extension/subagents/structured-output.ts");
+    const service = new StructuredOutputValidator();
+    try {
+      const result = await service.prepare('{"type":"object","properties":{"__proto__":{"type":"string"}}}');
+      if (result.status === "valid") assert.equal((await service.validate(result.descriptor, '{"__proto__":1}')).status, "invalid");
+      else assert.deepEqual(result, { status: "invalid", reason: "schema-prototype-key" });
+    } finally { await service.dispose(); }
+  });
+
+  it("SV1 handles prototype-named properties without false results", async () => {
+    const { StructuredOutputValidator } = await import("../pi-extension/subagents/structured-output.ts");
+    const service = new StructuredOutputValidator();
+    try {
+      const named = await service.prepare('{"type":"object","properties":{"toString":{"type":"string"},"constructor":{"type":"integer"}},"required":["toString"],"additionalProperties":false}');
+      assert.equal(named.status, "valid");
+      if (named.status !== "valid") return;
+      for (const [value, expected] of [['{}', 'invalid'], ['{"toString":"ok"}', 'valid'], ['{"toString":1}', 'invalid'], ['{"toString":"ok","constructor":1}', 'valid'], ['{"toString":"ok","constructor":"x"}', 'invalid']]) {
+        assert.equal((await service.validate(named.descriptor, value)).status, expected);
+      }
+      const optional = await service.prepare('{"type":"object","properties":{"toString":{"type":"string"}}}');
+      assert.equal(optional.status, "valid");
+      if (optional.status === "valid") assert.equal((await service.validate(optional.descriptor, '{}')).status, "valid");
+      const ref = await service.prepare('{"definitions":{"nested":{"type":"object","properties":{"constructor":{"type":"string"}},"required":["constructor"]}},"$ref":"#/definitions/nested"}');
+      assert.equal(ref.status, "valid");
+      if (ref.status === "valid") {
+        assert.equal((await service.validate(ref.descriptor, '{}')).status, "invalid");
+        assert.equal((await service.validate(ref.descriptor, '{"constructor":"ok"}')).status, "valid");
+        assert.equal((await service.validate(ref.descriptor, '{"constructor":5}')).status, "invalid");
+      }
+      const required = await service.prepare('{"type":"object","required":["__proto__"]}');
+      assert.deepEqual(required, { status: "invalid", reason: "schema-invalid" });
+      const scoped = await service.prepare('{"$id":"https://example.test/root","definitions":{"x":{"$id":"nested","type":"string"}},"$ref":"nested"}');
+      assert.equal(scoped.status, "valid");
+      if (scoped.status === "valid") assert.equal((await service.validate(scoped.descriptor, '"ok"')).status, "valid");
+      for (const text of ['{"constructor":false}', '{"toString":false}', '{"__proto__":false}',
+        '{"default":{"constructor":false},"$ref":"#/default"}']) {
+        assert.deepEqual(await service.prepare(text), { status: "invalid", reason: "schema-prototype-keyword" });
+      }
+      for (const text of ['{"type":"object","properties":{"__proto__":{"type":"string"}}}',
+        '{"type":"object","dependencies":{"__proto__":["x"]}}',
+        '{"patternProperties":{"__proto__":false}}', '{"definitions":{"__proto__":false}}',
+        '{"definitions":{"safe":{"type":"object","properties":{"__proto__":false}}},"$ref":"#/definitions/safe"}']) {
+        const result = await service.prepare(text);
+        assert.deepEqual(result, { status: "invalid", reason: "schema-prototype-key" });
+      }
+    } finally { await service.dispose(); }
+  });
+
+  it("SV2 reports evaluation complexity as unavailable rather than invalid", async () => {
+    const { StructuredOutputValidator } = await import("../pi-extension/subagents/structured-output.ts");
+    const service = new StructuredOutputValidator();
+    try {
+      const p = await service.prepare('true');
+      assert.equal(p.status, "valid");
+      if (p.status !== "valid") return;
+      assert.deepEqual(await service.validate(p.descriptor, '['.repeat(257) + '0' + ']'.repeat(257)), { status: "unavailable", reason: "output-complexity" });
+      assert.equal((await service.validate(p.descriptor, '[')).status, "invalid");
+      assert.equal((await service.validate(p.descriptor, '[]')).status, "valid");
+      const malformedSchema = '{"type":"not-real"}';
+      const forged = { ...p.descriptor, schema: malformedSchema, digest: createHash("sha256").update(malformedSchema).digest("hex") };
+      assert.deepEqual(await service.validate(forged, 'null'), { status: "unavailable", reason: "schema-compile" });
+    } finally { await service.dispose(); }
+  });
+
+  it("SV4 canonicalizes object keys recursively without changing arrays or prototype keys", async () => {
+    const { StructuredOutputValidator } = await import("../pi-extension/subagents/structured-output.ts");
+    const service = new StructuredOutputValidator();
+    try {
+      const a = await service.prepare('{"type":"object","properties":{"z":{"enum":[{"__proto__":1,"a":2},3]},"a":{"type":"string"}}}');
+      const b = await service.prepare('{"properties":{"a":{"type":"string"},"z":{"enum":[{"a":2,"__proto__":1},3]}},"type":"object"}');
+      const c = await service.prepare('{"properties":{"a":{"type":"string"},"z":{"enum":[3,{"a":2,"__proto__":1}]}},"type":"object"}');
+      assert.equal(a.status, "valid"); assert.equal(b.status, "valid"); assert.equal(c.status, "valid");
+      if (a.status !== "valid" || b.status !== "valid" || c.status !== "valid") return;
+      assert.equal(a.descriptor.schema, b.descriptor.schema);
+      assert.equal(a.descriptor.digest, b.descriptor.digest);
+      assert.notEqual(a.descriptor.digest, c.descriptor.digest);
+      assert.equal(Object.hasOwn(JSON.parse(a.descriptor.schema).properties.z.enum[0], "__proto__"), true);
+      assert.equal((await service.validate(a.descriptor, '{"z":{"__proto__":1,"a":2}}')).status, "valid");
+    } finally { await service.dispose(); }
+  });
+  it("prepares Draft7 schemas and validates exact JSON without coercion or defaults", async () => {
+    const { StructuredOutputValidator } = await import("../pi-extension/subagents/structured-output.ts");
+    const service = new StructuredOutputValidator();
+    try {
+      const schema = JSON.stringify({ type: "object", required: ["items"], additionalProperties: false, properties: {
+        items: { type: "array", items: { $ref: "#/definitions/item" } }, optional: { type: "string", default: "x" },
+      }, definitions: { item: { enum: ["a", "b"] } } });
+      const prepared = await service.prepare(schema);
+      assert.equal(prepared.status, "valid");
+      if (prepared.status !== "valid") return;
+      assert.equal(Object.isFrozen(prepared.descriptor), true);
+      assert.deepEqual(JSON.parse(prepared.descriptor.schema), JSON.parse(schema));
+      const descriptorSchema = prepared.descriptor.schema;
+      assert.equal((await service.validate(prepared.descriptor, '{"items":["a"]}')).status, "valid");
+      assert.equal(prepared.descriptor.schema, descriptorSchema);
+      for (const value of ['{"items":["c"]}', '{"items":[1]}', '{"items":[],"extra":1}', '{}', '```json\n{}\n```', '{} {}']) {
+        assert.equal((await service.validate(prepared.descriptor, value)).status, "invalid");
+      }
+      assert.equal((await service.validate({ ...prepared.descriptor, schema: "true" }, "null")).status, "invalid");
+      const defaults = await service.prepare('{"type":"object","required":["x"],"properties":{"x":{"type":"integer","default":1}}}');
+      assert.equal(defaults.status, "valid");
+      if (defaults.status === "valid") {
+        assert.equal((await service.validate(defaults.descriptor, '{}')).status, "invalid");
+        assert.equal((await service.validate(defaults.descriptor, '{"x":"1"}')).status, "invalid");
+      }
+      for (const [schemaText, output, expected] of [["true", "null", "valid"], ["false", "null", "invalid"],
+        [JSON.stringify({ type: "string", format: "email" }), '"a@example.com"', "valid"],
+        [JSON.stringify({ type: "string", format: "email" }), '"not-email"', "invalid"]]) {
+        const p = await service.prepare(schemaText);
+        assert.equal(p.status, "valid");
+        if (p.status === "valid") assert.equal((await service.validate(p.descriptor, output)).status, expected);
+      }
+    } finally { await service.dispose(); }
+  });
+
+  it("rejects unsupported schemas and bounded inputs, and respects cancellation and disposal", async () => {
+    const { StructuredOutputValidator } = await import("../pi-extension/subagents/structured-output.ts");
+    const service = new StructuredOutputValidator();
+    for (const [schema, reason] of [['{"$schema":"https://json-schema.org/draft/2020-12/schema"}', "schema-dialect"],
+      ['{"type":"string","format":"invented"}', "schema-format"], ['{"$ref":"https://example.com/schema"}', "schema-reference"],
+      ['{"unknownKeyword":true}', "schema-keyword"], ['{"$async":true}', "async-schema"], ['{', "schema-json"],
+      [' '.repeat(32769), "schema-size"], [JSON.stringify({ enum: Array.from({ length: 11000 }, () => 0) }), "schema-complexity"]]) {
+      const rejected = await service.prepare(schema);
+      assert.equal(rejected.status, "invalid");
+      if (rejected.status !== "valid") assert.equal(rejected.reason, reason);
+    }
+    assert.equal((await service.prepare('{"allOf":' + '['.repeat(80) + 'true' + ']'.repeat(80) + '}')).status, "invalid");
+    const p = await service.prepare('true');
+    assert.equal(p.status, "valid");
+    if (p.status === "valid") assert.deepEqual(await service.validate(p.descriptor, ' '.repeat(16 * 1024 * 1024 + 1)), { status: "unavailable", reason: "output-size" });
+    const controller = new AbortController(); controller.abort();
+    assert.equal((await service.prepare('true', { signal: controller.signal })).status, "cancelled");
+    await service.dispose();
+    assert.equal((await service.prepare('true')).status, "unavailable");
+  });
+
+  it("reports worker start, exit, malformed protocol, and compile timeout distinctly", async () => {
+    const { StructuredOutputValidator } = await import("../pi-extension/subagents/structured-output.ts");
+    class Fake extends EventEmitter {
+      mode: string;
+      constructor(mode: string) { super(); this.mode = mode; }
+      postMessage() {
+        if (this.mode === "exit") queueMicrotask(() => this.emit("exit", 1));
+        if (this.mode === "malformed") queueMicrotask(() => this.emit("message", { status: "valid", extra: true }));
+      }
+      terminate() { return Promise.resolve(0); }
+    }
+    for (const [mode, expected] of [["start", "worker-start"], ["exit", "worker-exit"], ["malformed", "malformed-reply"], ["hang", "timeout"]]) {
+      const service = new StructuredOutputValidator({ deadlineMs: 40, workerFactory: () => {
+        if (mode === "start") throw new Error("missing worker");
+        return new Fake(mode) as any;
+      } });
+      try {
+        const result = await service.prepare('true');
+        assert.equal(result.status, "unavailable");
+        if (result.status !== "valid") assert.equal(result.reason, expected);
+      } finally { await service.dispose(); }
+    }
+  });
+
+  it("retains capacity until termination, ignores duplicate replies, and awaits disposal", async () => {
+    const { StructuredOutputValidator } = await import("../pi-extension/subagents/structured-output.ts");
+    let release!: () => void;
+    const terminated = new Promise<number>(resolve => { release = () => resolve(0); });
+    let starts = 0;
+    class Fake extends EventEmitter {
+      postMessage() { this.emit("message", { status: "valid" }); this.emit("message", { status: "invalid", reason: "schema-invalid" }); }
+      terminate() { return terminated; }
+    }
+    const service = new StructuredOutputValidator({ concurrency: 1, queueLimit: 0, deadlineMs: 1000, workerFactory: () => { starts++; return new Fake() as any; } });
+    const first = service.prepare('true');
+    await Promise.resolve();
+    const second = await service.prepare('true');
+    assert.equal(second.status, "unavailable");
+    if (second.status !== "valid") assert.equal(second.reason, "capacity");
+    let disposed = false;
+    const disposal = service.dispose().then(() => { disposed = true; });
+    await Promise.resolve();
+    assert.equal(disposed, false);
+    assert.equal(starts, 1);
+    release();
+    assert.equal((await first).status, "valid");
+    await disposal;
+    assert.equal(disposed, true);
+  });
+
+  it("retains uncertainty when worker termination fails", async () => {
+    const { StructuredOutputValidator } = await import("../pi-extension/subagents/structured-output.ts");
+    class Fake extends EventEmitter {
+      postMessage() { queueMicrotask(() => this.emit("message", { status: "valid" })); }
+      terminate() { return Promise.reject(new Error("termination failure")); }
+    }
+    const service = new StructuredOutputValidator({ workerFactory: () => new Fake() as any });
+    const result = await service.prepare('true');
+    assert.equal(result.status, "unavailable");
+    if (result.status !== "valid") assert.equal(result.reason, "cleanup-uncertain");
+    const next = await service.prepare('true');
+    assert.equal(next.status, "unavailable");
+    if (next.status !== "valid") assert.equal(next.reason, "cleanup-uncertain");
+    await assert.rejects(service.dispose(), /termination could not be confirmed/);
+  });
+
+  it("cancels queued work and disposes active work without starting queued jobs", async () => {
+    const { StructuredOutputValidator } = await import("../pi-extension/subagents/structured-output.ts");
+    let starts = 0;
+    class Fake extends EventEmitter {
+      postMessage() {}
+      terminate() { return Promise.resolve(0); }
+    }
+    const service = new StructuredOutputValidator({ concurrency: 1, queueLimit: 2, workerFactory: () => { starts++; return new Fake() as any; } });
+    const active = service.prepare('true');
+    const controller = new AbortController();
+    const queued = service.prepare('true', { signal: controller.signal });
+    const queued2 = service.prepare('true');
+    const overflow = await service.prepare('true');
+    assert.equal(overflow.status, "unavailable");
+    if (overflow.status !== "valid") assert.equal(overflow.reason, "capacity");
+    controller.abort();
+    assert.equal((await queued).status, "cancelled");
+    await service.dispose();
+    assert.equal((await active).status, "cancelled");
+    assert.equal((await queued2).status, "cancelled");
+    assert.equal(starts, 1);
+  });
+
+  it("bounds catastrophic validation and releases workers on cancellation", async () => {
+    const { StructuredOutputValidator } = await import("../pi-extension/subagents/structured-output.ts");
+    const service = new StructuredOutputValidator({ deadlineMs: 250 });
+    try {
+      const p = await service.prepare('{"type":"string","pattern":"^(a+)+$"}');
+      assert.equal(p.status, "valid");
+      if (p.status !== "valid") return;
+      const result = await service.validate(p.descriptor, JSON.stringify('a'.repeat(10000) + '!'));
+      assert.equal(result.status, "unavailable");
+      assert.equal(result.reason, "timeout");
+      const controller = new AbortController();
+      const pending = service.validate(p.descriptor, JSON.stringify('a'.repeat(10000) + '!'), { signal: controller.signal });
+      controller.abort();
+      assert.equal((await pending).status, "cancelled");
+    } finally { await service.dispose(); }
+  });
+});
+
 describe("delegation tree limits", () => {
   for (const kind of ["configuration", "state", "grant"]) {
     it(`rejects a FIFO delegation ${kind} without blocking`, { skip: process.platform === "win32" }, async () => {

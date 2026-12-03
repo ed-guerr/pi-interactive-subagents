@@ -5,10 +5,32 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { shellEscape } from "./mux.ts";
 import { applySandboxToParts as applyLaunchSandboxToParts, buildSubagentEnvParts, statusAllowedByLoadout } from "./launch-policy.ts";
 import { exitTail, type LaunchDependencies } from "./launch.ts";
-import { countSessionEntryLines, type SubagentLoadout } from "./session.ts";
+import { countSessionEntryLines, writePrivateGuidance, type SubagentLoadout } from "./session.ts";
 import { getSubagentActivityFile } from "./activity.ts";
 import { createStatusState } from "./status.ts";
-import type { RunningSubagent } from "./runtime.ts";
+import { canonicalResultSessionPath, type RunningSubagent } from "./runtime.ts";
+import { readStructuredContract, type StructuredContractMarker } from "./structured-output-contract.ts";
+import { StructuredOutputValidator } from "./structured-output.ts";
+
+/** Per-extension-instance coordination; not a cross-process ownership lease. */
+export function createResumeSessionGuard() {
+  const inflight = new Map<string, "preparing" | "uncertain">();
+  async function run<T>(session: string, launch: (markBackendUncertain: () => void) => Promise<T>): Promise<T> {
+    const canonical = canonicalResultSessionPath(session);
+    if (inflight.has(canonical)) throw new Error("Session resume is busy or its previous launch outcome is uncertain; inspect before retrying");
+    inflight.set(canonical, "preparing");
+    try {
+      const result = await launch(() => inflight.set(canonical, "uncertain"));
+      inflight.delete(canonical);
+      return result;
+    } catch (cause) {
+      if (inflight.get(canonical) === "preparing") inflight.delete(canonical);
+      else throw new Error("Resume backend launch outcome is uncertain; session remains blocked in this process; inspect before retrying", { cause });
+      throw cause;
+    }
+  }
+  return { run };
+}
 
 // Resuming a finished session is always autonomous: the relaunched agent runs
 // its follow-up task to completion and the harness delivers the result as a
@@ -25,21 +47,39 @@ export interface ResumeLaunchRequest {
   loadout: SubagentLoadout;
   id: string;
   startTime: number;
+  expectedStructuredOutput?: StructuredContractMarker;
 }
 export type ResumeLaunchDependencies = Pick<LaunchDependencies, "backend" | "waitForShell" | "register" | "subagentsDir"> & {
   configuration: Pick<LaunchDependencies["configuration"], "getArtifactDir" | "getToolExtensionPath">;
+  markBackendUncertain?: () => void;
 };
 
 export async function resumeSubagent(
-  { name, message, sessionFile: sessionPath, loadout: originalLoadout, id, startTime }: ResumeLaunchRequest,
+  { name, message, sessionFile: sessionPath, loadout: originalLoadout, id, startTime, expectedStructuredOutput }: ResumeLaunchRequest,
   ctx: { cwd?: string; sessionManager: { getSessionId(): string; getSessionDir(): string; getSessionFile?(): string | null } },
   deps: ResumeLaunchDependencies,
 ): Promise<{ running: RunningSubagent; entryCountBefore: number }> {
   const { autoExit, interactive } = resolveResumeLaunchBehavior();
+  const sameMarker = (marker: unknown) => {
+    if (expectedStructuredOutput === undefined) return marker === undefined;
+    const m = marker as any, e = expectedStructuredOutput as any;
+    return !!m && !!e && Object.keys(m).sort().join(",") === "digest,version" && Object.keys(e).sort().join(",") === "digest,version" && m.version === 1 && e.version === 1 && m.digest === e.digest && typeof e.digest === "string" && /^[a-f0-9]{64}$/.test(e.digest);
+  };
+  if (!sameMarker(originalLoadout.structuredOutput)) throw new Error("Structured output required marker mismatch");
+  const descriptor = readStructuredContract(sessionPath, expectedStructuredOutput);
+  if (descriptor) {
+    const validator = new StructuredOutputValidator();
+    try {
+      const prepared = await validator.prepare(descriptor.schema);
+      if (prepared.status !== "valid" || prepared.descriptor.digest !== descriptor.digest || prepared.descriptor.schema !== descriptor.schema) throw new Error("Retained structured schema cannot be prepared");
+    } finally { await validator.dispose(); }
+  }
   const parentSession = ctx.sessionManager.getSessionFile?.();
   if (!parentSession && process.env.PI_SUBAGENT_TREE_GRANT) throw new Error("Inherited delegation grant requires a persistent parent session");
   const tree = parentSession ? await openDelegationTree({ cwd: ctx.cwd!, sessionFile: parentSession, inherited: process.env.PI_SUBAGENT_TREE_GRANT, legacyChild: process.env.PI_SUBAGENT === "1" }) : null;
-  const managed = tree ? await reserveResume(tree, sessionPath, randomBytes(16).toString("hex")) : undefined;
+  const managed = tree ? await reserveResume(tree, sessionPath, randomBytes(16).toString("hex"), loadout => {
+    if (!sameMarker(loadout.structuredOutput)) throw new Error("Authenticated structured output marker mismatch");
+  }) : undefined;
   let phase: "preparing" | "backend-uncertain" = "preparing";
   try {
   if (!managed) assertUnmanagedResume(sessionPath, originalLoadout, ctx.cwd, !!parentSession || !ctx.sessionManager.getSessionFile);
@@ -55,12 +95,12 @@ export async function resumeSubagent(
   // command in after the shell is ready.
   const resumeOnePhase = deps.backend.getMuxBackend() === "rex";
   let surface: string | undefined;
-  if (!resumeOnePhase) {
+  if (!resumeOnePhase && !descriptor) {
     phase = "backend-uncertain";
+    deps.markBackendUncertain?.();
     surface = deps.backend.createSurface(name);
     await deps.waitForShell();
   }
-
   // Build pi resume command
   const parts = ["pi", "--session", shellEscape(sessionPath)];
 
@@ -77,7 +117,8 @@ export async function resumeSubagent(
   applyLaunchSandboxToParts(parts, loadout, { artifactDir, name }, deps.configuration.getToolExtensionPath);
 
   let resumeMsgFile: string | undefined;
-  if (message) {
+  const resumeMessage = message + (descriptor ? `\n\nYour final assistant response must be exactly one JSON value matching this JSON schema; do not use Markdown fences or extra text:\n${descriptor.schema}` : "");
+  if (resumeMessage) {
     const msgTimestamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
     resumeMsgFile = join(
       artifactDir,
@@ -87,10 +128,10 @@ export async function resumeSubagent(
         .replace(/[^a-z0-9\s-]/g, "")
         .replace(/\s+/g, "-")
         .replace(/-+/g, "-")
-        .replace(/^-|-$/g, "") || "resume"}-${msgTimestamp}.md`,
+        .replace(/^-|-$/g, "") || "resume"}-${msgTimestamp}${descriptor ? `-${randomBytes(16).toString("hex")}` : ""}.md`,
     );
-    mkdirSync(dirname(resumeMsgFile), { recursive: true });
-    writeFileSync(resumeMsgFile, message, "utf8");
+    if (descriptor) writePrivateGuidance(resumeMsgFile, resumeMessage);
+    else { mkdirSync(dirname(resumeMsgFile), { recursive: true }); writeFileSync(resumeMsgFile, resumeMessage, "utf8"); }
     parts.push(shellEscape(`@${resumeMsgFile}`));
   }
 
@@ -117,6 +158,12 @@ export async function resumeSubagent(
   // operate where they did before.
   const resumeCdPrefix = loadout.cwd ? `cd ${shellEscape(loadout.cwd)} && ` : "";
 
+  if (!resumeOnePhase && descriptor) {
+    phase = "backend-uncertain";
+    deps.markBackendUncertain?.();
+    surface = deps.backend.createSurface(name);
+    await deps.waitForShell();
+  }
   const command = `${resumeCdPrefix}${resumeEnvPrefix}${parts.join(" ")}${exitTail(resumeOnePhase)}`;
   const launchScriptFile = join(
     artifactDir,
@@ -136,6 +183,7 @@ export async function resumeSubagent(
     ...(resumeMsgFile ? [`# Resume message file: ${resumeMsgFile}`] : []),
   ].join("\n");
   phase = "backend-uncertain";
+  deps.markBackendUncertain?.();
   if (resumeOnePhase) {
     surface = deps.backend.spawnSurfaceOnePhase(name, command, {
       scriptPath: launchScriptFile,
@@ -160,6 +208,7 @@ export async function resumeSubagent(
     launchScriptFile,
     activityFile,
     delegationReservation: managed?.reservation,
+    ...(expectedStructuredOutput ? { structuredOutput: expectedStructuredOutput, entryCountBefore } : {}),
     interactive,
     onePhase: resumeOnePhase,
     statusState: createStatusState({

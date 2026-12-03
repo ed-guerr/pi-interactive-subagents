@@ -17,11 +17,11 @@ import {
 import { homedir } from "node:os";
 import { SPAWNING_TOOLS, buildSubagentToolAllowlist, applySandboxToParts as applyLaunchSandboxToParts, buildPiPromptArgs, buildSubagentEnvParts } from "./launch-policy.ts";
 export { buildSubagentEnvParts } from "./launch-policy.ts";
-import { launchSubagent, resolveEffectiveSessionMode, resolveLaunchBehavior, resolveEffectiveInteractive, type AgentDefaults, type SubagentSessionMode, type LaunchDependencies } from "./launch.ts";
-import { resumeSubagent, resolveResumeLaunchBehavior } from "./resume.ts";
+import { launchSubagent, preflightStructuredOutput, resolveEffectiveSessionMode, resolveLaunchBehavior, resolveEffectiveInteractive, type AgentDefaults, type SubagentSessionMode, type LaunchDependencies } from "./launch.ts";
+import { createResumeSessionGuard, resumeSubagent, resolveResumeLaunchBehavior } from "./resume.ts";
 import { createLiveSubagentRuntime } from "./live-runtime.ts";
-import { publishWatchedResult } from "./results.ts";
-import { captureCliTranscript, watchSubagent as watchRuntimeSubagent, type RunningSubagent, type SubagentResult, type WatcherDependencies } from "./runtime.ts";
+import { captureStructuredResultSnapshot, createStructuredResultPublicationOwner, publishWatchedResult } from "./results.ts";
+import { canonicalResultSessionPath, captureCliTranscript, watchSubagent as watchRuntimeSubagent, type RunningSubagent, type SubagentResult, type WatcherDependencies } from "./runtime.ts";
 import {
   isMuxAvailable,
   muxSetupHint,
@@ -41,6 +41,7 @@ import {
   readNameRegistry,
   readSubagentLoadout,
   registerName,
+  registerRequiredName,
   resolveNameInRegistry,
   type SessionStats,
   type SubagentLoadout,
@@ -112,6 +113,7 @@ const SubagentParams = Type.Object({
         "Has no effect on which agent runs — use `agent` for that.",
     }),
   ),
+  outputSchema: Type.Optional(Type.String({ description: "Draft 7 JSON schema document as JSON text for the final response" })),
   model: Type.Optional(Type.String({ description: "Model override (overrides agent default)" })),
   cwd: Type.Optional(
     Type.String({
@@ -984,28 +986,42 @@ const watcherDependencies: WatcherDependencies = {
   release: (id: string) => compactionWatcher.release(id),
 };
 
-function watchSubagent(running: RunningSubagent, signal: AbortSignal): Promise<SubagentResult> {
-  return watchRuntimeSubagent(running, signal, watcherDependencies);
+function watchSubagent(running: RunningSubagent, signal: AbortSignal, captureBeforeRelease?: () => void): Promise<SubagentResult> {
+  return watchRuntimeSubagent(running, signal, { ...watcherDependencies, captureBeforeRelease });
 }
 
 export default function subagentsExtension(pi: ExtensionAPI) {
+  const newResultOwner = () => createStructuredResultPublicationOwner({
+    send: message => pi.sendMessage(message, { triggerTurn: true, deliverAs: "steer" }),
+    diagnose: operation => console.error(`Subagent ${operation}; validator cleanup may be uncertain.`),
+  });
+  let resultOwner = newResultOwner();
+  const resumeGuard = createResumeSessionGuard();
   function watchAndPublish(running: RunningSubagent, signal: AbortSignal, options: { resumed: boolean; entryCountBefore?: number; sessionId?: string }) {
+    const owner = resultOwner;
+    let captured: ReturnType<typeof captureStructuredResultSnapshot> | undefined;
+    const capture = () => {
+      if (running.structuredOutput !== undefined && !captured) captured = captureStructuredResultSnapshot(running, options.resumed ? options.entryCountBefore : running.entryCountBefore);
+    };
+    const reportPublicationError = (error: any) => {
+      // Never print exception text or emit a contradictory fallback after uncertainty.
+      const code = error?.code ?? error?.cause?.code;
+      const safeCode = typeof code === "string" && /^[A-Z0-9_]{1,32}$/.test(code) ? ` (${code})` : "";
+      const ref = running.sessionFile.replace(/[\x00-\x1f\x7f]/g, "?").slice(0, 4096);
+      const attempt = running.id.replace(/[\x00-\x1f\x7f]/g, "?").slice(0, 1024);
+      console.error(`Subagent result publication or notification failed${safeCode} for attempt ${JSON.stringify(attempt)}; inspect ${JSON.stringify(ref + ".results")}. Delivery may be uncertain.`);
+    };
     const deliver = (result: SubagentResult) => {
       try { updateWidget(); } catch { console.error("Subagent widget refresh failed."); }
       try {
-        publishWatchedResult(running, result, options, message => {
-          pi.sendMessage(message, { triggerTurn: true, deliverAs: "steer" });
-        });
-      } catch (error: any) {
-        // Never print exception text (which can contain prompts or credentials),
-        // or emit a contradictory fallback after an uncertain send.
-        const code = error?.code ?? error?.cause?.code;
-        const safeCode = typeof code === "string" && /^[A-Z0-9_]{1,32}$/.test(code) ? ` (${code})` : "";
-        const ref = running.sessionFile.replace(/[\x00-\x1f\x7f]/g, "?").slice(0, 4096);
-        console.error(`Subagent result publication or notification failed${safeCode}; inspect ${JSON.stringify(ref + ".results")}. Delivery may be uncertain.`);
-      }
+        if (running.structuredOutput !== undefined) {
+          void owner.publish(running, result, { ...options, entryCountBefore: undefined, snapshot: captured }).catch(reportPublicationError);
+        } else {
+          publishWatchedResult(running, result, options, message => pi.sendMessage(message, { triggerTurn: true, deliverAs: "steer" }));
+        }
+      } catch (error: any) { reportPublicationError(error); }
     };
-    void watchSubagent(running, signal).then(deliver, () => deliver({
+    void watchSubagent(running, signal, capture).then(deliver, () => deliver({
       name: running.name, task: running.task, summary: "Watcher failed.",
       outputKind: "missing", error: "watcher failed", exitCode: 1,
       elapsed: Math.floor((Date.now() - running.startTime) / 1000), sessionFile: running.sessionFile,
@@ -1013,7 +1029,10 @@ export default function subagentsExtension(pi: ExtensionAPI) {
   }
   latestPi = pi;
   // Capture the UI context for widget updates
-  pi.on("session_start", (_event, ctx) => {
+  pi.on("session_start", async (_event, ctx) => {
+    const previousOwner = resultOwner;
+    resultOwner = newResultOwner();
+    const closingOwner = previousOwner.close();
     latestCtx = ctx;
     // pi runs multiple sessions in one process. A prior session's shutdown
     // aborts the shared module poll-abort controller; install a fresh one so
@@ -1023,10 +1042,12 @@ export default function subagentsExtension(pi: ExtensionAPI) {
     if (!prevAbort || prevAbort.signal.aborted) {
       (globalThis as any)[POLL_ABORT_KEY] = new AbortController();
     }
+    await closingOwner;
   });
 
   // Clean up on session shutdown
-  pi.on("session_shutdown", (_event, _ctx) => {
+  pi.on("session_shutdown", async (_event, _ctx) => {
+    const closingOwner = resultOwner.close();
     if (widgetInterval) {
       clearInterval(widgetInterval);
       widgetInterval = null;
@@ -1043,6 +1064,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
       agent.abortController?.abort();
     }
     liveRuntime.clearRunning();
+    await closingOwner;
   });
 
   // The spawning tools are always registered here. Whether a child process can
@@ -1139,6 +1161,12 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           };
         }
 
+        // Preflight before mux checks or name reservation; never silently
+        // launch an unstructured child for a structured request.
+        if (params.outputSchema !== undefined) {
+          await preflightStructuredOutput(params.outputSchema, loadAgentDefaults(params.agent)?.cli, _signal);
+        }
+
         // Validate prerequisites (need mux + a session file to derive the
         // artifact dir that hosts this session's name registry).
         if (!isMuxAvailable()) {
@@ -1170,6 +1198,9 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         // whole session, running or finished. Reserve the chosen name
         // synchronously (before any await) so parallel spawns don't collide.
         let reservedName: string | null = null;
+        if (params.name?.trim() && readNameRegistry(parentArtifactDir)[params.name.trim()]?.structuredOutput !== undefined) {
+          throw new Error("A structured subagent already owns that registered name; choose another name");
+        }
         if (!params.name?.trim()) {
           const registryNames = new Set(Object.keys(readNameRegistry(parentArtifactDir)));
           params.name = uniqueRunningName(params.agent, registryNames);
@@ -1182,7 +1213,10 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         // from then on uniqueRunningName tracks it via the running map.
         let running;
         try {
-          running = await launchSubagent(params, ctx, undefined, launchDependencies);
+          running = await launchSubagent(params, ctx, { signal: _signal }, {
+            ...launchDependencies,
+            registerStructured: (sessionFile, structuredOutput) => registerRequiredName(parentArtifactDir, params.name!, { sessionFile, sessionId: null, structuredOutput }),
+          });
         } finally {
           if (reservedName) liveRuntime.releaseName(reservedName);
         }
@@ -1190,7 +1224,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         // Persist name → session so subagent_message({ name }) can resume this
         // subagent after it finishes (and after a pi restart). Done at launch,
         // not completion, so the handle exists even if the parent dies mid-run.
-        registerName(parentArtifactDir, running.name, {
+        if (!running.structuredOutput) registerName(parentArtifactDir, running.name, {
           sessionFile: running.sessionFile,
           sessionId: getSessionId(running.sessionFile),
         });
@@ -1502,8 +1536,9 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 
         // Guard: never resume a session that is still running — two processes
         // mutating the same .jsonl corrupts it. Steer it by name instead.
+        const canonicalSession = canonicalResultSessionPath(sessionPath);
         for (const r of runningSubagents.values()) {
-          if (resolve(r.sessionFile) === resolve(sessionPath)) {
+          if (canonicalResultSessionPath(r.sessionFile) === canonicalSession) {
             const err = `Subagent "${requestedName}" is still running as "${r.name}". Your message will steer it; resending as a steer.`;
             return handleSubagentSteer({ name: r.name, message: params.message });
           }
@@ -1512,7 +1547,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         // Reconstruct the sandbox from the snapshot written at spawn time.
         // Without it we cannot safely resume: relaunching bare would load every
         // global extension + the full toolset. Refuse rather than escalate.
-        const loadout = readSubagentLoadout(sessionPath);
+        const loadout = readSubagentLoadout(sessionPath, entry.structuredOutput !== undefined);
         if (!loadout) {
           const err =
             `Cannot safely resume "${requestedName}": no sandbox snapshot found for this session ` +
@@ -1524,9 +1559,9 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 
         const resumedSessionId = entry.sessionId ?? getSessionId(sessionPath) ?? requestedName;
 
-        const { running, entryCountBefore } = await resumeSubagent(
-          { name, message, sessionFile: sessionPath, loadout, id, startTime }, ctx, launchDependencies,
-        );
+        const { running, entryCountBefore } = await resumeGuard.run(sessionPath, markBackendUncertain => resumeSubagent(
+          { name, message, sessionFile: sessionPath, loadout, id, startTime, expectedStructuredOutput: entry.structuredOutput }, ctx, { ...launchDependencies, markBackendUncertain },
+        ));
         startWidgetRefresh();
         startStatusRefresh(pi);
 

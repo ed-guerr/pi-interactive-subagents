@@ -4,8 +4,12 @@ import {
   copyFileSync,
   constants,
   fstatSync,
+  fsyncSync,
   existsSync,
   mkdirSync,
+  linkSync,
+  lstatSync,
+  unlinkSync,
   openSync,
   readFileSync,
   readSync,
@@ -16,6 +20,34 @@ import {
 } from "node:fs";
 import { randomBytes, randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
+import type { StructuredContractMarker } from "./structured-output-contract.ts";
+
+/** Create a private, exclusive guidance artifact without following a final symlink. */
+export function writePrivateGuidance(path: string, text: string): void {
+  if (!constants.O_NOFOLLOW || !constants.O_NONBLOCK || !constants.O_DIRECTORY) throw new Error("Safe structured guidance writes unavailable");
+  mkdirSync(dirname(path), { recursive: true });
+  const dir = openSync(dirname(path), constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  let fd: number | undefined, owned: ReturnType<typeof fstatSync> | undefined;
+  try {
+    fd = openSync(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
+    owned = fstatSync(fd);
+    writeFileSync(fd, text, "utf8"); fsyncSync(fd);
+    closeSync(fd); fd = undefined;
+    fsyncSync(dir);
+  } catch (cause) {
+    const failures: unknown[] = [cause];
+    if (fd !== undefined) { try { closeSync(fd); } catch (error) { failures.push(error); } }
+    if (owned) {
+      try {
+        const current = lstatSync(path);
+        if (current.dev !== owned.dev || current.ino !== owned.ino) throw new Error("Guidance artifact ownership changed");
+        unlinkSync(path); fsyncSync(dir);
+      } catch (error: any) { if (error?.code !== "ENOENT") failures.push(error); }
+    }
+    if (failures.length > 1) throw new AggregateError(failures, "Structured guidance write failed and cleanup is uncertain");
+    throw cause;
+  } finally { closeSync(dir); }
+}
 
 export interface SessionEntry {
   type: string;
@@ -96,6 +128,8 @@ export function seedSubagentSessionFile(params: {
  * deleted.
  */
 export interface SubagentLoadout {
+  /** Required marker for structured sessions; checked against the private contract. */
+  structuredOutput?: StructuredContractMarker;
   /** Agent profile name (for PI_SUBAGENT_AGENT); null for agentless spawns. */
   agent: string | null;
   /** The `--tools` allowlist string, or null when the spawn was unrestricted. */
@@ -123,7 +157,40 @@ export function loadoutSidecarPath(sessionFile: string): string {
   return `${sessionFile}.loadout.json`;
 }
 
+function publishPrivateTemp(temp: string, text: string, publish: () => void): void {
+  writePrivateGuidance(temp, text);
+  const owned = lstatSync(temp);
+  let failure: unknown;
+  try { publish(); } catch (error) { failure = error; }
+  try {
+    const current = lstatSync(temp);
+    if (current.dev !== owned.dev || current.ino !== owned.ino) throw new Error("Temporary artifact ownership changed");
+    unlinkSync(temp);
+    const dir = openSync(dirname(temp), constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+    try { fsyncSync(dir); } finally { closeSync(dir); }
+  } catch (error: any) {
+    if (error?.code !== "ENOENT") {
+      if (failure) throw new AggregateError([failure, error], "Publication failed and temporary cleanup is uncertain");
+      throw error;
+    }
+  }
+  if (failure) throw failure;
+}
+
 /** Persist a subagent's resolved sandbox loadout beside its session file. */
+export function writeRequiredSubagentLoadout(sessionFile: string, loadout: SubagentLoadout): void {
+  if (!constants.O_NOFOLLOW) throw new Error("Safe loadout writes unavailable");
+  const serialized = JSON.stringify(loadout);
+  if (Buffer.byteLength(serialized, "utf8") > 2 * 1024 * 1024) throw new Error("Required loadout exceeds read size bound");
+  const directory = dirname(sessionFile);
+  const temp = join(directory, `.loadout-pending-${randomBytes(16).toString("hex")}`);
+  publishPrivateTemp(temp, serialized, () => {
+    linkSync(temp, loadoutSidecarPath(sessionFile));
+    const dir = openSync(directory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+    try { fsyncSync(dir); } finally { closeSync(dir); }
+  });
+}
+
 export function writeSubagentLoadout(sessionFile: string, loadout: SubagentLoadout): void {
   try {
     writeFileSync(loadoutSidecarPath(sessionFile), JSON.stringify(loadout), "utf8");
@@ -134,7 +201,7 @@ export function writeSubagentLoadout(sessionFile: string, loadout: SubagentLoado
 }
 
 /** Read a subagent's loadout snapshot, or null if absent/unparseable. */
-export function readSubagentLoadout(sessionFile: string): SubagentLoadout | null {
+export function readSubagentLoadout(sessionFile: string, requirePrivate = false): SubagentLoadout | null {
   try {
     if (!constants.O_NONBLOCK || !constants.O_NOFOLLOW) return null;
     const fd = openSync(loadoutSidecarPath(sessionFile), constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
@@ -147,6 +214,7 @@ export function readSubagentLoadout(sessionFile: string): SubagentLoadout | null
       if (n !== before.size || after.size !== before.size || after.mtimeMs !== before.mtimeMs || after.ctimeMs !== before.ctimeMs) return null;
       const parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(data.subarray(0, n)));
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+      if ((requirePrivate || parsed.structuredOutput !== undefined) && (before.nlink !== 1 || after.nlink !== 1 || (before.mode & 0o7777) !== 0o600 || (after.mode & 0o7777) !== 0o600 || (typeof process.getuid === "function" && after.uid !== process.getuid()))) return null;
       return parsed as SubagentLoadout;
     } finally { closeSync(fd); }
   } catch {
@@ -168,6 +236,7 @@ export interface NameRegistryEntry {
   sessionFile: string;
   /** Canonical session header id (kept for display/lineage). */
   sessionId: string | null;
+  structuredOutput?: StructuredContractMarker;
 }
 
 export type NameRegistry = Record<string, NameRegistryEntry>;
@@ -177,17 +246,27 @@ export function nameRegistryPath(artifactDir: string): string {
   return join(artifactDir, "subagent-registry.json");
 }
 
+function readRegistryStrict(artifactDir: string): NameRegistry {
+  if (!constants.O_NONBLOCK || !constants.O_NOFOLLOW) throw new Error("Safe registry reads unavailable");
+  let fd: number;
+  try { fd = openSync(nameRegistryPath(artifactDir), constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW); }
+  catch (error: any) { if (error?.code === "ENOENT") return Object.create(null); throw error; }
+  try {
+    const before = fstatSync(fd);
+    if (!before.isFile() || before.nlink !== 1 || before.size > 2 * 1024 * 1024 || (before.mode & 0o022) || (typeof process.getuid === "function" && before.uid !== process.getuid())) throw new Error("Unsafe name registry");
+    const data = Buffer.alloc(before.size + 1); let n = 0;
+    while (n < data.length) { const count = readSync(fd, data, n, data.length - n, n); if (!count) break; n += count; }
+    const after = fstatSync(fd);
+    if (n !== before.size || after.size !== before.size || after.mtimeMs !== before.mtimeMs || after.ctimeMs !== before.ctimeMs) throw new Error("Name registry changed during read");
+    const parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(data.subarray(0, n)));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Invalid name registry");
+    return Object.assign(Object.create(null), parsed);
+  } finally { closeSync(fd); }
+}
+
 /** Read a spawner session's name registry, or {} if absent/corrupt. */
 export function readNameRegistry(artifactDir: string): NameRegistry {
-  try {
-    const p = nameRegistryPath(artifactDir);
-    if (!existsSync(p)) return {};
-    const parsed = JSON.parse(readFileSync(p, "utf8"));
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-    return parsed as NameRegistry;
-  } catch {
-    return {};
-  }
+  try { return { ...readRegistryStrict(artifactDir) }; } catch { return {}; }
 }
 
 /**
@@ -195,6 +274,25 @@ export function readNameRegistry(artifactDir: string): NameRegistry {
  * Writes atomically (temp file + rename) so a concurrent reader never sees a
  * partial registry.
  */
+export function registerRequiredName(artifactDir: string, name: string, entry: NameRegistryEntry): void {
+  mkdirSync(artifactDir, { recursive: true });
+  const path = nameRegistryPath(artifactDir);
+  let registry: NameRegistry;
+  try { registry = readRegistryStrict(artifactDir); }
+  catch (cause) { throw new Error("Cannot safely update structured name registry", { cause }); }
+  if (Object.hasOwn(registry, name)) throw new Error("Structured name already registered");
+  registry = Object.assign(Object.create(null), registry);
+  registry[name] = entry;
+  const serialized = JSON.stringify(registry);
+  if (Buffer.byteLength(serialized, "utf8") > 2 * 1024 * 1024) throw new Error("Required registry exceeds read size bound");
+  const tmp = `${path}.tmp-${randomBytes(16).toString("hex")}`;
+  publishPrivateTemp(tmp, serialized, () => {
+    renameSync(tmp, path);
+    const dir = openSync(artifactDir, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+    try { fsyncSync(dir); } finally { closeSync(dir); }
+  });
+}
+
 export function registerName(
   artifactDir: string,
   name: string,
@@ -202,11 +300,16 @@ export function registerName(
 ): void {
   try {
     mkdirSync(artifactDir, { recursive: true });
-    const registry = readNameRegistry(artifactDir);
+    const registry = readRegistryStrict(artifactDir);
+    // A legacy best-effort registration must not erase the independent marker
+    // of a previously registered structured session.
+    if (registry[name]?.structuredOutput !== undefined) throw new Error("Structured name already registered");
     registry[name] = entry;
     const p = nameRegistryPath(artifactDir);
     const tmp = `${p}.tmp-${process.pid}-${Math.random().toString(16).slice(2, 8)}`;
-    writeFileSync(tmp, JSON.stringify(registry, null, 2), "utf8");
+    const serialized = JSON.stringify(registry, null, 2);
+    if (Buffer.byteLength(serialized, "utf8") > 2 * 1024 * 1024) throw new Error("Name registry exceeds read size bound");
+    writeFileSync(tmp, serialized, { encoding: "utf8", mode: 0o600, flag: "wx" });
     renameSync(tmp, p);
   } catch {
     // Best-effort: a failed registration only means resume-by-name won't find

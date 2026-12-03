@@ -1,7 +1,9 @@
 import { createHash, randomBytes } from "node:crypto";
 import { dirname, join } from "node:path";
 import { constants, closeSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readSync, unlinkSync, writeFileSync } from "node:fs";
-import { canonicalResultSessionPath, extractAssistantEvidence, type RunningSubagent, type SubagentResult, type CliTranscript } from "./runtime.ts";
+import { canonicalResultSessionPath, extractAssistantEvidence, extractStructuredFinalResponse, type RunningSubagent, type SubagentResult, type CliTranscript } from "./runtime.ts";
+import { readStructuredContract } from "./structured-output-contract.ts";
+import { StructuredOutputValidator, type Outcome, type SchemaDescriptor } from "./structured-output.ts";
 import { getNewEntries } from "./session.ts";
 
 const SUMMARY_LIMIT = 8 * 1024;
@@ -27,8 +29,9 @@ function syncDir(path: string) {
   try { fsyncSync(fd); } finally { closeSync(fd); }
 }
 function readPrivate(path: string, max: number): Buffer {
+  if (!constants.O_NONBLOCK || !constants.O_NOFOLLOW) throw new Error("Safe artifact reads unavailable");
   const before = validateNode(path, "file");
-  const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW || 0));
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
   try {
     const st = fstatSync(fd);
     if (!st.isFile() || st.dev !== before.dev || st.ino !== before.ino || st.nlink !== 1 || (st.mode & 0o7777) !== 0o600 || (uid() !== undefined && st.uid !== uid()) || st.size > max) throw new Error(`Invalid artifact bounds or identity: ${path}`);
@@ -69,11 +72,78 @@ function binding(running: RunningSubagent) {
 type Binding = ReturnType<typeof binding>;
 type Output = { state: "available" | "overflow" | "missing"; kind: "assistant" | "cli-capture" | "missing"; bytes: number; sha256?: string; path?: string };
 export interface AttemptEnvelope {
-  version: 1; binding: Binding; outcome: "complete" | "unknown" | "failed" | "cancelled";
+  version: 1 | 2; binding: Binding; outcome: "complete" | "unknown" | "failed" | "cancelled";
   failure: "runtime" | "provider" | "extraction" | "reported-exit" | "watcher-cancelled" | "assistant-aborted" | null;
   process: { reportedExitCode: number | null; osExit: "unavailable" };
-  verification: "unavailable"; workspace: "unavailable"; checks: "unavailable";
+  verification: "unavailable" | StructuredVerification; workspace: "unavailable"; checks: "unavailable";
   summary: string; output: Output; transcript: CliTranscript | null; resumed: boolean; sessionId: string | null;
+}
+type StructuredVerification = { status: "valid" | "invalid" | "unavailable" | "cancelled"; reason: string | null; schemaDigest: string; contract: "available" | "unavailable"; start: number; end: number; input: { state: "available"; bytes: number; sha256: string } | { state: "missing" } };
+type StructuredSnapshot = Readonly<{ binding: Readonly<Binding>; schemaDigest: string; descriptor: SchemaDescriptor | undefined; start: number; end: number; output: string | undefined; contract: "available" | "unavailable"; evidence: "available" | "unavailable" }>;
+type StructuredProof = Readonly<{ snapshot: StructuredSnapshot; outcome: Readonly<Outcome> }>;
+const unavailableReasons = ["validation-error", "output-complexity", "output-number-unsupported", "schema-compile", "schema-engine-unsupported", "string-uniqueness-unsupported", "disposed", "cleanup-uncertain", "capacity", "timeout", "malformed-reply", "worker-error", "worker-exit", "worker-start", "output-size", "contract-unavailable", "evidence-unavailable", "validator-failed", "validator-input-invalid"];
+function validVerification(v: any, o: Output): v is StructuredVerification {
+  if (!exactKeys(v, ["status", "reason", "schemaDigest", "contract", "start", "end", "input"]) || !validDigest(v.schemaDigest) || !["valid", "invalid", "unavailable", "cancelled"].includes(v.status) || !["available", "unavailable"].includes(v.contract) || !Number.isSafeInteger(v.start) || !Number.isSafeInteger(v.end) || v.start < 0 || v.end < v.start || !o) return false;
+  if (v.status === "valid" ? v.reason !== null : v.status === "invalid" ? !["invalid-json", "schema-mismatch"].includes(v.reason) : v.status === "cancelled" ? !["aborted", "disposed"].includes(v.reason) : !unavailableReasons.includes(v.reason)) return false;
+  if (v.contract === "unavailable" && !(v.status === "unavailable" && v.reason === "contract-unavailable") && v.status !== "cancelled") return false;
+  if (v.status === "unavailable" && v.reason === "contract-unavailable" && v.contract !== "unavailable") return false;
+  if (v.input?.state === "missing") return exactKeys(v.input, ["state"]) && (v.status === "cancelled" || (v.status === "unavailable" && ["evidence-unavailable", "contract-unavailable", "cleanup-uncertain"].includes(v.reason))) && o.state === "missing";
+  if (v.reason === "evidence-unavailable" || (v.reason === "output-size" && o.state !== "overflow")) return false;
+  if (o.state === "overflow" && !(v.status === "cancelled" || (v.status === "unavailable" && ["output-size", "contract-unavailable", "cleanup-uncertain"].includes(v.reason)))) return false;
+  return exactKeys(v.input, ["state", "bytes", "sha256"]) && v.input.state === "available" && o.kind === "assistant" && ["available", "overflow"].includes(o.state) && v.input.bytes === o.bytes && v.input.sha256 === o.sha256 && !(v.status === "valid" && o.bytes === 0);
+}
+function markerDigest(running: RunningSubagent): string {
+  const marker = running.structuredOutput;
+  if (!exactKeys(marker, ["version", "digest"]) || marker!.version !== 1 || !validDigest(marker!.digest)) throw new Error("Invalid structured contract marker");
+  return marker!.digest;
+}
+/** Capture before validation; consumers must pass this same immutable snapshot to proof creation. */
+export function captureStructuredResultSnapshot(running: RunningSubagent, start: number | undefined, end?: number): StructuredSnapshot {
+  const b = Object.freeze(binding(running)), schemaDigest = markerDigest(running);
+  if (b.runner !== "pi" || (start !== undefined && (!Number.isSafeInteger(start) || start < 0)) || (end !== undefined && (!Number.isSafeInteger(end) || end < (start ?? 0)))) throw new Error("Invalid structured snapshot boundary or runner");
+  const boundaryKnown = start !== undefined;
+  start ??= 0;
+  let descriptor: SchemaDescriptor | undefined;
+  try { descriptor = readStructuredContract(b.session, running.structuredOutput); } catch { /* Translated to explicit contract-unavailable below. */ }
+  const contract = descriptor ? "available" as const : "unavailable" as const;
+  let output: string | undefined;
+  try {
+    const entries = getNewEntries(running.sessionFile, 0);
+    end ??= entries.length;
+    if (boundaryKnown) {
+      const evidence = extractStructuredFinalResponse(entries, start, end);
+      if (evidence.status === "available") output = evidence.text;
+    }
+  } catch { /* Explicit evidence-unavailable state is recorded in the result. */ }
+  end ??= start;
+  if (end < start) end = start;
+  return Object.freeze({ binding: b, schemaDigest, descriptor, start, end, output, contract, evidence: output === undefined ? "unavailable" : "available" });
+}
+/** The caller owns validator disposal and cancellation. Validate exactly this frozen snapshot. */
+export async function createStructuredResultProof(snapshot: StructuredSnapshot, validator: Pick<StructuredOutputValidator, "validate">, options: { signal?: AbortSignal } = {}): Promise<StructuredProof> {
+  let outcome: Outcome;
+  if (options.signal?.aborted) outcome = { status: "cancelled", reason: "aborted" };
+  else if (!snapshot.descriptor) outcome = { status: "unavailable", reason: "contract-unavailable" };
+  else if (snapshot.output === undefined) outcome = { status: "unavailable", reason: "evidence-unavailable" };
+  else {
+    let abort: (() => void) | undefined;
+    try {
+      const validation = validator.validate(snapshot.descriptor, snapshot.output, options);
+      if (options.signal) {
+        const signal = options.signal;
+        const cancelled = new Promise<Outcome>(resolve => {
+          abort = () => resolve({ status: "cancelled", reason: "aborted" });
+          signal.addEventListener("abort", abort, { once: true });
+          if (signal.aborted) abort();
+        });
+        outcome = await Promise.race([validation, cancelled]);
+      } else outcome = await validation;
+    } catch { outcome = options.signal?.aborted ? { status: "cancelled", reason: "aborted" } : { status: "unavailable", reason: "validator-failed" }; }
+    finally { if (abort) options.signal?.removeEventListener("abort", abort); }
+    if (outcome.status === "invalid" && ["descriptor-invalid", "output-type"].includes(outcome.reason)) outcome = { status: "unavailable", reason: "validator-input-invalid" };
+  }
+  if (options.signal?.aborted) outcome = { status: "cancelled", reason: "aborted" };
+  return Object.freeze({ snapshot, outcome: Object.freeze({ ...outcome }) });
 }
 function paths(b: Binding) {
   const root = `${b.session}.results`;
@@ -84,10 +154,11 @@ function exactKeys(value: any, keys: string[]) {
   return value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).sort().join(",") === keys.slice().sort().join(",");
 }
 function validDigest(s: unknown) { return typeof s === "string" && /^[a-f0-9]{64}$/.test(s); }
-function parseEnvelope(data: Buffer, expected: Binding, p: ReturnType<typeof paths>): AttemptEnvelope {
+function parseEnvelope(data: Buffer, expected: Binding, p: ReturnType<typeof paths>, running: RunningSubagent): AttemptEnvelope {
   let e: any;
   try { e = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(data)); } catch { throw new Error("Invalid result envelope JSON or UTF-8"); }
-  if (!exactKeys(e, ["version", "binding", "outcome", "failure", "process", "verification", "workspace", "checks", "summary", "output", "transcript", "resumed", "sessionId"]) || e.version !== 1 || JSON.stringify(e.binding) !== JSON.stringify(expected) || !["complete", "unknown", "failed", "cancelled"].includes(e.outcome) || !exactKeys(e.process, ["reportedExitCode", "osExit"]) || !(e.process.reportedExitCode === null || Number.isSafeInteger(e.process.reportedExitCode)) || e.process.osExit !== "unavailable" || e.verification !== "unavailable" || e.workspace !== "unavailable" || e.checks !== "unavailable" || typeof e.summary !== "string" || bytes(e.summary) > SUMMARY_LIMIT || typeof e.resumed !== "boolean" || !(e.sessionId === null || (typeof e.sessionId === "string" && bytes(e.sessionId) <= 1024))) throw new Error("Invalid result envelope schema or identity");
+  if (e?.version === 1 && running.structuredOutput !== undefined) throw new Error("Structured verification cannot use a legacy result");
+  if (!exactKeys(e, ["version", "binding", "outcome", "failure", "process", "verification", "workspace", "checks", "summary", "output", "transcript", "resumed", "sessionId"]) || ![1, 2].includes(e.version) || JSON.stringify(e.binding) !== JSON.stringify(expected) || !["complete", "unknown", "failed", "cancelled"].includes(e.outcome) || !exactKeys(e.process, ["reportedExitCode", "osExit"]) || !(e.process.reportedExitCode === null || Number.isSafeInteger(e.process.reportedExitCode)) || e.process.osExit !== "unavailable" || (e.version === 1 ? e.verification !== "unavailable" || running.structuredOutput !== undefined : expected.runner !== "pi" || running.structuredOutput === undefined || !validVerification(e.verification, e.output) || e.verification.schemaDigest !== markerDigest(running) || (e.verification.contract === "available" && e.verification.schemaDigest !== readStructuredContract(expected.session, running.structuredOutput)?.digest)) || e.workspace !== "unavailable" || e.checks !== "unavailable" || typeof e.summary !== "string" || bytes(e.summary) > SUMMARY_LIMIT || typeof e.resumed !== "boolean" || !(e.sessionId === null || (typeof e.sessionId === "string" && bytes(e.sessionId) <= 1024))) throw new Error("Invalid result envelope schema or identity");
   const t = e.transcript;
   if (expected.runner === "pi") { if (t !== null) throw new Error("Invalid native transcript evidence"); }
   else if (!t || !["available", "missing", "copy-failed"].includes(t.state) || (t.state === "available" ? (!exactKeys(t, ["state", "path", "bytes", "sha256"]) || t.path !== `${expected.session}.cli-${hash(expected.id)}.jsonl` || !Number.isSafeInteger(t.bytes) || t.bytes < 0 || t.bytes > OUTPUT_LIMIT || !validDigest(t.sha256)) : !exactKeys(t, ["state"]))) throw new Error("Invalid CLI transcript evidence");
@@ -102,7 +173,7 @@ function parseEnvelope(data: Buffer, expected: Binding, p: ReturnType<typeof pat
   } else {
     if (!validDigest(o.sha256) || o.kind === "missing") throw new Error("Invalid output digest or kind");
     if (o.state === "available") {
-      if (!exactKeys(o, ["state", "kind", "bytes", "sha256", "path"]) || o.path !== p.output || o.bytes < 1 || o.bytes > OUTPUT_LIMIT) throw new Error("Invalid output artifact reference");
+      if (!exactKeys(o, ["state", "kind", "bytes", "sha256", "path"]) || o.path !== p.output || o.bytes < (e.version === 2 ? 0 : 1) || o.bytes > OUTPUT_LIMIT) throw new Error("Invalid output artifact reference");
       const output = readPrivate(p.output, OUTPUT_LIMIT);
       if (output.length !== o.bytes || hash(output) !== o.sha256) throw new Error("Invalid output artifact digest or size");
       let text: string;
@@ -110,7 +181,7 @@ function parseEnvelope(data: Buffer, expected: Binding, p: ReturnType<typeof pat
       if (bounded(text, SUMMARY_LIMIT) !== e.summary) throw new Error("Invalid output summary");
     } else if (!exactKeys(o, ["state", "kind", "bytes", "sha256"]) || o.bytes <= OUTPUT_LIMIT) throw new Error("Invalid overflow output evidence");
   }
-  if ((e.outcome === "complete" && (o.state === "missing" || (e.process.reportedExitCode !== null && e.process.reportedExitCode !== 0))) || (e.outcome === "unknown" && o.state !== "missing") || (o.state === "missing" && e.summary !== "No assistant output available.") || (e.outcome === "failed" && !["runtime", "provider", "extraction", "reported-exit"].includes(e.failure)) || (e.outcome === "cancelled" && !["watcher-cancelled", "assistant-aborted"].includes(e.failure)) || (["complete", "unknown"].includes(e.outcome) && e.failure !== null)) throw new Error("Invalid result outcome evidence");
+  if ((e.outcome === "complete" && (o.state === "missing" || (e.process.reportedExitCode !== null && e.process.reportedExitCode !== 0))) || (e.outcome === "unknown" && o.state !== "missing" && !(e.version === 2 && o.state === "available" && o.bytes === 0)) || (o.state === "missing" && e.summary !== "No assistant output available.") || (e.outcome === "failed" && !["runtime", "provider", "extraction", "reported-exit"].includes(e.failure)) || (e.outcome === "cancelled" && !["watcher-cancelled", "assistant-aborted"].includes(e.failure)) || (["complete", "unknown"].includes(e.outcome) && e.failure !== null)) throw new Error("Invalid result outcome evidence");
   return e;
 }
 function rootMarker(b: Binding) { return Buffer.from(JSON.stringify({ version: 1, sessionDigest: hash(b.session) })); }
@@ -130,7 +201,7 @@ export function readAttemptResult(resultRef: string, running: RunningSubagent): 
   const b = binding(running), p = paths(b);
   if (resultRef !== p.resultRef) throw new Error("Result reference identity mismatch");
   validateRoot(b, p); validateNode(p.attempt, "directory");
-  return parseEnvelope(readPrivate(p.resultRef, ENVELOPE_LIMIT), b, p);
+  return parseEnvelope(readPrivate(p.resultRef, ENVELOPE_LIMIT), b, p, running);
 }
 function buildEnvelope(running: RunningSubagent, result: SubagentResult, resumed: boolean, b: Binding, p: ReturnType<typeof paths>): { envelope: AttemptEnvelope; output?: Buffer } {
   const text = result.outputKind !== "missing" && typeof result.output === "string" && result.output.length ? result.output : undefined;
@@ -151,10 +222,11 @@ function buildEnvelope(running: RunningSubagent, result: SubagentResult, resumed
 export interface ResultNotification { customType: "subagent_result"; content: string; display: true; details: { name: string; resultRef: string; sessionFile: string; attemptId: string; taskDigest: string; reportedExitCode: number | null; outcome: AttemptEnvelope["outcome"]; sessionId?: string } }
 function notification(e: AttemptEnvelope, ref: string): ResultNotification {
   const name = bounded(e.binding.name, 512);
-  const status = e.outcome === "cancelled" ? `${e.failure === "assistant-aborted" ? "assistant aborted" : "watcher cancellation observed"}; child termination is not established` : e.outcome === "complete" ? "response available; task not verified" : e.outcome === "failed" ? `failed (${e.failure})` : "outcome unknown; output missing";
+  const status = e.outcome === "cancelled" ? `${e.failure === "assistant-aborted" ? "assistant aborted" : "watcher cancellation observed"}; child termination is not established` : e.outcome === "complete" ? "response available; task not verified" : e.version === 2 && e.outcome === "unknown" && e.output.state === "available" && e.output.bytes === 0 ? "complete empty response; task not verified" : e.outcome === "failed" ? `failed (${e.failure})` : "outcome unknown; output missing";
   const qualifier = e.transcript ? `\nCLI capture may be incomplete; transcript ${e.transcript.state === "available" ? `copy: ${e.transcript.path}` : `${e.transcript.state}; original capture retained when possible`}.` : e.output.state === "overflow" ? "\nOutput exceeds the 16 MiB artifact limit; only the bounded summary and original session reference are retained." : "";
   const follow = e.resumed ? "" : `\n\nIf needed, resume with subagent_message({ name: ${JSON.stringify(e.binding.name)}, message: "<your follow-up>" }).`;
-  const prefix = `Sub-agent ${JSON.stringify(name)}: ${status}.\nResult: ${ref}\n${e.transcript ? "Session identity (not CLI output)" : "Session"}: ${e.binding.session}${qualifier}\n\n`;
+  const structuredStatus = e.version === 2 && e.verification !== "unavailable" ? `\nStructured schema verification: ${e.verification.status}; task and checks not verified.` : "";
+  const prefix = `Sub-agent ${JSON.stringify(name)}: ${status}.${structuredStatus}\nResult: ${ref}\n${e.transcript ? "Session identity (not CLI output)" : "Session"}: ${e.binding.session}${qualifier}\n\n`;
   const summary = bounded(e.summary, Math.max(0, 16384 - bytes(prefix) - bytes(follow)));
   return { customType: "subagent_result", content: `${prefix}${summary}${follow}`, display: true, details: { name: e.binding.name, resultRef: ref, sessionFile: e.binding.session, attemptId: e.binding.id, taskDigest: e.binding.taskDigest, reportedExitCode: e.process.reportedExitCode, outcome: e.outcome, ...(e.sessionId ? { sessionId: e.sessionId } : {}) } };
 }
@@ -182,10 +254,36 @@ export function publishWatchedResult(running: RunningSubagent, result: SubagentR
 }
 
 /** Publish before notification. Intent means a send was attempted, not accepted. */
-export function publishAttemptResult(running: RunningSubagent, result: SubagentResult, options: { resumed: boolean }, send: (message: ResultNotification) => void): { resultRef: string; notified: boolean } {
+export function publishAttemptResult(running: RunningSubagent, result: SubagentResult, options: { resumed: boolean; structured?: StructuredProof; suppressNotification?: boolean }, send: (message: ResultNotification) => void): { resultRef: string; notified: boolean } {
+  if ((running.structuredOutput !== undefined) !== (options.structured !== undefined)) throw new Error("Structured result verification proof required");
   const b = binding(running), p = paths(b);
   if (typeof options.resumed !== "boolean" || result.name !== running.name || result.task !== running.task || (result.sessionFile !== undefined && result.sessionFile !== running.sessionFile) || !Number.isSafeInteger(result.exitCode) || (result.reportedExitCode !== undefined && (!Number.isSafeInteger(result.reportedExitCode) || result.reportedExitCode !== result.exitCode)) || (result.output !== undefined && typeof result.output !== "string") || (result.outputKind !== undefined && !["assistant", "cli-capture", "missing"].includes(result.outputKind)) || (result.output && (!result.outputKind || result.outputKind === "missing"))) throw new Error("Invalid result binding, output or process evidence");
-  const { envelope, output } = buildEnvelope(running, result, options.resumed, b, p);
+  let { envelope, output } = buildEnvelope(running, result, options.resumed, b, p);
+  if (options.structured) {
+    const proof = options.structured, snapshot = proof.snapshot;
+    if (!Object.isFrozen(proof) || !Object.isFrozen(snapshot) || !Object.isFrozen(snapshot?.binding) || !Object.isFrozen(proof.outcome) || !exactKeys(proof, ["snapshot", "outcome"]) || !exactKeys(snapshot, ["binding", "schemaDigest", "descriptor", "start", "end", "output", "contract", "evidence"]) || JSON.stringify(snapshot.binding) !== JSON.stringify(b) || snapshot.schemaDigest !== markerDigest(running) || b.runner !== "pi" || !["available", "unavailable"].includes(snapshot.contract) || (snapshot.contract === "available" ? !snapshot.descriptor || !Object.isFrozen(snapshot.descriptor) || snapshot.descriptor.digest !== snapshot.schemaDigest : snapshot.descriptor !== undefined) || !["available", "unavailable"].includes(snapshot.evidence) || (snapshot.evidence === "available") !== (typeof snapshot.output === "string")) throw new Error("Invalid structured result proof binding or identity");
+    let contract = snapshot.contract;
+    if (contract === "available") { try { readStructuredContract(b.session, running.structuredOutput); } catch { contract = "unavailable"; } }
+    const text = snapshot.output;
+    const current = { ...result, output: text, outputKind: text === undefined ? "missing" as const : "assistant" as const };
+    ({ envelope, output } = buildEnvelope(running, current, options.resumed, b, p));
+    if (text === "") {
+      output = Buffer.alloc(0);
+      envelope.output = { state: "available", kind: "assistant", bytes: 0, sha256: hash(output), path: p.output };
+      envelope.summary = "";
+    }
+    let outcome: Outcome = proof.outcome;
+    if (outcome.status !== "cancelled") {
+      if (contract === "unavailable") outcome = { status: "unavailable", reason: "contract-unavailable" };
+      else if (!(outcome.status === "unavailable" && outcome.reason === "cleanup-uncertain")) {
+        if (snapshot.evidence === "unavailable") outcome = { status: "unavailable", reason: "evidence-unavailable" };
+        else if (envelope.output.state === "overflow") outcome = { status: "unavailable", reason: "output-size" };
+      }
+    }
+    const v: StructuredVerification = { status: outcome.status, reason: outcome.status === "valid" ? null : outcome.reason, schemaDigest: snapshot.schemaDigest, contract, start: snapshot.start, end: snapshot.end, input: text === undefined ? { state: "missing" } : { state: "available", bytes: bytes(text), sha256: hash(text) } };
+    if (!validVerification(v, envelope.output)) throw new Error("Invalid structured result verification proof");
+    envelope.version = 2; envelope.verification = v;
+  }
   const encoded = Buffer.from(JSON.stringify(envelope));
   if (encoded.length > ENVELOPE_LIMIT) throw new Error("Result envelope exceeds size limit");
   ensureRoot(b, p);
@@ -201,6 +299,7 @@ export function publishAttemptResult(running: RunningSubagent, result: SubagentR
     let retained: AttemptEnvelope;
     try { retained = readAttemptResult(p.resultRef, running); } catch (e: any) { throw new Error("Partial or invalid result envelope/artifact", { cause: e }); }
     if (JSON.stringify(retained) !== JSON.stringify(envelope)) throw new Error("Conflicting result for existing attempt");
+    if (options.suppressNotification) return { resultRef: p.resultRef, notified: false };
     let existing: Buffer;
     try { existing = readPrivate(p.intent, 1024); } catch (e: any) { throw new Error("Partial or invalid notification intent", { cause: e }); }
     if (!existing.equals(intent)) throw new Error("Invalid notification intent");
@@ -208,6 +307,7 @@ export function publishAttemptResult(running: RunningSubagent, result: SubagentR
   }
   // Validate the committed bytes before any notification, including fresh records.
   const retained = readAttemptResult(p.resultRef, running);
+  if (options.suppressNotification) return { resultRef: p.resultRef, notified: false };
   try { publishFile(p.intent, intent); }
   catch (e: any) {
     if (e?.code !== "EEXIST") throw e;
@@ -218,4 +318,63 @@ export function publishAttemptResult(running: RunningSubagent, result: SubagentR
   try { send(notification(retained, p.resultRef)); }
   catch (e) { throw new Error("Result notification attempt failed; delivery is uncertain and will not be retried", { cause: e }); }
   return { resultRef: p.resultRef, notified: true };
+}
+
+/** Owns validation only; it never stops or claims to stop a child process. */
+export function createStructuredResultPublicationOwner(options: {
+  validator?: Pick<StructuredOutputValidator, "validate" | "dispose">;
+  send: (message: ResultNotification) => void;
+  diagnose: (operation: string) => void;
+}) {
+  const validator = options.validator ?? new StructuredOutputValidator();
+  const controller = new AbortController();
+  const jobs = new Map<string, Promise<{ resultRef: string; notified: boolean }>>();
+  let closing: Promise<void> | undefined;
+  let disposal: Promise<boolean> | undefined;
+  function publish(running: RunningSubagent, result: SubagentResult, attempt: { resumed: boolean; entryCountBefore?: number; sessionId?: string; snapshot?: StructuredSnapshot }) {
+    const b = binding(running), key = JSON.stringify(b);
+    const previous = jobs.get(key);
+    if (previous) return previous;
+    // Both boundaries and all input are captured synchronously, before validation awaits.
+    const snapshot = attempt.snapshot ?? captureStructuredResultSnapshot(running, attempt.entryCountBefore);
+    const job = (async () => {
+      let proof = await createStructuredResultProof(snapshot, validator, { signal: controller.signal });
+      if (controller.signal.aborted && disposal && !(await disposal)) {
+        proof = Object.freeze({ snapshot, outcome: Object.freeze({ status: "unavailable" as const, reason: "cleanup-uncertain" }) });
+      }
+      const current = attempt.sessionId ? { ...result, sessionId: attempt.sessionId } : result;
+      return publishAttemptResult(running, current, { resumed: attempt.resumed, structured: proof, suppressNotification: controller.signal.aborted }, options.send);
+    })();
+    jobs.set(key, job);
+    void job.then(() => { if (jobs.get(key) === job) jobs.delete(key); }, () => { if (jobs.get(key) === job) jobs.delete(key); });
+    return job;
+  }
+  function close(): Promise<void> {
+    if (!closing) {
+      controller.abort();
+      disposal = (async () => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            Promise.resolve().then(() => validator.dispose()),
+            new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("cleanup deadline")), 2500); }),
+          ]);
+          return true;
+        } catch { options.diagnose("structured validation cleanup uncertain"); return false; }
+        finally { if (timer) clearTimeout(timer); }
+      })();
+      closing = (async () => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            Promise.allSettled([disposal!, ...jobs.values()]),
+            new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("job cleanup deadline")), 3500); }),
+          ]);
+        } catch { options.diagnose("structured publication cleanup deadline"); }
+        finally { if (timer) clearTimeout(timer); }
+      })();
+    }
+    return closing;
+  }
+  return { publish, close };
 }

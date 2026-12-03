@@ -47,6 +47,30 @@ export function extractAssistantEvidence(entries: SessionEntry[]): { output?: st
   return { providerError: false };
 }
 
+/** Inspect an already-captured attempt snapshot; never fall back past its newest assistant. */
+export function extractStructuredFinalResponse(entries: SessionEntry[], start: number, end: number): { status: "available"; text: string } | { status: "unavailable"; reason: string } {
+  const unavailable = (reason: string) => ({ status: "unavailable" as const, reason });
+  if (!Array.isArray(entries) || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start || end > entries.length) return unavailable("boundary");
+  for (let i = end - 1; i >= start; i--) {
+    const entry: any = entries[i];
+    if (!entry || typeof entry !== "object" || typeof entry.type !== "string") return unavailable("malformed-entry");
+    if (entry.type !== "message") continue;
+    const message = entry.message;
+    if (!message || typeof message !== "object" || typeof message.role !== "string") return unavailable("malformed-message");
+    if (message.role !== "assistant") return unavailable("newer-non-assistant-message");
+    if (message.stopReason !== "stop") return unavailable("incomplete-assistant");
+    if (!Array.isArray(message.content)) return unavailable("malformed-content");
+    const text: string[] = [];
+    for (const block of message.content) {
+      if (!block || typeof block !== "object") return unavailable("malformed-content");
+      if (block.type === "text" && typeof block.text === "string") text.push(block.text);
+      else if (block.type !== "thinking" || typeof block.thinking !== "string") return unavailable("malformed-content");
+    }
+    return text.length ? { status: "available", text: text.join("\n") } : unavailable("missing-text");
+  }
+  return unavailable("missing-assistant");
+}
+
 export type CliTranscript = { state: "available"; path: string; bytes: number; sha256: string } | { state: "missing" | "copy-failed"; path?: never };
 /** Canonical binding shared by transcript capture and result publication. */
 export function canonicalResultSessionPath(sessionFile: string): string {
@@ -109,6 +133,7 @@ export function captureCliTranscript(sentinel: string, sessionFile: string, atte
 
 /** State for a launched (but not yet completed) subagent. */
 export interface RunningSubagent {
+  structuredOutput?: import("./structured-output-contract.ts").StructuredContractMarker;
   delegationReservation?: DelegationReservation;
   parentSessionId?: string;
   id: string;
@@ -149,6 +174,8 @@ export interface WatcherDependencies {
   closeSurface(surface: string): void;
   remove(id: string): unknown;
   release(id: string): void;
+  captureBeforeRelease?(): void;
+  finishDelegation?: typeof finishDelegation;
 }
 
 export async function watchSubagent(
@@ -174,9 +201,16 @@ export async function watchSubagent(
     });
 
     const elapsed = Math.floor((Date.now() - startTime) / 1000);
+    // Structured attempt evidence must not be read after managed release can
+    // admit another writer. A failed read is not replaced by a later one.
+    if (running.structuredOutput !== undefined && running.entryCountBefore === undefined) throw new Error("Structured attempt start boundary unavailable");
+    const structuredEntries = running.structuredOutput !== undefined
+      ? getNewEntries(sessionFile, running.entryCountBefore!)
+      : undefined;
+    deps.captureBeforeRelease?.();
     // Screen sentinels, sidecars, cancellation and watcher failures do not
     // establish that the managed pane program exited.
-    if (running.delegationReservation && running.onePhase && !running.cli && result.completionEvidence === "exit-probe") await finishDelegation(running.delegationReservation);
+    if (running.delegationReservation && running.onePhase && !running.cli && result.completionEvidence === "exit-probe") await (deps.finishDelegation ?? finishDelegation)(running.delegationReservation);
 
     if (running.cli === "claude") {
       // Claude Code result extraction
@@ -223,8 +257,8 @@ export async function watchSubagent(
     let output: string | undefined;
     let providerErrorFromSession = false;
     let assistantAborted = false;
-    if (existsSync(sessionFile)) {
-      const allEntries = getNewEntries(sessionFile, running.entryCountBefore ?? 0);
+    if (structuredEntries !== undefined || existsSync(sessionFile)) {
+      const allEntries = structuredEntries ?? getNewEntries(sessionFile, running.entryCountBefore ?? 0);
       const evidence = extractAssistantEvidence(allEntries);
       output = evidence.output;
       providerErrorFromSession = evidence.providerError;
@@ -267,6 +301,7 @@ export async function watchSubagent(
       ...(stats ? { stats } : {}),
     };
   } catch (err: any) {
+    try { deps.captureBeforeRelease?.(); } catch { /* Publication reports unavailable evidence. */ }
     try {
       deps.closeSurface(surface);
     } catch {}

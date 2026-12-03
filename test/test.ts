@@ -29,6 +29,124 @@ import { prepareOwnedTmuxPlan, startOwnedTmuxContext } from "./integration/owned
 import { openOwnedClaimJournal } from "./integration/owned-claim-journal.ts";
 import { invokeStarted, waitForSession, completionScenario, questionScenario, restrictedResumeScenario } from "./integration/scenario-runner.ts";
 
+describe("structured final response evidence", () => {
+  it("uses only the newest complete assistant within the exact snapshot boundary", async () => {
+    const { extractStructuredFinalResponse, extractAssistantEvidence } = await import("../pi-extension/subagents/runtime.ts");
+    const assistant = (text: string, stopReason = "stop") => ({ type: "message", message: { role: "assistant", stopReason, content: [{ type: "text", text }] } });
+    const old = assistant('{"old":true}'), good = assistant('{"ok":true}'), later = assistant("later");
+    assert.deepEqual(extractStructuredFinalResponse([old, good, later] as any, 1, 2), { status: "available", text: '{"ok":true}' });
+    assert.deepEqual(extractStructuredFinalResponse([assistant("not json")] as any, 0, 1), { status: "available", text: "not json" });
+    assert.deepEqual(extractStructuredFinalResponse([assistant("")] as any, 0, 1), { status: "available", text: "" });
+    for (const reason of ["error", "aborted", "toolUse", "length", "unknown"]) {
+      assert.equal(extractStructuredFinalResponse([old, assistant("", reason)] as any, 0, 2).status, "unavailable");
+    }
+    assert.equal(extractStructuredFinalResponse([old, { type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text" }] } }] as any, 0, 2).status, "unavailable");
+    assert.equal(extractStructuredFinalResponse([old, { type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "toolCall", id: "x" }] } }] as any, 0, 2).status, "unavailable");
+    assert.deepEqual(extractStructuredFinalResponse([{ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "thinking", thinking: "secret" }, { type: "text", text: "a" }, { type: "text", text: "b" }] } }] as any, 0, 1), { status: "available", text: "a\nb" });
+    for (const [start, end] of [[-1, 1], [0, 3], [2, 1], [0.5, 1], [1, 1]]) assert.equal(extractStructuredFinalResponse([old, good] as any, start, end).status, "unavailable");
+    assert.equal(extractStructuredFinalResponse([{ type: "message", message: { role: "user", content: [] } }] as any, 0, 1).status, "unavailable");
+    assert.equal(extractStructuredFinalResponse([old, { type: "message", message: { role: "assistant", stopReason: "stop", content: [] } }] as any, 0, 2).status, "unavailable");
+    for (const role of ["user", "toolResult", "unknown"]) {
+      assert.equal(extractStructuredFinalResponse([old, { type: "message", message: { role, content: [] } }] as any, 0, 2).status, "unavailable");
+    }
+    assert.equal(extractAssistantEvidence([old, assistant("")] as any).output, '{"old":true}');
+  });
+});
+
+describe("retained structured output contract", () => {
+  it("cleans failed private guidance writes and refuses existing paths", async () => {
+    const { writePrivateGuidance } = await import("../pi-extension/subagents/session.ts");
+    const dir = createTestDir(), path = join(dir, "guidance"), old = fs.fsyncSync;
+    try {
+      let calls = 0;
+      fs.fsyncSync = ((fd: number) => { if (++calls === 1) throw new Error("injected fsync failure"); return old(fd); }) as typeof fs.fsyncSync;
+      syncBuiltinESMExports();
+      assert.throws(() => writePrivateGuidance(path, "secret"), /injected fsync/);
+      assert.equal(existsSync(path), false);
+      fs.fsyncSync = old; syncBuiltinESMExports();
+      writeFileSync(path, "preserve");
+      assert.throws(() => writePrivateGuidance(path, "secret"), /EEXIST/);
+      assert.equal(readFileSync(path, "utf8"), "preserve");
+      unlinkSync(path); symlinkSync(join(dir, "victim"), path);
+      assert.throws(() => writePrivateGuidance(path, "secret"), /EEXIST|ELOOP/);
+      assert.equal(existsSync(join(dir, "victim")), false);
+    } finally { fs.fsyncSync = old; syncBuiltinESMExports(); rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("rejects unreadable required loadouts and safely registers prototype-named identities", async () => {
+    const { writeRequiredSubagentLoadout, registerRequiredName, registerName, readNameRegistry, readSubagentLoadout } = await import("../pi-extension/subagents/session.ts");
+    const dir = createTestDir(), session = join(dir, "child");
+    const loadout: any = { agent: "worker", toolAllowlist: "read", model: null, thinking: null, systemPromptMode: null, identity: "x".repeat(2 * 1024 * 1024), spawnable: null, autoExit: true, cwd: dir, agentDir: null };
+    try {
+      assert.throws(() => writeRequiredSubagentLoadout(session, loadout), /bound|size|large/i);
+      assert.equal(existsSync(session + ".loadout.json"), false);
+      loadout.identity = "ok";
+      writeRequiredSubagentLoadout(session, loadout);
+      assert.deepEqual(readSubagentLoadout(session), loadout);
+      const entry = { sessionFile: session, sessionId: null, structuredOutput: { version: 1 as const, digest: "a".repeat(64) } };
+      registerRequiredName(dir, "__proto__", entry);
+      assert.deepEqual(readNameRegistry(dir)["__proto__"], entry);
+      assert.throws(() => registerRequiredName(dir, "oversized", { ...entry, sessionFile: "x".repeat(2 * 1024 * 1024) }), /bound|size|large/i);
+      assert.deepEqual(readNameRegistry(dir)["__proto__"], entry);
+      assert.equal(Object.hasOwn(readNameRegistry(dir), "oversized"), false);
+      registerName(dir, "legacy-oversized", { ...entry, sessionFile: "x".repeat(2 * 1024 * 1024) });
+      assert.deepEqual(readNameRegistry(dir)["__proto__"], entry);
+      const registryPath = join(dir, "subagent-registry.json"); writeFileSync(registryPath, "{broken");
+      registerName(dir, "legacy", entry);
+      assert.equal(readFileSync(registryPath, "utf8"), "{broken");
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("round-trips a supported schema whose escaped storage exceeds 40 KiB", async () => {
+    const { StructuredOutputValidator } = await import("../pi-extension/subagents/structured-output.ts");
+    const { persistStructuredContract, readStructuredContract } = await import("../pi-extension/subagents/structured-output-contract.ts");
+    const dir = mkdtempSync(join(tmpdir(), "structured-escaped-")), validator = new StructuredOutputValidator();
+    try {
+      const prepared = await validator.prepare(JSON.stringify({ const: "\\".repeat(12000) }));
+      assert.equal(prepared.status, "valid");
+      if (prepared.status !== "valid") throw new Error("preparation failed");
+      assert.ok(Buffer.byteLength(prepared.descriptor.schema) < 32768);
+      assert.ok(Buffer.byteLength(JSON.stringify(prepared.descriptor)) > 40960);
+      const session = join(dir, "child");
+      const marker = persistStructuredContract(session, prepared.descriptor);
+      assert.deepEqual(readStructuredContract(session, marker), prepared.descriptor);
+    } finally { await validator.dispose(); rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("persists and strictly reads a private session-bound descriptor without downgrade", async () => {
+    const { StructuredOutputValidator } = await import("../pi-extension/subagents/structured-output.ts");
+    const { persistStructuredContract, readStructuredContract } = await import("../pi-extension/subagents/structured-output-contract.ts");
+    const dir = mkdtempSync(join(tmpdir(), "structured-contract-")), session = join(dir, "child.jsonl");
+    const validator = new StructuredOutputValidator();
+    try {
+      const prepared = await validator.prepare('{"type":"object"}');
+      assert.equal(prepared.status, "valid");
+      if (prepared.status !== "valid") throw new Error("preparation failed");
+      assert.equal(readStructuredContract(session, undefined), undefined);
+      const marker = persistStructuredContract(session, prepared.descriptor);
+      assert.deepEqual(readStructuredContract(session, marker), prepared.descriptor);
+      assert.throws(() => readStructuredContract(session, undefined), /marker/i);
+      assert.throws(() => readStructuredContract(session, { ...marker, digest: "0".repeat(64) }), /digest|identity/i);
+      assert.throws(() => readStructuredContract(session + "-other", marker), /missing/i);
+      assert.throws(() => persistStructuredContract(session, prepared.descriptor), /exist/i);
+      const path = session + ".structured-output.json", saved = readFileSync(path, "utf8");
+      for (const patch of [{ version: 2 }, { sessionDigest: "0".repeat(64) }, { descriptor: { ...prepared.descriptor, digest: "0".repeat(64) } }]) {
+        writeFileSync(path, JSON.stringify({ ...JSON.parse(saved), ...patch }));
+        assert.throws(() => readStructuredContract(session, marker), /invalid|digest|identity/i);
+      }
+      writeFileSync(path, saved); chmodSync(path, 0o644);
+      assert.throws(() => readStructuredContract(session, marker), /unsafe/i);
+      chmodSync(path, 0o600); unlinkSync(path); symlinkSync(join(dir, "missing"), path);
+      assert.throws(() => readStructuredContract(session, marker), /unsafe|ELOOP/i);
+      unlinkSync(path);
+      if (process.platform !== "win32") {
+        execFileSync("mkfifo", [path], { env: { PATH: "/usr/bin:/bin", HOME: dir }, timeout: 5000, stdio: "pipe" });
+        assert.throws(() => readStructuredContract(session, marker), /unsafe/i);
+        unlinkSync(path);
+      }
+      assert.throws(() => readStructuredContract(session, marker), /missing/i);
+      assert.throws(() => persistStructuredContract(join(dir, "missing-dir", "child"), prepared.descriptor));
+    } finally { await validator.dispose(); rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
 describe("structured output validator foundation", () => {
   it("SV8 compares JSON data with prototype-named keys faithfully", async () => {
     const { StructuredOutputValidator } = await import("../pi-extension/subagents/structured-output.ts");
@@ -424,6 +542,44 @@ describe("structured output validator foundation", () => {
 });
 
 describe("delegation tree limits", () => {
+  it("guards the authenticated resume snapshot before reservation writes", async () => {
+    const { openDelegationTree, reserveDelegation, bindDelegation, finishDelegation, reserveResume } = await import("../pi-extension/subagents/delegation-limits.ts");
+    const root = mkdtempSync(join(tmpdir(), "tree-resume-guard-"));
+    try {
+      mkdirSync(join(root, ".pi"));
+      writeFileSync(join(root, ".pi/subagent-limits.json"), JSON.stringify({ version: 1, maxActive: 1, maxDepth: 1, maxTotalLaunches: 5 }));
+      const parent = join(root, "parent"), child = join(root, "child");
+      writeFileSync(parent, ""); writeFileSync(child, "");
+      const tree = (await openDelegationTree({ cwd: root, sessionFile: parent }))!;
+      const initial = await reserveDelegation(tree, { childSession: child, attempt: "initial", depth: 1 });
+      await bindDelegation(initial, { outputSchema: { digest: "expected" }, toolAllowlist: "read" });
+      await finishDelegation(initial);
+      const state = join(tree.directory, "state.json"), grant = child + ".delegation-grant.json", loadout = child + ".loadout.json";
+      const beforeState = readFileSync(state), beforeGrant = readFileSync(grant), authenticated = readFileSync(loadout);
+      await assert.rejects(reserveResume(tree, child, "rejected", (snapshot: any) => {
+        assert.equal(snapshot.outputSchema.digest, "expected");
+        throw new Error("contract mismatch");
+      }), /contract mismatch/);
+      assert.deepEqual(readFileSync(state), beforeState);
+      assert.deepEqual(readFileSync(grant), beforeGrant);
+      writeFileSync(loadout, JSON.stringify({ outputSchema: { digest: "different" } }));
+      await assert.rejects(reserveResume(tree, child, "altered", () => { throw new Error("guard must not see unauthenticated data"); }), /altered delegation grant\/loadout/);
+      assert.deepEqual(readFileSync(state), beforeState);
+      assert.deepEqual(readFileSync(grant), beforeGrant);
+      writeFileSync(loadout, authenticated);
+      const accepted = await reserveResume(tree, child, "accepted", (snapshot: any) => {
+        assert.equal(snapshot.outputSchema.digest, "expected");
+        // A replacement after authentication must not become the returned snapshot.
+        writeFileSync(loadout, JSON.stringify({ outputSchema: { digest: "different" } }));
+      });
+      assert.equal(accepted.loadout.outputSchema.digest, "expected");
+      writeFileSync(loadout, authenticated);
+      await finishDelegation(accepted.reservation);
+      const legacy = await reserveResume(tree, child, "ordinary");
+      assert.equal(legacy.loadout.toolAllowlist, "read");
+      await finishDelegation(legacy.reservation);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
   for (const kind of ["configuration", "state", "grant"]) {
     it(`rejects a FIFO delegation ${kind} without blocking`, { skip: process.platform === "win32" }, async () => {
       const { openDelegationTree } = await import("../pi-extension/subagents/delegation-limits.ts");
@@ -3439,7 +3595,88 @@ describe("status inspection feature", () => {
   });
 });
 
+describe("resume session inflight guard", () => {
+  it("serializes canonical session aliases, permits different sessions, and retains uncertain dispatch", async () => {
+    const { createResumeSessionGuard } = await import("../pi-extension/subagents/resume.ts");
+    const dir = realpathSync(createTestDir()), alias = join(dir, "alias"), real = join(dir, "real");
+    mkdirSync(real); symlinkSync(real, alias);
+    const guard = createResumeSessionGuard();
+    let release!: () => void, calls = 0;
+    try {
+      const first = guard.run(join(real, "one.jsonl"), async (dispatched: () => void) => { calls++; dispatched(); await new Promise<void>(r => { release = r; }); });
+      await assert.rejects(guard.run(join(alias, "one.jsonl"), async () => { calls++; }), /busy|in.flight/i);
+      await guard.run(join(alias, "two.jsonl"), async () => { calls++; });
+      assert.equal(calls, 2); release(); await first;
+      await guard.run(join(alias, "one.jsonl"), async () => {});
+      await assert.rejects(guard.run(join(real, "one.jsonl"), async (dispatched: () => void) => { dispatched(); throw new Error("uncertain"); }), /uncertain/);
+      await assert.rejects(guard.run(join(alias, "one.jsonl"), async () => {}), /busy|uncertain/i);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
 describe("resumeSubagent actual tool path", () => {
+  it("exercises public structured launch, publication, resume and publication with fake backend", () => {
+    const dir = createTestDir();
+    try {
+      const bin = join(dir, "bin"), config = join(dir, "config"), agents = join(config, "agents");
+      mkdirSync(bin); mkdirSync(agents, { recursive: true });
+      writeFileSync(join(agents, "worker.md"), '---\nname: worker\ntools: read\nauto-exit: true\n---\nWorker identity\n');
+      writeFileSync(join(bin, "tmux"), '#!/bin/sh\ncase "$1" in split-window) echo launch >> "$FIXTURE_DIR/launches"; echo "%fixture";; send-keys|kill-pane|select-layout|capture-pane) :;; *) exit 1;; esac\n', { mode: 0o755 });
+      const extensionUrl = new URL("../pi-extension/subagents/index.ts", import.meta.url).href;
+      const script = `
+        import assert from 'node:assert/strict';
+        import { mkdirSync, writeFileSync, appendFileSync, readFileSync, symlinkSync, chmodSync, linkSync, unlinkSync } from 'node:fs';
+        import { join, basename, dirname } from 'node:path';
+        import extension from ${JSON.stringify(extensionUrl)};
+        import { registerName, readNameRegistry } from ${JSON.stringify(new URL('../pi-extension/subagents/session.ts', import.meta.url).href)};
+        const dir = process.env.FIXTURE_DIR, sd = join(dir, 'sessions'), parent = join(sd, 'parent.jsonl');
+        mkdirSync(sd, {recursive:true}); writeFileSync(parent, JSON.stringify({type:'session',id:'parent'})+'\\n');
+        const tools=[], handlers=new Map(), messages=[]; let notify;
+        const pi={on(n,f){handlers.set(n,f)},registerTool(t){tools.push(t)},registerCommand(){},registerMessageRenderer(){},sendUserMessage(){},sendMessage(m){messages.push(m);notify?.()}};
+        extension(pi);
+        const ctx={cwd:dir,sessionManager:{getSessionDir:()=>sd,getSessionId:()=> 'parent',getSessionFile:()=>parent},ui:{setWidget(){}}};
+        const waitFor = async n => { const deadline=Date.now()+8000; while(messages.length<n){if(Date.now()>deadline)throw Error('notification deadline'); await Promise.race([new Promise(r=>notify=r),new Promise(r=>setTimeout(r,100))]);} };
+        try {
+          const spawn=tools.find(t=>t.name==='subagent'), message=tools.find(t=>t.name==='subagent_message');
+          await assert.rejects(spawn.execute('bad',{agent:'worker',name:'bad',task:'task',outputSchema:'{'},undefined,undefined,ctx), /schema preparation invalid/);
+          const started=await spawn.execute('start',{agent:'worker',name:'worker',task:'task',cwd:dir,outputSchema:'{\"type\":\"object\"}'},undefined,undefined,ctx);
+          assert.equal(started.details.status,'started'); const session=started.details.sessionFile;
+          const entry = text => JSON.stringify({type:'message',message:{role:'assistant',stopReason:'stop',content:[{type:'text',text}]}})+'\\n';
+          writeFileSync(session,JSON.stringify({type:'session',version:3,id:'child',cwd:dir})+'\\n'+entry('{\"a\":1}'));
+          writeFileSync(session+'.exit',JSON.stringify({type:'done'})); await waitFor(1);
+          let result=JSON.parse(readFileSync(messages[0].details.resultRef,'utf8')); assert.equal(result.version,2); assert.equal(result.verification.status,'valid');
+          writeFileSync(join(process.env.PI_CODING_AGENT_DIR,'agents','worker.md'),'changed profile');
+          const other=join(dir,'other'); mkdirSync(other); ctx.cwd=other;
+          const registry=join(sd,'artifacts','parent'), original=readNameRegistry(registry).worker;
+          const alias=join(dir,'session-alias'); symlinkSync(dirname(session),alias);
+          registerName(registry,'alias',{...original,sessionFile:join(alias,basename(session))});
+          const loadout=session+'.loadout.json', hard=loadout+'.hard', raw=readFileSync(loadout,'utf8');
+          const count=()=>readFileSync(join(dir,'launches'),'utf8').trim().split('\\n').length;
+          const before=count(), stripped=JSON.parse(raw); delete stripped.structuredOutput;
+          writeFileSync(loadout,JSON.stringify(stripped)); chmodSync(loadout,0o644);
+          const unsafe=await message.execute('unsafe',{name:'worker',message:'follow up'},undefined,undefined,ctx);
+          assert.notEqual(unsafe.details.status,'started'); assert.equal(count(),before);
+          writeFileSync(loadout,raw); chmodSync(loadout,0o600); linkSync(loadout,hard);
+          const linked=await message.execute('linked',{name:'worker',message:'follow up'},undefined,undefined,ctx);
+          assert.notEqual(linked.details.status,'started'); assert.equal(count(),before); unlinkSync(hard);
+          const resumed=await message.execute('resume',{name:'worker',message:'follow up'},undefined,undefined,ctx); assert.equal(resumed.details.status,'started');
+          const aliased=await message.execute('alias',{name:'alias',message:'follow up'},undefined,undefined,ctx);
+          assert.notEqual(aliased.details.status,'started'); assert.equal(count(),before+1);
+          const script=readFileSync(resumed.details.launchScriptFile,'utf8');
+          assert.ok(script.includes('cd '+dir+' ') || script.includes('cd \\''+dir+'\\'')); assert.match(script,/--no-extensions/); assert.match(script,/--tools/); assert.match(script,/read,ask_question/);
+          appendFileSync(session,entry('[]')); writeFileSync(session+'.exit',JSON.stringify({type:'done'})); await waitFor(2);
+          result=JSON.parse(readFileSync(messages[1].details.resultRef,'utf8')); assert.equal(result.version,2); assert.equal(result.verification.status,'invalid'); assert.equal(result.resumed,true);
+          const next=await message.execute('resume2',{name:'alias',message:'correct it'},undefined,undefined,ctx); assert.equal(next.details.status,'started',JSON.stringify(next)); assert.equal(count(),before+2);
+          appendFileSync(session,entry('{\"a\":2}')); writeFileSync(session+'.exit',JSON.stringify({type:'done'})); await waitFor(3);
+          result=JSON.parse(readFileSync(messages[2].details.resultRef,'utf8')); assert.equal(result.verification.status,'valid'); assert.equal(result.resumed,true);
+          writeFileSync(session+'.structured-output.json','{}');
+          await assert.rejects(message.execute('bad-resume',{name:'worker',message:'follow up'},undefined,undefined,ctx),/invalid|digest|identity/i);
+          assert.equal(messages.length,3);
+        } finally { await handlers.get('session_shutdown')?.({},ctx); }
+      `;
+      execFileSync(process.execPath, ["--input-type=module", "-e", script], { timeout: 20000, encoding: "utf8", env: { PATH: `${bin}:/usr/bin:/bin`, FIXTURE_DIR: dir, HOME: dir, PI_CODING_AGENT_DIR: config, PI_SUBAGENT_MUX: "tmux", PI_SUBAGENT_SHELL_READY_DELAY_MS: "0", TMUX: "fixture", TMUX_PANE: "%parent", REX_BLOCK: "" } });
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
   it("returns the launch script receipt after native resume dispatch", () => {
     const dir = mkdtempSync(join(tmpdir(), "resume-tool-path-"));
     try {
@@ -3451,7 +3688,7 @@ describe("resumeSubagent actual tool path", () => {
       const sessionUrl = new URL("../pi-extension/subagents/session.ts", import.meta.url).href;
       const script = `
         import assert from 'node:assert/strict';
-        import { mkdirSync, writeFileSync, existsSync, readFileSync } from 'node:fs';
+        import { mkdirSync, writeFileSync, existsSync, readFileSync, chmodSync } from 'node:fs';
         import { join } from 'node:path';
         import extension from ${JSON.stringify(extensionUrl)};
         import { registerName, readNameRegistry, writeSubagentLoadout } from ${JSON.stringify(sessionUrl)};
@@ -3463,6 +3700,7 @@ describe("resumeSubagent actual tool path", () => {
         writeFileSync(session, JSON.stringify({type:'session', version:3, id:'child-id', cwd:dir}) + '\\n');
         writeFileSync(session + '.exit', JSON.stringify({type:'done'}));
         writeSubagentLoadout(session, {agent:'worker', toolAllowlist:'read', model:null, thinking:null, systemPromptMode:null, identity:null, spawnable:null, autoExit:true, cwd:dir, agentDir:process.env.PI_CODING_AGENT_DIR});
+        chmodSync(session + '.loadout.json', 0o644);
         registerName(artifactDir, 'worker', {sessionFile:session, sessionId:'child-id'});
         assert.equal(readNameRegistry(artifactDir).worker.sessionFile, session);
         const tools = [];
@@ -3527,6 +3765,30 @@ describe("resumeSubagent characterization", () => {
     const ctx = { sessionManager: { getSessionId: () => "parent", getSessionDir: () => dir } };
     return { dir, session, artifacts, root, request, events, deps, ctx, command: () => command, options: () => options, registered: () => registered, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
   }
+
+  it("guards concurrent production resumes across aliases and retains uncertain dispatch", async () => {
+    const { createResumeSessionGuard } = await import("../pi-extension/subagents/resume.ts");
+    const f = fixture("tmux"), other = fixture("tmux"), guard = createResumeSessionGuard();
+    const alias = join(f.dir, "alias"); symlinkSync(f.dir, alias);
+    let release!: () => void, entered!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    f.deps.waitForShell = async () => { entered(); await blocked; };
+    const runGuarded = (request: typeof f.request, deps: typeof f.deps, ctx: typeof f.ctx) =>
+      guard.run(request.sessionFile, markBackendUncertain => resume(request, ctx, { ...deps, markBackendUncertain }));
+    try {
+      const first = runGuarded(f.request, f.deps, f.ctx);
+      await started;
+      await assert.rejects(runGuarded({ ...f.request, sessionFile: join(alias, "session.jsonl") }, f.deps, f.ctx), /busy|uncertain/i);
+      await runGuarded(other.request, other.deps, other.ctx);
+      assert.equal(f.events.filter(e => e === "create").length, 1);
+      assert.equal(other.events.filter(e => e === "create").length, 1);
+      release(); await first;
+      f.deps.backend.createSurface = () => { throw new Error("uncertain dispatch"); };
+      await assert.rejects(runGuarded(f.request, f.deps, f.ctx), /uncertain/i);
+      await assert.rejects(runGuarded(f.request, f.deps, f.ctx), /busy|uncertain/i);
+    } finally { release(); f.cleanup(); other.cleanup(); }
+  });
 
   it("rejects resume boundary read failure before any dispatch even if a later read succeeds", async () => {
     const f = fixture(); const original = fs.readFileSync; let failed = false;
@@ -3692,6 +3954,214 @@ describe("launchSubagent characterization", () => {
     const ctx = { cwd: dir, sessionManager: { getSessionFile: () => parent, getSessionId: () => "parent", getSessionDir: () => dir } };
     return { dir, agentDir, sessions, artifacts, root, parent, events, deps, params, ctx, command: () => command, surface: () => dispatchedSurface, registered: () => registered, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
   }
+
+  it("rejects malformed structured schemas and external runners before backend mutation", async () => {
+    for (const [defs, outputSchema, expected] of [
+      [{}, "{", /schema preparation invalid: schema-json/],
+      [{ cli: "claude" }, "{}", /native Pi runner/],
+      [{ cli: "unknown-runner" }, "{}", /native Pi runner/],
+      [{}, { type: "object" }, /schema must be JSON text/],
+      [{}, '{"type":"not-a-type"}', /schema preparation invalid/],
+    ] as const) {
+      const f = fixture(defs, "tmux");
+      try {
+        await assert.rejects(launchSubagent({ ...f.params, outputSchema } as any, f.ctx, undefined, f.deps), expected);
+        assert.equal(f.events.some(event => ["backend", "create", "wait", "send", "spawn", "register"].includes(event)), false);
+      } finally { f.cleanup(); }
+    }
+  });
+
+  it("binds structured launch and resume to the retained schema before dispatch", async () => {
+    const { readStructuredContract } = await import("../pi-extension/subagents/structured-output-contract.ts");
+    const f = fixture({ tools: "read", autoExit: true }, "rex");
+    try {
+      const markers: any[] = [];
+      (f.deps as any).registerStructured = (session: string, marker: unknown) => { markers.push({ session, marker }); };
+      const running = await launchSubagent({ ...f.params, outputSchema: '{"type":"object"}' }, f.ctx, undefined, f.deps);
+      assert.ok(running.structuredOutput);
+      assert.deepEqual(markers, [{ session: running.sessionFile, marker: running.structuredOutput }]);
+      const loadout = readSubagentLoadout(running.sessionFile)!;
+      assert.deepEqual(loadout.structuredOutput, running.structuredOutput);
+      assert.equal(readStructuredContract(running.sessionFile, loadout.structuredOutput)?.schema, '{"type":"object"}');
+      const taskFile = join(f.artifacts, "context", readdirSync(join(f.artifacts, "context"))[0]);
+      assert.match(readFileSync(taskFile, "utf8"), /JSON.*schema/is);
+      assert.equal(statSync(taskFile).mode & 0o777, 0o600);
+      writeFileSync(running.sessionFile, '{"type":"session","id":"child"}\n');
+      const resumeRequest = { name: f.params.name, message: "follow up", sessionFile: running.sessionFile, loadout, expectedStructuredOutput: running.structuredOutput, id: "resumed", startTime: 1234 };
+      const resumed = await resume(resumeRequest, f.ctx, f.deps);
+      assert.deepEqual(resumed.running.structuredOutput, running.structuredOutput);
+      assert.equal(resumed.running.entryCountBefore, 1);
+      const messageDir = join(f.artifacts, "subagent-resume");
+      assert.match(readFileSync(join(messageDir, readdirSync(messageDir)[0]), "utf8"), /JSON.*schema/is);
+    } finally { f.cleanup(); }
+  });
+
+  it("creates distinct initial structured guidance and rejects symlinked directories before dispatch", async () => {
+    const f = fixture({}, "tmux");
+    try {
+      (f.deps as any).registerStructured = () => {};
+      await launchSubagent({ ...f.params, outputSchema: "true" }, f.ctx, undefined, f.deps);
+      await launchSubagent({ ...f.params, outputSchema: "true" }, f.ctx, undefined, f.deps);
+      const directory = join(f.artifacts, "context"), files = readdirSync(directory);
+      assert.equal(files.length, 2); assert.notEqual(files[0], files[1]);
+      for (const file of files) assert.equal(statSync(join(directory, file)).mode & 0o777, 0o600);
+      rmSync(directory, { recursive: true }); symlinkSync(f.dir, directory);
+      const dispatched = f.events.filter(e => e === "create" || e === "send").length;
+      await assert.rejects(launchSubagent({ ...f.params, outputSchema: "true" }, f.ctx, undefined, f.deps), /ELOOP|ENOTDIR|symlink/i);
+      assert.equal(f.events.filter(e => e === "create" || e === "send").length, dispatched);
+    } finally { f.cleanup(); }
+  });
+
+  it("does not inherit a parent's structured contract into a nested child", async () => {
+    const f = fixture({}, "rex"), old = process.env.PI_SUBAGENT, grant = process.env.PI_SUBAGENT_TREE_GRANT;
+    delete process.env.PI_SUBAGENT; delete process.env.PI_SUBAGENT_TREE_GRANT;
+    try {
+      (f.deps as any).registerStructured = () => {};
+      const parent = await launchSubagent({ ...f.params, outputSchema: "true" }, f.ctx, undefined, f.deps);
+      writeFileSync(parent.sessionFile, '{"type":"session","id":"parent-child"}\n');
+      process.env.PI_SUBAGENT = "1";
+      const ctx = { ...f.ctx, sessionManager: { ...f.ctx.sessionManager, getSessionFile: () => parent.sessionFile } };
+      const nested = await launchSubagent({ ...f.params, name: "nested" }, ctx, undefined, f.deps);
+      assert.equal(nested.structuredOutput, undefined);
+      assert.equal(readSubagentLoadout(nested.sessionFile)?.structuredOutput, undefined);
+      assert.equal(existsSync(nested.sessionFile + ".structured-output.json"), false);
+    } finally {
+      if (old === undefined) delete process.env.PI_SUBAGENT; else process.env.PI_SUBAGENT = old;
+      if (grant === undefined) delete process.env.PI_SUBAGENT_TREE_GRANT; else process.env.PI_SUBAGENT_TREE_GRANT = grant;
+      f.cleanup();
+    }
+  });
+
+  it("refuses structured dispatch when required registry publication fails", async () => {
+    const f = fixture({}, "tmux");
+    try {
+      (f.deps as any).registerStructured = () => { throw new Error("registry failure"); };
+      await assert.rejects(launchSubagent({ ...f.params, outputSchema: "true" }, f.ctx, undefined, f.deps), /registry failure/);
+      assert.equal(f.events.some(e => ["create", "wait", "send", "spawn", "register"].includes(e)), false);
+    } finally { f.cleanup(); }
+  });
+
+  it("writes distinct private structured resume guidance and rejects a symlinked guidance directory", async () => {
+    const f = fixture({}, "rex");
+    try {
+      (f.deps as any).registerStructured = () => {};
+      const child = await launchSubagent({ ...f.params, outputSchema: "true" }, f.ctx, undefined, f.deps);
+      writeFileSync(child.sessionFile, '{"type":"session","id":"child"}\n');
+      const loadout = readSubagentLoadout(child.sessionFile)!;
+      const req = { name: f.params.name, message: "follow up", sessionFile: child.sessionFile, loadout, expectedStructuredOutput: child.structuredOutput, id: "resume", startTime: 1 };
+      await resume(req, f.ctx, f.deps); await resume({ ...req, id: "resume2" }, f.ctx, f.deps);
+      const directory = join(f.artifacts, "subagent-resume"), files = readdirSync(directory);
+      assert.equal(files.length, 2); assert.notEqual(files[0], files[1]);
+      for (const file of files) assert.equal(statSync(join(directory, file)).mode & 0o777, 0o600);
+      rmSync(directory, { recursive: true }); symlinkSync(f.dir, directory);
+      const before = f.events.filter(e => e === "spawn").length;
+      await assert.rejects(resume({ ...req, id: "resume3" }, f.ctx, f.deps), /ELOOP|ENOTDIR|symlink/i);
+      assert.equal(f.events.filter(e => e === "spawn").length, before);
+    } finally { f.cleanup(); }
+  });
+
+  it("rejects an authenticated managed snapshot that differs from prepared structured marker", async () => {
+    const { finishDelegation } = await import("../pi-extension/subagents/delegation-limits.ts");
+    const { StructuredOutputValidator } = await import("../pi-extension/subagents/structured-output.ts");
+    const { persistStructuredContract } = await import("../pi-extension/subagents/structured-output-contract.ts");
+    const f = fixture({}, "rex"), validator = new StructuredOutputValidator(), old = process.env.PI_SUBAGENT, grant = process.env.PI_SUBAGENT_TREE_GRANT;
+    delete process.env.PI_SUBAGENT; delete process.env.PI_SUBAGENT_TREE_GRANT;
+    try {
+      mkdirSync(join(f.dir, ".pi"));
+      writeFileSync(join(f.dir, ".pi/subagent-limits.json"), JSON.stringify({ version: 1, maxActive: 1, maxDepth: 1, maxTotalLaunches: 3 }));
+      const child = await launchSubagent(f.params, f.ctx, undefined, f.deps);
+      writeFileSync(child.sessionFile, '{"type":"session","id":"child"}\n'); await finishDelegation(child.delegationReservation!);
+      const prepared = await validator.prepare("true"); if (prepared.status !== "valid") throw new Error("prepare failed");
+      const marker = persistStructuredContract(child.sessionFile, prepared.descriptor);
+      const loadout = { ...readSubagentLoadout(child.sessionFile)!, structuredOutput: marker };
+      const state = join(f.parent + ".delegation-tree", "state.json"), grantPath = child.sessionFile + ".delegation-grant.json";
+      const before = readFileSync(state, "utf8"), beforeGrant = readFileSync(grantPath, "utf8"), spawns = f.events.filter(e => e === "spawn").length;
+      await assert.rejects(resume({ name: f.params.name, message: "follow up", sessionFile: child.sessionFile, loadout, expectedStructuredOutput: marker, id: "resume", startTime: 1 }, f.ctx, f.deps), /Authenticated structured output marker mismatch/);
+      assert.equal(readFileSync(state, "utf8"), before); assert.equal(readFileSync(grantPath, "utf8"), beforeGrant);
+      assert.equal(f.events.filter(e => e === "spawn").length, spawns);
+    } finally {
+      await validator.dispose();
+      if (old === undefined) delete process.env.PI_SUBAGENT; else process.env.PI_SUBAGENT = old;
+      if (grant === undefined) delete process.env.PI_SUBAGENT_TREE_GRANT; else process.env.PI_SUBAGENT_TREE_GRANT = grant;
+      f.cleanup();
+    }
+  });
+
+  it("guards against on-disk authenticated loadout replacement after preparation", async () => {
+    const { finishDelegation } = await import("../pi-extension/subagents/delegation-limits.ts");
+    const f = fixture({}, "rex"), old = process.env.PI_SUBAGENT, grant = process.env.PI_SUBAGENT_TREE_GRANT;
+    delete process.env.PI_SUBAGENT; delete process.env.PI_SUBAGENT_TREE_GRANT;
+    try {
+      mkdirSync(join(f.dir, ".pi"));
+      writeFileSync(join(f.dir, ".pi/subagent-limits.json"), JSON.stringify({ version: 1, maxActive: 1, maxDepth: 1, maxTotalLaunches: 3 }));
+      (f.deps as any).registerStructured = () => {};
+      const child = await launchSubagent({ ...f.params, outputSchema: "true" }, f.ctx, undefined, f.deps);
+      writeFileSync(child.sessionFile, '{"type":"session","id":"child"}\n'); await finishDelegation(child.delegationReservation!);
+      const loadoutPath = child.sessionFile + ".loadout.json", statePath = join(f.parent + ".delegation-tree", "state.json"), grantPath = child.sessionFile + ".delegation-grant.json";
+      const loadout = readSubagentLoadout(child.sessionFile)!, marker = child.structuredOutput!, grantBefore = readFileSync(grantPath, "utf8");
+      let mutatedState = "", mutations = 0;
+      const ctx = { ...f.ctx, sessionManager: { ...f.ctx.sessionManager, getSessionFile: () => {
+        mutations++;
+        const changed = JSON.parse(readFileSync(loadoutPath, "utf8")); delete changed.structuredOutput;
+        const raw = JSON.stringify(changed); writeFileSync(loadoutPath, raw);
+        const state = JSON.parse(readFileSync(statePath, "utf8"));
+        state.attempts.at(-1).loadoutHash = createHash("sha256").update(raw).digest("hex");
+        mutatedState = JSON.stringify(state); writeFileSync(statePath, mutatedState);
+        return f.parent;
+      } } };
+      const spawns = f.events.filter(e => e === "spawn").length;
+      await assert.rejects(resume({ name: f.params.name, message: "follow up", sessionFile: child.sessionFile, loadout, expectedStructuredOutput: marker, id: "resume", startTime: 1 }, ctx, f.deps), /Authenticated structured output marker mismatch/);
+      assert.equal(mutations, 1); assert.equal(readFileSync(statePath, "utf8"), mutatedState);
+      assert.equal(readFileSync(grantPath, "utf8"), grantBefore); assert.equal(f.events.filter(e => e === "spawn").length, spawns);
+    } finally {
+      if (old === undefined) delete process.env.PI_SUBAGENT; else process.env.PI_SUBAGENT = old;
+      if (grant === undefined) delete process.env.PI_SUBAGENT_TREE_GRANT; else process.env.PI_SUBAGENT_TREE_GRANT = grant;
+      f.cleanup();
+    }
+  });
+
+  it("keeps the managed grant unchanged when structured resume marker mismatches", async () => {
+    const { finishDelegation } = await import("../pi-extension/subagents/delegation-limits.ts");
+    const f = fixture({}, "rex"), old = process.env.PI_SUBAGENT, grant = process.env.PI_SUBAGENT_TREE_GRANT;
+    delete process.env.PI_SUBAGENT; delete process.env.PI_SUBAGENT_TREE_GRANT;
+    try {
+      mkdirSync(join(f.dir, ".pi"));
+      writeFileSync(join(f.dir, ".pi/subagent-limits.json"), JSON.stringify({ version: 1, maxActive: 1, maxDepth: 1, maxTotalLaunches: 3 }));
+      (f.deps as any).registerStructured = () => {};
+      const child = await launchSubagent({ ...f.params, outputSchema: '{"type":"object"}' }, f.ctx, undefined, f.deps);
+      writeFileSync(child.sessionFile, '{"type":"session","id":"child"}\n');
+      await finishDelegation(child.delegationReservation!);
+      const original = readSubagentLoadout(child.sessionFile)!;
+      const statePath = join(f.parent + ".delegation-tree", "state.json"), grantPath = child.sessionFile + ".delegation-grant.json";
+      const state = readFileSync(statePath, "utf8"), savedGrant = readFileSync(grantPath, "utf8");
+      const wrong = { ...child.structuredOutput!, digest: "0".repeat(64) };
+      await assert.rejects(resume({ name: f.params.name, message: "follow up", sessionFile: child.sessionFile, loadout: original, expectedStructuredOutput: wrong, id: "resume", startTime: 1 }, f.ctx, f.deps), /marker/i);
+      assert.equal(readFileSync(statePath, "utf8"), state);
+      assert.equal(readFileSync(grantPath, "utf8"), savedGrant);
+    } finally {
+      if (old === undefined) delete process.env.PI_SUBAGENT; else process.env.PI_SUBAGENT = old;
+      if (grant === undefined) delete process.env.PI_SUBAGENT_TREE_GRANT; else process.env.PI_SUBAGENT_TREE_GRANT = grant;
+      f.cleanup();
+    }
+  });
+
+  it("refuses structured resume with missing or altered retained artifacts before dispatch", async () => {
+    const f = fixture({}, "rex");
+    try {
+      (f.deps as any).registerStructured = () => {};
+      const child = await launchSubagent({ ...f.params, outputSchema: '{"type":"object"}' }, f.ctx, undefined, f.deps);
+      writeFileSync(child.sessionFile, '{"type":"session","id":"child"}\n');
+      const loadout = readSubagentLoadout(child.sessionFile)!;
+      const request = { name: f.params.name, message: "follow up", sessionFile: child.sessionFile, loadout, expectedStructuredOutput: child.structuredOutput, id: "resume", startTime: 1 };
+      const count = () => f.events.filter(e => ["create", "send", "spawn"].includes(e)).length;
+      const before = count();
+      await assert.rejects(resume({ ...request, loadout: { ...loadout, structuredOutput: undefined } }, f.ctx, f.deps), /marker/i);
+      await assert.rejects(resume({ ...request, expectedStructuredOutput: undefined }, f.ctx, f.deps), /marker/i);
+      unlinkSync(child.sessionFile + ".structured-output.json");
+      await assert.rejects(resume(request, f.ctx, f.deps), /missing/i);
+      assert.equal(count(), before);
+    } finally { f.cleanup(); }
+  });
 
   it("allows a safely readable ordinary child loadout to launch a nested subagent", async () => {
     const { writeSubagentLoadout } = await import("../pi-extension/subagents/session.ts");
@@ -6068,7 +6538,7 @@ describe("tool registration", () => {
     assert.match(result.content[0].text, /not a known agent/i);
   });
 
-  it("exposes a debloated schema: agent+task required, name/model/cwd optional, no override knobs", () => {
+  it("exposes a debloated schema: agent+task required, name/model/cwd/outputSchema optional, no override knobs", () => {
     const { api, registeredTools } = createMockExtensionApi();
     (subagentsModule as any).default(api);
 
@@ -6078,14 +6548,16 @@ describe("tool registration", () => {
     const props = subagentTool.parameters.properties;
     assert.deepEqual(
       Object.keys(props).sort(),
-      ["agent", "cwd", "model", "name", "task"],
-      "only agent/task/name/model/cwd should remain",
+      ["agent", "cwd", "model", "name", "outputSchema", "task"],
+      "only agent/task/name/model/cwd/outputSchema should remain",
     );
     assert.deepEqual(
       [...(subagentTool.parameters.required ?? [])].sort(),
       ["agent", "task"],
       "agent and task must be required",
     );
+    assert.equal(props.outputSchema.type, "string", "outputSchema must be JSON text, not an object or boolean shorthand");
+    assert.ok(!subagentTool.parameters.required.includes("outputSchema"), "outputSchema must remain optional");
     // `name` is now optional and purely cosmetic.
     assert.match(props.name.description, /cosmetic/i);
     // The removed override knobs must be gone.
@@ -7151,6 +7623,44 @@ describe("watchSubagent characterization", () => {
     const invalid = await pollForExit("surface", signal, { interval: 1, exitProbe: () => NaN }, screen);
     assert.equal(invalid.completionEvidence, undefined);
   });
+  it("captures the completed attempt before awaiting managed release", async () => {
+    const f = fixture();
+    f.running.onePhase = true;
+    f.running.delegationReservation = {} as any;
+    const { StructuredOutputValidator } = await import("../pi-extension/subagents/structured-output.ts");
+    const { persistStructuredContract } = await import("../pi-extension/subagents/structured-output-contract.ts");
+    const { captureStructuredResultSnapshot, createStructuredResultProof, createStructuredResultPublicationOwner, readAttemptResult } = await import("../pi-extension/subagents/results.ts");
+    const validator = new StructuredOutputValidator();
+    const prepared = await validator.prepare('{"type":"string"}');
+    if (prepared.status !== "valid") throw new Error("schema preparation failed");
+    const session = f.running.sessionFile;
+    f.running.structuredOutput = persistStructuredContract(session, prepared.descriptor);
+    f.running.entryCountBefore = 1;
+    writeFileSync(session, '{"type":"session","id":"header"}\n{"type":"message","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"\\\"first\\\""}]}}\n');
+    let captured: ReturnType<typeof captureStructuredResultSnapshot> | undefined, release!: () => void, entered!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    f.deps.pollForExit = async () => ({ exitCode: 0, completionEvidence: "exit-probe" });
+    f.deps.captureBeforeRelease = () => { captured = captureStructuredResultSnapshot(f.running, 1); };
+    f.deps.finishDelegation = async () => { entered(); await blocked; };
+    try {
+      const watching = run(f);
+      await Promise.race([started, new Promise<never>((_, reject) => setTimeout(() => reject(new Error("managed release not entered")), 200))]);
+      appendFileSync(session, '{"type":"message","message":{"role":"assistant","stopReason":"error","errorMessage":"later error","content":[{"type":"text","text":"later"}]}}\n');
+      release(); const result = await watching;
+      assert.equal(result.output, '"first"');
+      assert.equal(result.providerErrorFromSession, undefined);
+      assert.ok(captured);
+      assert.equal(captured.output, '"first"');
+      assert.equal(captured.end, 2);
+      assert.equal((await createStructuredResultProof(captured, validator)).outcome.status, "valid");
+      const owner = createStructuredResultPublicationOwner({ send: () => {}, diagnose: () => {} });
+      try {
+        const published = await owner.publish(f.running, result, { resumed: false, snapshot: captured });
+        assert.equal((readAttemptResult(published.resultRef, f.running).verification as any).status, "valid");
+      } finally { await owner.close(); }
+    } finally { release(); await validator.dispose(); }
+  });
   it("releases only a confirmed managed completion, not cancellation or sidecar status", async () => {
     const { openDelegationTree, reserveDelegation } = await import("../pi-extension/subagents/delegation-limits.ts");
     mkdirSync(join(dir, ".pi")); writeFileSync(join(dir, ".pi/subagent-limits.json"), JSON.stringify({ version: 1, maxActive: 1, maxDepth: 1, maxTotalLaunches: 3 }));
@@ -7408,6 +7918,30 @@ describe("durable result publication", () => {
       unlinkSync(sentinel + ".transcript"); assert.equal(captureCliTranscript(sentinel, sessionFile, "next").state, "missing");
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
+  it("rejects a regular artifact replaced by FIFO during read without blocking", { skip: process.platform === "win32" }, () => {
+    const dir = realpathSync(createTestDir());
+    try {
+      const url = new URL("../pi-extension/subagents/results.ts", import.meta.url).href;
+      const script = `
+        import assert from 'node:assert/strict';
+        import fs from 'node:fs';
+        import { syncBuiltinESMExports } from 'node:module';
+        import { execFileSync } from 'node:child_process';
+        import { join } from 'node:path';
+        import { publishAttemptResult, readAttemptResult } from ${JSON.stringify(url)};
+        const dir=process.env.FIXTURE_DIR;
+        const running={id:'race',name:'worker',task:'',surface:'fake',startTime:123,sessionFile:join(dir,'session'),interactive:false};
+        const result={name:'worker',task:'',summary:'partial',output:'partial',outputKind:'assistant',exitCode:0,reportedExitCode:0,elapsed:1,assistantAborted:true};
+        const p=publishAttemptResult(running,result,{resumed:false},()=>{});
+        const original=fs.lstatSync; let replaced=false;
+        fs.lstatSync=function(path,...args) { const st=original.call(this,path,...args); if(String(path)===p.resultRef&&!replaced) { replaced=true; fs.unlinkSync(path); execFileSync('/usr/bin/mkfifo',[path],{timeout:3000,env:{PATH:'/usr/bin:/bin',HOME:dir}}); } return st; };
+        syncBuiltinESMExports();
+        assert.throws(()=>readAttemptResult(p.resultRef,running),/artifact|identity/i);
+        assert.equal(replaced,true);
+      `;
+      execFileSync(process.execPath, ["--input-type=module", "-e", script], { timeout: 5000, killSignal: "SIGKILL", encoding: "utf8", env: { PATH: "/usr/bin:/bin", HOME: dir, FIXTURE_DIR: dir } });
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
   it("preserves aborted assistant evidence and accepts an empty task", async () => {
     const { extractAssistantEvidence } = await import("../pi-extension/subagents/runtime.ts");
     const { publishAttemptResult, readAttemptResult } = await import("../pi-extension/subagents/results.ts");
@@ -7430,6 +7964,315 @@ describe("durable result publication", () => {
     const result: any = { name: running.name, task: running.task, summary: "answer", output: "answer", outputKind: "assistant", exitCode: 0, reportedExitCode: 0, elapsed: 1, sessionFile: running.sessionFile };
     return { dir, running, result };
   }
+
+  it("publishes durable structured v2 valid and invalid JSON verification", async () => {
+    const { StructuredOutputValidator } = await import("../pi-extension/subagents/structured-output.ts");
+    const { persistStructuredContract } = await import("../pi-extension/subagents/structured-output-contract.ts");
+    const { publishAttemptResult, readAttemptResult, captureStructuredResultSnapshot, createStructuredResultProof } = await import("../pi-extension/subagents/results.ts");
+    const validator = new StructuredOutputValidator();
+    try {
+      const prepared = await validator.prepare('{"type":"object"}');
+      if (prepared.status !== "valid") throw new Error("schema preparation failed");
+      for (const output of ['{"ok":true}', '{invalid', '']) {
+        const f = fixture();
+        try {
+          writeFileSync(f.running.sessionFile, JSON.stringify({ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: output }] } }) + "\n");
+          f.running.structuredOutput = persistStructuredContract(f.running.sessionFile, prepared.descriptor);
+          f.result.output = output;
+          const snapshot = captureStructuredResultSnapshot(f.running, 0, 1);
+          const proof = await createStructuredResultProof(snapshot, validator);
+          const outcome = proof.outcome;
+          const p = publishAttemptResult(f.running, f.result, { resumed: false, structured: proof }, () => {});
+          const envelope: any = readAttemptResult(p.resultRef, f.running);
+          assert.equal(envelope.version, 2);
+          assert.equal(envelope.verification.status, outcome.status);
+          assert.equal(envelope.verification.schemaDigest, prepared.descriptor.digest);
+          assert.equal(envelope.output.sha256, createHash("sha256").update(output).digest("hex"));
+          assert.ok(!readFileSync(p.resultRef, "utf8").includes(prepared.descriptor.schema));
+          assert.equal(envelope.output.bytes, Buffer.byteLength(output));
+          assert.equal(publishAttemptResult(f.running, f.result, { resumed: false, structured: proof }, () => { throw new Error("duplicate notification"); }).notified, false);
+          if (output === "") {
+            const original = readFileSync(p.resultRef, "utf8"), forged = JSON.parse(original);
+            forged.verification.status = "valid"; forged.verification.reason = null;
+            writeFileSync(p.resultRef, JSON.stringify(forged));
+            assert.throws(() => readAttemptResult(p.resultRef, f.running), /result|verification/i);
+            writeFileSync(p.resultRef, original);
+          }
+        } finally { rmSync(f.dir, { recursive: true, force: true }); }
+      }
+    } finally { await validator.dispose(); }
+  });
+
+  it("binds structured proof to its captured identity and retains unavailable evidence", async () => {
+    const { StructuredOutputValidator } = await import("../pi-extension/subagents/structured-output.ts");
+    const { persistStructuredContract } = await import("../pi-extension/subagents/structured-output-contract.ts");
+    const { publishAttemptResult, readAttemptResult, captureStructuredResultSnapshot, createStructuredResultProof } = await import("../pi-extension/subagents/results.ts");
+    const v = new StructuredOutputValidator();
+    try {
+      const prepared = await v.prepare('{"type":"object"}');
+      if (prepared.status !== "valid") throw new Error("schema preparation failed");
+      for (const scenario of ["cross-attempt", "missing", "unreadable", "overflow", "contract-missing", "contract-corrupt", "validator-unavailable", "validator-throw", "cancelled"]) {
+        const f = fixture();
+        try {
+          const text = scenario === "overflow" ? 'x'.repeat(16 * 1024 * 1024 + 1) : '{"a":1}';
+          if (scenario !== "unreadable") writeFileSync(f.running.sessionFile, JSON.stringify({ type: "message", message: { role: scenario === "missing" ? "user" : "assistant", stopReason: "stop", content: [{ type: "text", text }] } }) + "\n");
+          f.running.structuredOutput = persistStructuredContract(f.running.sessionFile, prepared.descriptor);
+          if (scenario === "contract-missing") unlinkSync(f.running.sessionFile + ".structured-output.json");
+          if (scenario === "contract-corrupt") writeFileSync(f.running.sessionFile + ".structured-output.json", "{");
+          const snapshot = captureStructuredResultSnapshot(f.running, 0, 1);
+          const unavailableValidator = new StructuredOutputValidator();
+          await unavailableValidator.dispose();
+          const validator = scenario === "validator-throw" ? { validate: async () => { throw new Error("private error"); } } : scenario === "validator-unavailable" ? unavailableValidator : v;
+          const proof = await createStructuredResultProof(snapshot, validator as any, scenario === "cancelled" ? { signal: AbortSignal.abort() } : {});
+          if (scenario === "cross-attempt") {
+            for (const changed of [{ id: "other" }, { startTime: 124 }, { task: "different" }, { sessionFile: join(f.dir, "other") }, { structuredOutput: { version: 1, digest: "a".repeat(64) } }]) {
+              const other = { ...f.running, ...changed };
+              assert.throws(() => publishAttemptResult(other, { ...f.result, task: other.task, sessionFile: other.sessionFile }, { resumed: false, structured: proof }, () => {}), /identity|binding|proof/i);
+            }
+          } else {
+            const p = publishAttemptResult(f.running, f.result, { resumed: false, structured: proof }, () => {});
+            const e: any = readAttemptResult(p.resultRef, f.running);
+            assert.equal(e.verification.status, scenario === "cancelled" ? "cancelled" : "unavailable");
+            assert.equal(e.verification.reason, ({ missing: "evidence-unavailable", unreadable: "evidence-unavailable", overflow: "output-size", "contract-missing": "contract-unavailable", "contract-corrupt": "contract-unavailable", "validator-unavailable": "disposed", "validator-throw": "validator-failed", cancelled: "aborted" } as any)[scenario]);
+            assert.equal(e.output.state, scenario === "overflow" ? "overflow" : ["cancelled", "contract-missing", "contract-corrupt", "validator-unavailable", "validator-throw"].includes(scenario) ? "available" : "missing");
+          }
+        } finally { rmSync(f.dir, { recursive: true, force: true }); }
+      }
+    } finally { await v.dispose(); }
+  });
+
+  it("owns structured publication jobs and suppresses intent after parent shutdown", async () => {
+    const { StructuredOutputValidator } = await import("../pi-extension/subagents/structured-output.ts");
+    const { persistStructuredContract } = await import("../pi-extension/subagents/structured-output-contract.ts");
+    const { createStructuredResultPublicationOwner, readAttemptResult } = await import("../pi-extension/subagents/results.ts");
+    const f = fixture(), preparer = new StructuredOutputValidator();
+    try {
+      const prepared = await preparer.prepare('{"type":"object"}');
+      if (prepared.status !== "valid") throw new Error("schema preparation failed");
+      writeFileSync(f.running.sessionFile, JSON.stringify({ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: '{"a":1}' }] } }) + "\n");
+      f.running.structuredOutput = persistStructuredContract(f.running.sessionFile, prepared.descriptor);
+      let finish!: (v: any) => void, signal!: AbortSignal, calls = 0, sends = 0, disposals = 0;
+      const validator: any = { validate: (_d: any, _s: any, o: any) => { calls++; signal = o.signal; return new Promise(resolve => { finish = resolve; }); }, dispose: async () => { disposals++; } };
+      const owner = createStructuredResultPublicationOwner({ validator, send: () => { sends++; }, diagnose: () => {} });
+      const one = owner.publish(f.running, f.result, { resumed: false, entryCountBefore: 0 });
+      const two = owner.publish(f.running, f.result, { resumed: false, entryCountBefore: 0 });
+      assert.equal(calls, 1);
+      await owner.close();
+      const [a, b] = await Promise.all([one, two]);
+      assert.equal(signal.aborted, true); assert.equal(disposals, 1); assert.equal(sends, 0);
+      assert.equal(a.resultRef, b.resultRef);
+      assert.equal((readAttemptResult(a.resultRef, f.running).verification as any).status, "cancelled");
+      assert.equal(existsSync(a.resultRef.replace(/result\.json$/, "notification.json")), false);
+      let newSends = 0;
+      const nextOwner = createStructuredResultPublicationOwner({ send: () => { newSends++; }, diagnose: () => {} });
+      try {
+        const next = { ...f.running, id: "new-parent-attempt" };
+        const delivered = await nextOwner.publish(next, f.result, { resumed: false, entryCountBefore: 0 });
+        assert.equal(delivered.notified, true); assert.equal(newSends, 1);
+        finish({ status: "valid" });
+        await Promise.resolve(); assert.equal(sends, 0); assert.equal(newSends, 1);
+      } finally { await nextOwner.close(); }
+    } finally { await preparer.dispose(); rmSync(f.dir, { recursive: true, force: true }); }
+  });
+
+  it("records uncertain validator cleanup rather than claiming confirmed cancellation", async () => {
+    const { StructuredOutputValidator } = await import("../pi-extension/subagents/structured-output.ts");
+    const { persistStructuredContract } = await import("../pi-extension/subagents/structured-output-contract.ts");
+    const { createStructuredResultPublicationOwner, readAttemptResult } = await import("../pi-extension/subagents/results.ts");
+    const f = fixture(), prep = new StructuredOutputValidator();
+    try {
+      const prepared = await prep.prepare('{"type":"object"}');
+      if (prepared.status !== "valid") throw new Error("schema preparation failed");
+      writeFileSync(f.running.sessionFile, JSON.stringify({ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: '{"a":1}' }] } }) + "\n");
+      f.running.structuredOutput = persistStructuredContract(f.running.sessionFile, prepared.descriptor);
+      let diagnostics = 0, sends = 0;
+      const validator: any = { validate: () => new Promise(() => {}), dispose: async () => { throw new Error("private cleanup error"); } };
+      const owner = createStructuredResultPublicationOwner({ validator, send: () => { sends++; }, diagnose: () => { diagnostics++; } });
+      const pending = owner.publish(f.running, f.result, { resumed: false, entryCountBefore: 0 });
+      await owner.close();
+      const p = await pending, e: any = readAttemptResult(p.resultRef, f.running);
+      assert.equal(e.verification.status, "unavailable"); assert.equal(e.verification.reason, "cleanup-uncertain");
+      assert.equal(sends, 0); assert.equal(diagnostics, 1);
+      assert.equal(existsSync(p.resultRef.replace(/result\.json$/, "notification.json")), false);
+    } finally { await prep.dispose(); rmSync(f.dir, { recursive: true, force: true }); }
+  });
+
+  it("bounds a stuck validator disposal and retains an inspectable unavailable result", async () => {
+    const { StructuredOutputValidator } = await import("../pi-extension/subagents/structured-output.ts");
+    const { persistStructuredContract } = await import("../pi-extension/subagents/structured-output-contract.ts");
+    const { createStructuredResultPublicationOwner, readAttemptResult } = await import("../pi-extension/subagents/results.ts");
+    const f = fixture(), prep = new StructuredOutputValidator();
+    try {
+      const prepared = await prep.prepare('{"type":"object"}');
+      if (prepared.status !== "valid") throw new Error("schema preparation failed");
+      writeFileSync(f.running.sessionFile, JSON.stringify({ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: '{}' }] } }) + "\n");
+      f.running.structuredOutput = persistStructuredContract(f.running.sessionFile, prepared.descriptor);
+      let diagnosed = 0;
+      const owner = createStructuredResultPublicationOwner({ validator: { validate: () => new Promise(() => {}), dispose: () => new Promise(() => {}) } as any, send: () => { throw new Error("unexpected send"); }, diagnose: () => { diagnosed++; } });
+      const job = owner.publish(f.running, f.result, { resumed: false, entryCountBefore: 0 });
+      await owner.close();
+      const p = await job, e: any = readAttemptResult(p.resultRef, f.running);
+      assert.equal(e.verification.reason, "cleanup-uncertain"); assert.equal(diagnosed, 1);
+      assert.equal(existsSync(p.resultRef.replace(/result\.json$/, "notification.json")), false);
+    } finally { await prep.dispose(); rmSync(f.dir, { recursive: true, force: true }); }
+  });
+
+  it("does not fall back when the structured attempt start boundary is missing", async () => {
+    const { StructuredOutputValidator } = await import("../pi-extension/subagents/structured-output.ts");
+    const { persistStructuredContract } = await import("../pi-extension/subagents/structured-output-contract.ts");
+    const { createStructuredResultPublicationOwner, readAttemptResult } = await import("../pi-extension/subagents/results.ts");
+    const f = fixture(), prep = new StructuredOutputValidator();
+    const owner = createStructuredResultPublicationOwner({ send: () => {}, diagnose: () => {} });
+    try {
+      const prepared = await prep.prepare('{"type":"object"}');
+      if (prepared.status !== "valid") throw new Error("schema preparation failed");
+      writeFileSync(f.running.sessionFile, JSON.stringify({ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: '{}' }] } }) + "\n");
+      f.running.structuredOutput = persistStructuredContract(f.running.sessionFile, prepared.descriptor);
+      const p = await owner.publish(f.running, f.result, { resumed: true });
+      const e: any = readAttemptResult(p.resultRef, f.running);
+      assert.equal(e.verification.reason, "evidence-unavailable"); assert.equal(e.output.state, "missing");
+    } finally { await owner.close(); await prep.dispose(); rmSync(f.dir, { recursive: true, force: true }); }
+  });
+
+  it("validates the captured boundary independently of the expired foreground signal", async () => {
+    const { StructuredOutputValidator } = await import("../pi-extension/subagents/structured-output.ts");
+    const { persistStructuredContract } = await import("../pi-extension/subagents/structured-output-contract.ts");
+    const { createStructuredResultPublicationOwner, readAttemptResult } = await import("../pi-extension/subagents/results.ts");
+    const f = fixture(), core = new StructuredOutputValidator();
+    let finish!: (value: any) => void, captured = "", sends = 0;
+    const validator: any = { validate: (_d: any, text: string) => { captured = text; return new Promise(resolve => { finish = resolve; }); }, dispose: () => core.dispose() };
+    const owner = createStructuredResultPublicationOwner({ validator, send: () => { sends++; }, diagnose: () => {} });
+    try {
+      const prepared = await core.prepare('{"type":"object"}');
+      if (prepared.status !== "valid") throw new Error("schema preparation failed");
+      const line = (text: string) => JSON.stringify({ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text }] } }) + "\n";
+      writeFileSync(f.running.sessionFile, line('{"old":1}'));
+      f.running.structuredOutput = persistStructuredContract(f.running.sessionFile, prepared.descriptor);
+      const foreground = new AbortController(); foreground.abort();
+      const pending = owner.publish(f.running, f.result, { resumed: true, entryCountBefore: 0 });
+      assert.equal(captured, '{"old":1}');
+      writeFileSync(f.running.sessionFile, line('{"old":1}') + line('{"later":2}'));
+      finish(await core.validate(prepared.descriptor, captured));
+      const p = await pending, e: any = readAttemptResult(p.resultRef, f.running);
+      assert.equal(e.verification.status, "valid"); assert.equal(e.verification.end, 1);
+      assert.equal(readFileSync(e.output.path, "utf8"), '{"old":1}'); assert.equal(sends, 1);
+    } finally { await owner.close(); rmSync(f.dir, { recursive: true, force: true }); }
+  });
+
+  it("keeps structured watcher, publication, and notification failures separate", async () => {
+    const { StructuredOutputValidator } = await import("../pi-extension/subagents/structured-output.ts");
+    const { persistStructuredContract } = await import("../pi-extension/subagents/structured-output-contract.ts");
+    const { createStructuredResultPublicationOwner, readAttemptResult } = await import("../pi-extension/subagents/results.ts");
+    const prep = new StructuredOutputValidator();
+    try {
+      const prepared = await prep.prepare('{"type":"object"}');
+      if (prepared.status !== "valid") throw new Error("schema preparation failed");
+      for (const scenario of ["watch", "publish", "send"]) {
+        const f = fixture(); let sends = 0;
+        const owner = createStructuredResultPublicationOwner({ send: () => { sends++; if (scenario === "send") throw new Error("private transport"); }, diagnose: () => {} });
+        try {
+          writeFileSync(f.running.sessionFile, JSON.stringify({ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: '{"ok":true}' }] } }) + "\n");
+          f.running.structuredOutput = persistStructuredContract(f.running.sessionFile, prepared.descriptor);
+          if (scenario === "publish") { mkdirSync(f.running.sessionFile + ".results", { mode: 0o755 }); }
+          const result = scenario === "watch" ? { ...f.result, error: "watcher failed", exitCode: 1, reportedExitCode: 1 } : f.result;
+          if (scenario === "watch") {
+            const p = await owner.publish(f.running, result, { resumed: false, entryCountBefore: 0 });
+            const e: any = readAttemptResult(p.resultRef, f.running);
+            assert.equal(e.outcome, "failed"); assert.equal(e.verification.status, "valid"); assert.equal(sends, 1);
+          } else {
+            await assert.rejects(owner.publish(f.running, result, { resumed: false, entryCountBefore: 0 }), scenario === "send" ? /uncertain/ : /artifact|permission|owner/i);
+            if (scenario === "send") {
+              const p = await owner.publish(f.running, result, { resumed: false, entryCountBefore: 0 });
+              assert.equal(p.notified, false); assert.equal(sends, 1);
+            } else assert.equal(sends, 0);
+          }
+        } finally { await owner.close(); rmSync(f.dir, { recursive: true, force: true }); }
+      }
+    } finally { await prep.dispose(); }
+  });
+
+  it("rejects tampered structured v2 records and preserves notification uncertainty", async () => {
+    const { StructuredOutputValidator } = await import("../pi-extension/subagents/structured-output.ts");
+    const { persistStructuredContract } = await import("../pi-extension/subagents/structured-output-contract.ts");
+    const { publishAttemptResult, readAttemptResult, captureStructuredResultSnapshot, createStructuredResultProof } = await import("../pi-extension/subagents/results.ts");
+    const f = fixture(), v = new StructuredOutputValidator();
+    try {
+      const prepared = await v.prepare('{"type":"object"}');
+      if (prepared.status !== "valid") throw new Error("schema preparation failed");
+      writeFileSync(f.running.sessionFile, JSON.stringify({ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: '{"a":1}' }] } }) + "\n");
+      f.running.structuredOutput = persistStructuredContract(f.running.sessionFile, prepared.descriptor);
+      const proof = await createStructuredResultProof(captureStructuredResultSnapshot(f.running, 0, 1), v);
+      let sent = 0;
+      assert.throws(() => publishAttemptResult(f.running, f.result, { resumed: false, structured: proof }, () => { sent++; throw new Error("transport"); }), /uncertain/);
+      const p = publishAttemptResult(f.running, f.result, { resumed: false, structured: proof }, () => { sent++; });
+      assert.equal(sent, 1); assert.equal(p.notified, false);
+      const original = readFileSync(p.resultRef, "utf8");
+      const record = JSON.parse(original);
+      const changes = [
+        (e: any) => { e.version = 3; },
+        (e: any) => { e.version = 1; },
+        (e: any) => { e.extra = true; },
+        (e: any) => { e.verification.reason = "unknown"; },
+        (e: any) => { e.verification.status = "mystery"; },
+        (e: any) => { e.verification.status = "unavailable"; e.verification.reason = "evidence-unavailable"; },
+        (e: any) => { e.verification.status = "unavailable"; e.verification.reason = "output-size"; },
+        (e: any) => { e.verification.status = "invalid"; e.verification.reason = "descriptor-invalid"; },
+        (e: any) => { e.verification.contract = "unavailable"; },
+        (e: any) => { e.verification.extra = true; },
+        (e: any) => { e.verification.schemaDigest = "a".repeat(64); },
+        (e: any) => { e.verification.input.sha256 = "a".repeat(64); },
+        (e: any) => { e.verification.input.bytes++; },
+        (e: any) => { e.verification.end = -1; },
+        (e: any) => { e.binding.id = "other"; },
+        (e: any) => { e.binding.runner = "claude"; },
+      ];
+      for (const change of changes) {
+        const altered = structuredClone(record); change(altered);
+        writeFileSync(p.resultRef, JSON.stringify(altered));
+        assert.throws(() => readAttemptResult(p.resultRef, f.running), /result|structured|output/i);
+      }
+      const cliRecord = structuredClone(record); cliRecord.binding.runner = "claude";
+      writeFileSync(p.resultRef, JSON.stringify(cliRecord));
+      assert.throws(() => readAttemptResult(p.resultRef, { ...f.running, cli: "claude" }), /result|structured/i);
+      writeFileSync(p.resultRef, original);
+      const contractPath = f.running.sessionFile + ".structured-output.json", contractBytes = readFileSync(contractPath);
+      writeFileSync(contractPath, "broken");
+      assert.throws(() => readAttemptResult(p.resultRef, f.running), /structured|contract/i);
+      writeFileSync(contractPath, contractBytes);
+      writeFileSync(f.running.sessionFile, JSON.stringify({ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: '{"b":2}' }] } }) + "\n");
+      const conflicting = await createStructuredResultProof(captureStructuredResultSnapshot(f.running, 0, 1), v);
+      assert.throws(() => publishAttemptResult(f.running, f.result, { resumed: false, structured: conflicting }, () => {}), /conflict/i);
+      writeFileSync(record.output.path, "wrong");
+      assert.throws(() => readAttemptResult(p.resultRef, f.running), /output|artifact/i);
+      assert.throws(() => publishAttemptResult(f.running, f.result, { resumed: false, structured: proof }, () => {}), /partial|invalid/i);
+      const failed = { ...f.running, id: "failed-process" };
+      const failedProof = await createStructuredResultProof(captureStructuredResultSnapshot(failed, 0, 1), v);
+      const fp = publishAttemptResult(failed, { ...f.result, exitCode: 1, reportedExitCode: 1 }, { resumed: false, structured: failedProof }, () => {});
+      const fe: any = readAttemptResult(fp.resultRef, failed);
+      assert.equal(fe.outcome, "failed"); assert.equal(fe.verification.status, "valid"); assert.equal(fe.checks, "unavailable");
+      unlinkSync(fp.resultRef);
+      assert.throws(() => publishAttemptResult(failed, { ...f.result, exitCode: 1, reportedExitCode: 1 }, { resumed: false, structured: failedProof }, () => {}), /partial|invalid/i);
+    } finally { await v.dispose(); rmSync(f.dir, { recursive: true, force: true }); }
+  });
+
+  it("refuses to publish an unverified structured attempt as a legacy result", async () => {
+    const { StructuredOutputValidator } = await import("../pi-extension/subagents/structured-output.ts");
+    const { persistStructuredContract } = await import("../pi-extension/subagents/structured-output-contract.ts");
+    const { publishAttemptResult, readAttemptResult } = await import("../pi-extension/subagents/results.ts");
+    const f = fixture(), validator = new StructuredOutputValidator();
+    try {
+      const prepared = await validator.prepare('{"type":"object"}');
+      if (prepared.status !== "valid") throw new Error("schema preparation failed");
+      f.running.structuredOutput = persistStructuredContract(f.running.sessionFile, prepared.descriptor);
+      let notifications = 0;
+      assert.throws(() => publishAttemptResult(f.running, f.result, { resumed: false }, () => { notifications++; }), /structured|verification/i);
+      assert.equal(notifications, 0);
+      assert.equal(existsSync(f.running.sessionFile + ".results"), false);
+      const { structuredOutput, ...legacy } = f.running;
+      const published = publishAttemptResult(legacy, f.result, { resumed: false }, () => {});
+      assert.throws(() => readAttemptResult(published.resultRef, f.running), /structured|verification/i);
+    } finally { await validator.dispose(); rmSync(f.dir, { recursive: true, force: true }); }
+  });
 
   it("publishes bounded unicode output before one notification and validates deduplication", async () => {
     const { publishAttemptResult, readAttemptResult } = await import("../pi-extension/subagents/results.ts");

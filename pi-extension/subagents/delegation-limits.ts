@@ -218,9 +218,10 @@ export function assertUnmanagedResume(session: string, loadout: unknown, cwd?: s
   if (safeRead(`${sessionPath(session)}.delegation-grant.json`, true) !== null || (loadout && typeof loadout === "object" && Object.hasOwn(loadout, "delegation"))) throw new Error("Managed delegation resume requires its original tree grant");
   if (!hasParentSession && cwd && readPolicy(cwd)) throw new Error("Delegation policy requires a persistent parent session");
 }
-function verifyLoadout(session: string, expected: string, grant: string): void {
+function verifyLoadout(session: string, expected: string, grant: string): string {
   const raw = safeRead(`${session}.loadout.json`, false, true), saved = safeRead(`${session}.delegation-grant.json`, false, true);
   if (raw === null || saved === null || hash(raw) !== expected || saved !== grant) throw new Error("Missing or altered delegation grant/loadout");
+  return raw;
 }
 /** Persist the exact resolved sandbox and inherited grant before dispatch. */
 export async function bindDelegation(reservation: DelegationReservation, loadout: object): Promise<string> {
@@ -237,7 +238,7 @@ export async function bindDelegation(reservation: DelegationReservation, loadout
   return grant;
 }
 /** Verify the previous exact loadout and owner before reserving a resume. */
-export async function reserveResume(tree: DelegationTree, session: string, attempt: string): Promise<{ reservation: DelegationReservation; loadout: any; grant: string }> {
+export async function reserveResume(tree: DelegationTree, session: string, attempt: string, guard?: (loadout: any) => void): Promise<{ reservation: DelegationReservation; loadout: any; grant: string }> {
   session = sessionPath(session);
   return locked(tree.directory, () => {
     const state = readState(tree), policy = state.policy;
@@ -246,8 +247,11 @@ export async function reserveResume(tree: DelegationTree, session: string, attem
     const prior = [...state.attempts].reverse().find(a => a.session === session && a.parent === tree.parentSession && a.depth === tree.depth + 1);
     if (!prior || !prior.loadoutHash) throw new Error("Missing delegation resume grant");
     const oldGrant = JSON.stringify({ version: 1, directory: tree.directory, rootSession: tree.rootSession, session, depth: prior.depth, attempt: prior.attempt });
-    verifyLoadout(session, prior.loadoutHash, oldGrant);
-    const raw = safeRead(`${session}.loadout.json`, false, true)!;
+    const raw = verifyLoadout(session, prior.loadoutHash, oldGrant);
+    const loadout = parse(raw);
+    // Synchronous only: the authenticated snapshot is guarded under the same
+    // lock, before any reservation or grant mutation.
+    guard?.(loadout);
     if (state.attempts.some(a => a.active && a.session === session)) throw new Error("Delegation session already active or uncertain");
     if (state.attempts.filter(a => a.active).length >= policy.maxActive) throw new Error("Delegation active limit reached");
     if (state.attempts.length >= policy.maxTotalLaunches) throw new Error("Delegation total launch limit reached");
@@ -262,6 +266,6 @@ export async function reserveResume(tree: DelegationTree, session: string, attem
     } catch (cause) {
       throw new Error(`Resume reservation persistence uncertain for ${session}; inspect retained tree and grant before recovery`, { cause });
     }
-    return { reservation, loadout: parse(raw), grant };
+    return { reservation, loadout, grant };
   });
 }

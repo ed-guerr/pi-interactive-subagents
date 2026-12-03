@@ -4,10 +4,12 @@ import { openDelegationTree, reserveDelegation, bindDelegation, unwindDelegation
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { shellEscape } from "./mux.ts";
 import { buildSubagentToolAllowlist, applySandboxToParts as applyLaunchSandboxToParts, buildPiPromptArgs, buildSubagentEnvParts, statusAllowedByLoadout } from "./launch-policy.ts";
-import { countSessionEntryLines, seedSubagentSessionFile, writeSubagentLoadout, type SubagentLoadout } from "./session.ts";
+import { countSessionEntryLines, seedSubagentSessionFile, writeSubagentLoadout, writeRequiredSubagentLoadout, writePrivateGuidance, type SubagentLoadout } from "./session.ts";
+import { persistStructuredContract, type StructuredContractMarker } from "./structured-output-contract.ts";
 import { getSubagentActivityFile } from "./activity.ts";
 import { createStatusState } from "./status.ts";
 import type { RunningSubagent } from "./runtime.ts";
+import { StructuredOutputValidator, type SchemaDescriptor } from "./structured-output.ts";
 
 export interface LaunchRequest {
   agent: string;
@@ -15,6 +17,7 @@ export interface LaunchRequest {
   task: string;
   model?: string;
   cwd?: string;
+  outputSchema?: string;
 }
 
 export interface LaunchContext {
@@ -112,19 +115,37 @@ export interface LaunchDependencies {
   };
   waitForShell: () => Promise<void>;
   register: (running: RunningSubagent) => void;
+  registerStructured?: (session: string, marker: StructuredContractMarker) => void;
   subagentsDir: string;
+}
+
+// The caller owns this short-lived preflight validator.
+export async function preflightStructuredOutput(input: unknown, cli: string | undefined, signal?: AbortSignal): Promise<SchemaDescriptor | undefined> {
+  if (input === undefined) return undefined;
+  if (typeof input !== "string") throw new Error("Structured output schema must be JSON text");
+  if (cli && cli !== "pi") throw new Error("Structured output requires a native Pi runner");
+  const validator = new StructuredOutputValidator();
+  try {
+    const preparation = await validator.prepare(input, { signal });
+    if (preparation.status !== "valid") throw new Error(`Structured output schema preparation ${preparation.status}: ${preparation.reason}`);
+    return preparation.descriptor;
+  } finally {
+    await validator.dispose();
+  }
 }
 
 export async function launchSubagent(
   params: LaunchRequest,
   ctx: LaunchContext,
-  options: { surface?: string } | undefined,
+  options: { surface?: string; signal?: AbortSignal } | undefined,
   deps: LaunchDependencies,
 ): Promise<RunningSubagent> {
   const startTime = Date.now();
   const id = Math.random().toString(16).slice(2, 10);
 
   const agentDefs = params.agent ? deps.configuration.loadAgentDefaults(params.agent) : null;
+  const structured = await preflightStructuredOutput(params.outputSchema, agentDefs?.cli, options?.signal);
+  if (structured && !deps.registerStructured) throw new Error("Structured output requires durable name registration before dispatch");
   const effectiveModel = params.model ?? agentDefs?.model;
   const effectiveTools = agentDefs?.tools;
   const effectiveSkills = agentDefs?.skills;
@@ -187,7 +208,7 @@ export async function launchSubagent(
   const surfacePreCreated = !!options?.surface;
   const onePhase = !surfacePreCreated && deps.backend.getMuxBackend() === "rex";
   let surface: string | undefined = options?.surface;
-  if (!onePhase && !reservation) {
+  if (!onePhase && !reservation && !structured) {
     surface = surface ?? deps.backend.createSurface(params.name);
     if (!surfacePreCreated) {
       await deps.waitForShell();
@@ -222,9 +243,10 @@ export async function launchSubagent(
     `a worker spawned by a parent orchestrator session and running in your own pane. ` +
     `When this session ends, your final message is reported back to the parent automatically — ` +
     `you do not need to send results anywhere.`;
-  const fullTask = inheritsConversationContext
+  const structuredGuidance = structured ? `\n\nYour final assistant response must be exactly one JSON value matching this JSON schema; do not use Markdown fences or extra text:\n${structured.schema}` : "";
+  const fullTask = (inheritsConversationContext
     ? params.task
-    : `${roleBlock}\n\n${subagentIdentity}\n\n${modeHint}\n\n${params.task}\n\n${summaryInstruction}`;
+    : `${roleBlock}\n\n${subagentIdentity}\n\n${modeHint}\n\n${params.task}\n\n${summaryInstruction}`) + structuredGuidance;
   // ── Claude Code CLI path ──
   if (agentDefs?.cli === "claude") {
     const sentinelFile = `/tmp/pi-claude-${id}-done`;
@@ -343,17 +365,41 @@ export async function launchSubagent(
     cwd: effectiveCwd ?? null,
     agentDir: resolvedAgentDir,
   };
+  if (structured) {
+    mkdirSync(sessionDir, { recursive: true });
+    loadout.structuredOutput = persistStructuredContract(subagentSessionFile, structured);
+  }
   let delegationGrant: string | undefined;
   if (reservation) {
     mkdirSync(sessionDir, { recursive: true });
     delegationGrant = await bindDelegation(reservation, loadout);
-    if (!onePhase) {
+    if (!onePhase && !structured) {
       phase = "backend-uncertain";
       surface = deps.backend.createSurface(params.name);
       await deps.waitForShell();
     }
+  } else if (structured) {
+    writeRequiredSubagentLoadout(subagentSessionFile, loadout);
   } else {
     writeSubagentLoadout(subagentSessionFile, loadout);
+  }
+  const createTaskArg = (): string => {
+    if (launchBehavior.taskDelivery === "direct") return fullTask;
+    const timestamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+    const safeName = params.name.toLowerCase().replace(/[^a-z0-9\s-]/g, "").replace(/\s+/g, "-").replace(/-+/g, "-").replace(/^-|-$/g, "");
+    const artifactPath = join(artifactDir, "context", `${safeName || "subagent"}-${timestamp}${structured ? `-${randomBytes(16).toString("hex")}` : ""}.md`);
+    if (structured) writePrivateGuidance(artifactPath, fullTask);
+    else { mkdirSync(dirname(artifactPath), { recursive: true }); writeFileSync(artifactPath, fullTask, "utf8"); }
+    return `@${artifactPath}`;
+  };
+  const structuredTaskArg = structured ? createTaskArg() : undefined;
+  if (structured) {
+    deps.registerStructured!(subagentSessionFile, loadout.structuredOutput!);
+    if (!onePhase) {
+      phase = "backend-uncertain";
+      surface = surface ?? deps.backend.createSurface(params.name);
+      if (!surfacePreCreated) await deps.waitForShell();
+    }
   }
 
   // Apply model, identity, and the default-deny tool/extension restriction via
@@ -384,23 +430,7 @@ export async function launchSubagent(
   // Only full-context fork mode gets a direct task argument because it already
   // inherits the parent conversation. Blank-session modes use artifact-backed
   // handoff so the wrapper instructions arrive as the initial user message.
-  let taskArg: string;
-  if (launchBehavior.taskDelivery === "direct") {
-    taskArg = fullTask;
-  } else {
-    const timestamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-    const safeName = params.name
-      .toLowerCase()
-      .replace(/[^a-z0-9\s-]/g, "") // strip everything except alphanumeric, spaces, hyphens
-      .replace(/\s+/g, "-") // spaces to hyphens
-      .replace(/-+/g, "-") // collapse multiple hyphens
-      .replace(/^-|-$/g, ""); // trim leading/trailing hyphens
-    const artifactName = `context/${safeName || "subagent"}-${timestamp}.md`;
-    const artifactPath = join(artifactDir, artifactName);
-    mkdirSync(dirname(artifactPath), { recursive: true });
-    writeFileSync(artifactPath, fullTask, "utf8");
-    taskArg = `@${artifactPath}`;
-  }
+  const taskArg = structuredTaskArg ?? createTaskArg();
 
   for (const promptArg of buildPiPromptArgs({
     effectiveSkills,
@@ -455,6 +485,7 @@ export async function launchSubagent(
     activityFile,
     delegationReservation: reservation,
     entryCountBefore,
+    ...(loadout.structuredOutput ? { structuredOutput: loadout.structuredOutput } : {}),
     interactive: effectiveInteractive,
     onePhase,
     statusState: createStatusState({

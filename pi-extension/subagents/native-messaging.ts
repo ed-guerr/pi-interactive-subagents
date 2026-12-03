@@ -6,8 +6,8 @@ const LIMIT = 128;
 const MAX_MESSAGE = 16 * 1024;
 const MAX_RECORD = 40 * 1024;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
-type Identity = { version: 1 | 2 | 3; sessionFile: string; attempt: string; incarnation: string };
-type Envelope = Identity & { id: string; message?: string; kind?: "reply" | "abort-request"; questionId?: string; turn?: string };
+type Identity = { version: 1 | 2 | 3 | 4; sessionFile: string; attempt: string; incarnation: string };
+type Envelope = Identity & { id: string; message?: string; kind?: "reply" | "abort-request" | "checkpoint-request"; questionId?: string; turn?: string; rootSession?: string; reservationAttempt?: string };
 export class NativeAbortIdleError extends Error {}
 type Question = Identity & { version: 2; questionId: string; name: string; agent: string; question: string; state: "pending" | "answered"; answerId?: string };
 export class NativeQuestionPendingError extends Error {}
@@ -72,7 +72,7 @@ function publish(path: string, value: unknown, replace = false) {
   } catch (e) { try { unlinkSync(temp); } catch {} throw e; }
 }
 function validIdentity(value: any, expected: { sessionFile: string; attempt: string }): value is Identity {
-  return value && (value.version === 1 || value.version === 2 || value.version === 3) && value.sessionFile === expected.sessionFile && value.attempt === expected.attempt && typeof value.incarnation === "string" && UUID.test(value.incarnation);
+  return value && (value.version === 1 || value.version === 2 || value.version === 3 || value.version === 4) && value.sessionFile === expected.sessionFile && value.attempt === expected.attempt && typeof value.incarnation === "string" && UUID.test(value.incarnation);
 }
 const controlKeys = ["version", "sessionFile", "attempt", "incarnation", "id", "kind", "turn"];
 const safeCodes = ["EACCES", "EPERM", "ENOENT", "EIO", "EROFS", "EMFILE", "ENFILE", "ELOOP"];
@@ -87,13 +87,24 @@ function controlRole(value: any, expected: Identity, role: "envelope" | "intent"
   if (role === "receipt") return value.status === "abort-invoked" ? value.reason === undefined && value.code === undefined : value.status === "failed" && ["idle-or-stale", "sdk-error", "receiver-validation"].includes(value.reason) && (value.code === undefined || (value.reason === "receiver-validation" && safeCodes.includes(value.code)));
   return true;
 }
+const checkpointKeys = ["version", "sessionFile", "attempt", "incarnation", "id", "kind", "rootSession", "reservationAttempt"];
+function checkpointRole(value: any, expected: Identity, role: "envelope" | "intent" | "claim" | "receipt" | "report" | "conflict"): boolean {
+  if (!validIdentity(value, expected) || value.version !== 4 || value.incarnation !== expected.incarnation || typeof value.id !== "string" || !UUID.test(value.id) || value.kind !== "checkpoint-request" || typeof value.rootSession !== "string" || !isAbsolute(value.rootSession) || resolve(value.rootSession) !== value.rootSession || typeof value.reservationAttempt !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/.test(value.reservationAttempt)) return false;
+  const extra = role === "envelope" ? [] : role === "receipt" ? ["status", "reason"] : role === "report" ? ["text"] : role === "conflict" ? ["status"] : ["state"];
+  if (!Object.keys(value).every(k => [...checkpointKeys, ...extra].includes(k))) return false;
+  if (role === "intent" || role === "claim") return value.state === "dispatching";
+  if (role === "receipt") return value.status === "runtime-observed" ? value.reason === undefined : value.status === "failed" && ["question-pending", "sdk-error"].includes(value.reason);
+  if (role === "report") return typeof value.text === "string" && !!value.text.trim() && Buffer.byteLength(value.text) <= MAX_MESSAGE;
+  if (role === "conflict") return value.status === "conflict";
+  return true;
+}
 function validEnvelope(value: any, expected: Identity): value is Envelope {
-  return value?.version === 3 ? controlRole(value, expected, "envelope") : validIdentity(value, expected) && value.incarnation === expected.incarnation && typeof value.id === "string" && UUID.test(value.id) && value.turn === undefined && typeof value.message === "string" && Buffer.byteLength(value.message) <= MAX_MESSAGE && value.message.length > 0 && (value.version === 1 ? value.kind === undefined && value.questionId === undefined : value.kind === "reply" && typeof value.questionId === "string" && UUID.test(value.questionId));
+  return value?.version === 4 ? checkpointRole(value, expected, "envelope") : value?.version === 3 ? controlRole(value, expected, "envelope") : validIdentity(value, expected) && value.incarnation === expected.incarnation && typeof value.id === "string" && UUID.test(value.id) && value.turn === undefined && typeof value.message === "string" && Buffer.byteLength(value.message) <= MAX_MESSAGE && value.message.length > 0 && (value.version === 1 ? value.kind === undefined && value.questionId === undefined : value.kind === "reply" && typeof value.questionId === "string" && UUID.test(value.questionId));
 }
 function rootPath(sessionFile: string) { return `${sessionFile}.native-messaging`; }
-function payload(e: Envelope) { return `[native-message ${e.id}]\n${e.message}`; }
-function same(a: Envelope, b: any) { return (a.version === 3 ? controlCore(b, a) : validEnvelope(b, a)) && a.version === b.version && a.kind === b.kind && a.questionId === b.questionId && a.turn === b.turn && a.id === b.id && a.message === b.message; }
-function roleOK(envelope: Envelope, record: any, role: "intent" | "claim" | "receipt") { return envelope.version !== 3 || controlRole(record, envelope, role); }
+function payload(e: Envelope) { return e.kind === "checkpoint-request" ? `[native-checkpoint ${e.id}]\nPlease provide a concise checkpoint as your final assistant response, including completed and remaining work, uncertainty and safe references; avoid secrets. Begin the response exactly with [checkpoint-report ${e.id} ${e.incarnation}] followed by a newline and the report. This is a request, not an abort.` : `[native-message ${e.id}]\n${e.message}`; }
+function same(a: Envelope, b: any) { return (a.version === 4 ? checkpointRole(b, a, "envelope") || checkpointRole(b, a, "intent") || checkpointRole(b, a, "claim") || checkpointRole(b, a, "receipt") || checkpointRole(b, a, "report") || checkpointRole(b, a, "conflict") : a.version === 3 ? controlCore(b, a) : validEnvelope(b, a)) && a.version === b.version && a.kind === b.kind && a.questionId === b.questionId && a.turn === b.turn && a.id === b.id && a.message === b.message && a.rootSession === b.rootSession && a.reservationAttempt === b.reservationAttempt; }
+function roleOK(envelope: Envelope, record: any, role: "intent" | "claim" | "receipt") { return envelope.version === 4 ? checkpointRole(record, envelope, role) : envelope.version !== 3 || controlRole(record, envelope, role); }
 function questionPath(store: string, id: string) { return join(store, `question-${id}.json`); }
 function readQuestion(store: string, expected: Identity, id: string): Question {
   if (!UUID.test(id)) throw new Error("Invalid question ID");
@@ -124,11 +135,12 @@ export function startNativeReceiver(options: { sessionFile: string; attempt: str
   const current: Identity = { version: 1, ...target, incarnation: randomUUID() };
   const store = join(root, current.incarnation);
   mkdirSync(store, { mode: 0o700 }); directory(store); syncDir(root);
-  const capabilities = ["correlated-questions-v2", ...(options.abortRequest ? ["abort-request-v1"] : [])];
+  const capabilities = ["correlated-questions-v2", "checkpoint-request-v1", ...(options.abortRequest ? ["abort-request-v1"] : [])];
   let turn: string | undefined;
   const publishManifest = () => publish(join(root, "current.json"), { ...current, capabilities, ...(turn ? { abortTurn: turn } : {}) }, true);
   publishManifest();
   const pending = new Map<string, { envelope: Envelope; path: string }>();
+  const checkpoints = new Map<string, { envelope: Envelope; path: string }>();
   let stopped = false, scanning = false;
   async function scan() {
     if (stopped || scanning) return;
@@ -224,9 +236,17 @@ export function startNativeReceiver(options: { sessionFile: string; attempt: str
           continue;
         }
         pending.set(envelope.id, { envelope, path });
-        try { options.send(payload(envelope), envelope.kind); }
+        if (envelope.kind === "checkpoint-request") checkpoints.set(envelope.id, { envelope, path });
+        try {
+          if (envelope.kind === "checkpoint-request") {
+            const latest = readRecord(join(root, "current.json"));
+            if (!validIdentity(latest, current) || latest.version !== 1 || latest.incarnation !== current.incarnation || !Array.isArray(latest.capabilities) || !latest.capabilities.every((capability: unknown) => typeof capability === "string") || !latest.capabilities.includes("checkpoint-request-v1")) throw new Error("Native checkpoint receiver superseded or malformed");
+          }
+          options.send(payload(envelope), envelope.kind === "reply" ? "reply" : undefined);
+        }
         catch (e) {
           pending.delete(envelope.id);
+          checkpoints.delete(envelope.id);
           publish(join(path, "receipt.json"), { ...envelope, status: "failed", reason: e instanceof NativeQuestionPendingError ? "question-pending" : "sdk-error" });
           options.onError(new Error("Native SDK invocation failed", { cause: e }));
         }
@@ -234,6 +254,31 @@ export function startNativeReceiver(options: { sessionFile: string; attempt: str
     } finally { scanning = false; }
   }
   async function observe(message: any) {
+    if (!stopped && message?.role === "assistant" && message.stopReason === "stop" && Array.isArray(message.content) && message.content.length === 1 && message.content[0]?.type === "text" && typeof message.content[0].text === "string") {
+      const text: string = message.content[0].text;
+      for (const { envelope, path } of checkpoints.values()) {
+        const prefix = `[checkpoint-report ${envelope.id} ${envelope.incarnation}]\n`;
+        if (!text.startsWith(prefix)) continue;
+        const body = text.slice(prefix.length);
+        if (!body.trim() || Buffer.byteLength(body) > MAX_MESSAGE || body.includes("[checkpoint-report ")) throw new Error("Invalid checkpoint report");
+        directory(root); directory(store); directory(path);
+        const manifest = readRecord(join(root, "current.json"));
+        if (!validIdentity(manifest, current) || manifest.incarnation !== current.incarnation) throw new Error("Native receiver incarnation superseded");
+        const report = { ...envelope, text: body };
+        try { publish(join(path, "report.json"), report); }
+        catch (e: any) {
+          if (e.code !== "EEXIST") throw e;
+          const old = readRecord(join(path, "report.json"));
+          if (!same(envelope, old) || !checkpointRole(old, envelope, "report")) throw new Error("Malformed checkpoint report");
+          if (old.text !== body) {
+            const conflict = { ...envelope, status: "conflict" };
+            try { publish(join(path, "report-conflict.json"), conflict); }
+            catch (error: any) { if (error.code !== "EEXIST") throw error; const prior = readRecord(join(path, "report-conflict.json")); if (!same(envelope, prior) || !checkpointRole(prior, envelope, "conflict")) throw new Error("Malformed checkpoint report conflict"); }
+          }
+        }
+      }
+      return;
+    }
     if (stopped || message?.role !== "user" || !Array.isArray(message.content) || message.content.length !== 1 || message.content[0]?.type !== "text" || typeof message.content[0].text !== "string") return;
     for (const [id, item] of pending) {
       if (message.content[0].text !== payload(item.envelope)) continue;
@@ -276,7 +321,7 @@ export function startNativeReceiver(options: { sessionFile: string; attempt: str
     if (!validIdentity(manifest, current) || manifest.version !== 1 || manifest.incarnation !== current.incarnation) throw new Error("Native receiver incarnation superseded");
     turn = active ? randomUUID() : undefined;
     publishManifest();
-  }, stop() { stopped = true; turn = undefined; clearInterval(timer); pending.clear(); } };
+  }, stop() { stopped = true; turn = undefined; clearInterval(timer); pending.clear(); checkpoints.clear(); } };
 }
 
 // Legacy signals may have older permissions, but must still be bounded regular
@@ -327,6 +372,81 @@ export function claimQuestionNotification(sessionFile: string, attempt: string, 
 export async function sendNativeMessage(options: { sessionFile: string; attempt: string; message: string; questionId?: string; signal?: AbortSignal; timeoutMs?: number }) {
   return sendNative(options);
 }
+export type NativeCheckpoint = { sessionFile: string; attempt: string; incarnation: string; id: string; rootSession: string; reservationAttempt: string };
+
+/** Preflight does not reserve delivery; caller must revalidate after fencing. */
+export function preflightNativeCheckpoint(sessionFile: string, attempt: string): { incarnation: string } {
+  const target = identity(sessionFile, attempt), root = rootPath(target.sessionFile);
+  directory(root);
+  const manifest = readRecord(join(root, "current.json"));
+  if (!validIdentity(manifest, target) || manifest.version !== 1 || !Array.isArray(manifest.capabilities) || !manifest.capabilities.every((v: unknown) => typeof v === "string") || !manifest.capabilities.includes("checkpoint-request-v1")) throw new Error("Native receiver does not support checkpoint requests or identity mismatch");
+  const store = join(root, manifest.incarnation); directory(store);
+  if (currentQuestion(store, manifest)?.state === "pending") throw new Error("Native checkpoint blocked by pending question");
+  return { incarnation: manifest.incarnation };
+}
+function checkpointEnvelope(binding: NativeCheckpoint): Envelope {
+  const e: Envelope = { version: 4, sessionFile: binding.sessionFile, attempt: binding.attempt, incarnation: binding.incarnation, id: binding.id, kind: "checkpoint-request", rootSession: binding.rootSession, reservationAttempt: binding.reservationAttempt };
+  if (!checkpointRole(e, e, "envelope")) throw new Error("Invalid native checkpoint binding");
+  return e;
+}
+/** Return durable evidence only; missing receipt/report is not negative proof. */
+export function readNativeCheckpoint(binding: NativeCheckpoint): { request: "published" | "unavailable"; receipt: "runtime-observed" | "failed" | "unavailable"; report: string | null; reportConflict: "unknown" | "confirmed" } {
+  const e = checkpointEnvelope(binding); identity(e.sessionFile, e.attempt);
+  const root = rootPath(e.sessionFile), store = join(root, e.incarnation); directory(root); directory(store);
+  let found: string | undefined;
+  for (let i = 0; i < LIMIT; i++) {
+    const path = join(store, String(i)); if (!present(path)) continue; directory(path);
+    if (!present(join(path, "envelope.json"))) continue;
+    const other = readRecord(join(path, "envelope.json"));
+    if (other.id !== e.id) continue;
+    if (found || !same(e, other) || !checkpointRole(other, e, "envelope")) throw new Error("Conflicting checkpoint request evidence");
+    found = path;
+  }
+  if (!found) return { request: "unavailable", receipt: "unavailable", report: null, reportConflict: "unknown" };
+  let receipt: "runtime-observed" | "failed" | "unavailable" = "unavailable", report: string | null = null;
+  if (present(join(found, "receipt.json"))) {
+    const r = readRecord(join(found, "receipt.json"));
+    const claim = readRecord(join(found, "claim.json")), intent = readRecord(join(store, `id-${e.id}.json`));
+    if (!same(e, r) || !checkpointRole(r, e, "receipt") || !same(e, claim) || !checkpointRole(claim, e, "claim") || !same(e, intent) || !checkpointRole(intent, e, "intent")) throw new Error("Malformed checkpoint receipt evidence");
+    receipt = r.status;
+  }
+  if (present(join(found, "report.json"))) {
+    const r = readRecord(join(found, "report.json"));
+    const claim = readRecord(join(found, "claim.json")), intent = readRecord(join(store, `id-${e.id}.json`));
+    if (!same(e, r) || !checkpointRole(r, e, "report") || !same(e, claim) || !checkpointRole(claim, e, "claim") || !same(e, intent) || !checkpointRole(intent, e, "intent")) throw new Error("Malformed checkpoint report evidence");
+    report = r.text;
+  }
+  // Missing conflict evidence cannot establish absence: its publication may
+  // have failed before a restart, while the first report remains durable.
+  let reportConflict: "unknown" | "confirmed" = "unknown";
+  if (present(join(found, "report-conflict.json"))) {
+    const conflict = readRecord(join(found, "report-conflict.json"));
+    if (report === null || !same(e, conflict) || !checkpointRole(conflict, e, "conflict")) throw new Error("Malformed checkpoint report conflict");
+    reportConflict = "confirmed";
+  }
+  return { request: "published", receipt, report, reportConflict };
+}
+export async function sendNativeCheckpoint(binding: NativeCheckpoint, signal?: AbortSignal, timeoutMs = 2000) {
+  const e = checkpointEnvelope(binding);
+  if (signal?.aborted) throw new Error("Checkpoint cancelled before publication; fence retained");
+  if (preflightNativeCheckpoint(e.sessionFile, e.attempt).incarnation !== e.incarnation) throw new Error("Checkpoint receiver incarnation changed; fence retained");
+  const root = rootPath(e.sessionFile), store = join(root, e.incarnation);
+  let path: string | undefined;
+  for (let i = 0; i < LIMIT; i++) { const candidate = join(store, String(i)); try { mkdirSync(candidate, { mode: 0o700 }); path = candidate; break; } catch (error: any) { if (error.code !== "EEXIST") throw error; } }
+  if (!path) throw new Error("Native checkpoint capacity exhausted; fence retained");
+  try { directory(path); syncDir(store); publish(join(path, "envelope.json"), e); }
+  catch (cause) { throw new Error(`Checkpoint ${e.id} publication uncertain; fence retained`, { cause }); }
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (signal?.aborted) throw new Error(`Checkpoint ${e.id} cancelled; delivery uncertain and fence retained`);
+    const evidence = readNativeCheckpoint(binding);
+    if (evidence.receipt === "runtime-observed") return evidence;
+    if (evidence.receipt === "failed") throw new Error(`Checkpoint ${e.id} receiver refused dispatch; fence retained`);
+    if (Date.now() >= deadline) throw new Error(`Checkpoint ${e.id} receipt timed out; delivery uncertain and fence retained`);
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+}
+
 export async function sendNativeAbortRequest(options: { sessionFile: string; attempt: string; signal?: AbortSignal; timeoutMs?: number }) {
   return sendNative({ ...options, abortRequest: true });
 }

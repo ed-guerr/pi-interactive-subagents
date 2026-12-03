@@ -542,6 +542,97 @@ describe("structured output validator foundation", () => {
 });
 
 describe("delegation tree limits", () => {
+  it("linearizes concurrent spawn and resume with the fence in both orders", async () => {
+    const { openDelegationTree, reserveDelegation, bindDelegation, finishDelegation, reserveResume, fenceDelegationTree, checkpointTreeSnapshot } = await import("../pi-extension/subagents/delegation-limits.ts");
+    for (const operation of ["spawn", "resume"]) for (const winner of ["admission", "fence"]) {
+      const dir = realpathSync(mkdtempSync(join(tmpdir(), "tree-linear-")));
+      try {
+        mkdirSync(join(dir, ".pi")); writeFileSync(join(dir, ".pi/subagent-limits.json"), JSON.stringify({ version: 1, maxActive: 4, maxDepth: 1, maxTotalLaunches: 8 }));
+        const parent = join(dir, "parent"), child = join(dir, "child"), target = join(dir, "target");
+        for (const p of [parent, child, target]) writeFileSync(p, "");
+        const tree = (await openDelegationTree({ cwd: dir, sessionFile: parent }))!;
+        if (operation === "resume") { const prior = await reserveDelegation(tree, { childSession: child, attempt: "prior", depth: 1 }); await bindDelegation(prior, { toolAllowlist: "read" }); await finishDelegation(prior); }
+        await reserveDelegation(tree, { childSession: target, attempt: "target", depth: 1 });
+        const fence = { requestId: "39d260f8-701f-40f5-ae73-9f855e706295", ownerSession: parent, ownerAttempt: null, targetSession: target, reservationAttempt: "target", runtimeAttempt: "runtime", incarnation: "b5b493a1-05de-44ff-b103-a8dd9e7e1b53" };
+        const admit = () => operation === "spawn" ? reserveDelegation(tree, { childSession: child, attempt: "next", depth: 1 }) : reserveResume(tree, child, "next");
+        let admission: Promise<any>;
+        if (winner === "admission") {
+          admission = admit();
+          const fencing = fenceDelegationTree(tree, fence, () => true);
+          await Promise.all([admission, fencing]);
+          assert.equal((await checkpointTreeSnapshot(tree, fence.requestId)).activeManagedAttempts, 2);
+        } else {
+          let begin!: () => void; const started = new Promise<void>(resolve => { begin = resolve; });
+          const fencing = fenceDelegationTree(tree, fence, () => { admission = admit(); begin(); return true; });
+          await started; await fencing;
+          await assert.rejects(admission!, /fenced/);
+          assert.equal((await checkpointTreeSnapshot(tree, fence.requestId)).activeManagedAttempts, 1);
+        }
+      } finally { rmSync(dir, { recursive: true, force: true }); }
+    }
+  });
+  it("persists a tree fence and counts previously admitted managed attempts", async () => {
+    const { openDelegationTree, reserveDelegation, bindDelegation, finishDelegation, reserveResume, fenceDelegationTree, checkpointTreeSnapshot } = await import("../pi-extension/subagents/delegation-limits.ts");
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "tree-checkpoint-")));
+    try {
+      mkdirSync(join(root, ".pi"));
+      writeFileSync(join(root, ".pi/subagent-limits.json"), JSON.stringify({ version: 1, maxActive: 3, maxDepth: 1, maxTotalLaunches: 6 }));
+      const parent = join(root, "parent"), child = join(root, "child"), priorChild = join(root, "prior");
+      writeFileSync(parent, ""); writeFileSync(child, ""); writeFileSync(priorChild, "");
+      const tree = (await openDelegationTree({ cwd: root, sessionFile: parent }))!;
+      const prior = await reserveDelegation(tree, { childSession: priorChild, attempt: "prior", depth: 1 });
+      await bindDelegation(prior, { toolAllowlist: "read" }); await finishDelegation(prior);
+      const beforeFenceResume = await reserveResume(tree, priorChild, "resume-before-fence");
+      const active = await reserveDelegation(tree, { childSession: child, attempt: "active", depth: 1 });
+      const fence = { requestId: "39d260f8-701f-40f5-ae73-9f855e706295", ownerSession: parent, ownerAttempt: null, targetSession: child, reservationAttempt: "active", runtimeAttempt: "runtime", incarnation: "b5b493a1-05de-44ff-b103-a8dd9e7e1b53" };
+      const stateBeforeFence = readFileSync(join(tree.directory, "state.json"));
+      const heldLock = join(tree.directory, "lock"); mkdirSync(heldLock, { mode: 0o700 });
+      try { await assert.rejects(fenceDelegationTree(tree, fence, () => true), /lock busy or abandoned/); }
+      finally { rmSync(heldLock, { recursive: true }); }
+      assert.deepEqual(readFileSync(join(tree.directory, "state.json")), stateBeforeFence);
+      await assert.rejects(fenceDelegationTree(tree, fence, () => false), /ownership changed/);
+      assert.deepEqual(readFileSync(join(tree.directory, "state.json")), stateBeforeFence);
+      const originalRename = fs.renameSync, stateFile = join(tree.directory, "state.json");
+      try {
+        fs.renameSync = ((from: any, to: any) => { if (String(to) === stateFile) throw new Error("injected before atomic replacement"); return originalRename(from, to); }) as typeof fs.renameSync;
+        syncBuiltinESMExports();
+        await assert.rejects(fenceDelegationTree(tree, fence, () => true), /injected before atomic replacement/);
+      } finally { fs.renameSync = originalRename; syncBuiltinESMExports(); }
+      assert.deepEqual(readFileSync(stateFile), stateBeforeFence);
+      const originalFsync = fs.fsyncSync;
+      try {
+        fs.fsyncSync = ((fd: number) => { if (fstatSync(fd).isDirectory()) throw new Error("injected after atomic replacement"); return originalFsync(fd); }) as typeof fs.fsyncSync;
+        syncBuiltinESMExports();
+        await assert.rejects(fenceDelegationTree(tree, fence, () => true), /injected after atomic replacement/);
+      } finally { fs.fsyncSync = originalFsync; syncBuiltinESMExports(); }
+      assert.equal(JSON.parse(readFileSync(stateFile, "utf8")).version, 2);
+      await assert.rejects(fenceDelegationTree(tree, fence, () => true), /already checkpoint fenced/);
+      await assert.rejects(checkpointTreeSnapshot(tree, "wrong"), /not found/);
+      assert.deepEqual(await checkpointTreeSnapshot(tree, fence.requestId), { fence, activeManagedAttempts: 2, drained: false });
+      await assert.rejects(reserveDelegation(tree, { childSession: join(root, "new"), attempt: "new", depth: 1 }), /fenced/);
+      await assert.rejects(reserveResume(tree, priorChild, "resume"), /fenced/);
+      await finishDelegation(active);
+      assert.equal((await checkpointTreeSnapshot(tree, fence.requestId)).drained, false);
+      await finishDelegation(beforeFenceResume.reservation);
+      assert.equal((await checkpointTreeSnapshot(tree, fence.requestId)).drained, true);
+      await assert.rejects(reserveResume(tree, priorChild, "resume"), /fenced/);
+      const statePath = join(tree.directory, "state.json"), saved = readFileSync(statePath, "utf8"), good = JSON.parse(saved);
+      for (const invalid of [
+        { ...good, policy: null },
+        { ...good, fence: { ...good.fence, reservationAttempt: "missing" } },
+        { ...good, fence: { ...good.fence, ownerAttempt: "wrong" } },
+        { ...good, fence: { ...good.fence, ownerSession: child } },
+        { ...good, fence: { ...good.fence, targetSession: priorChild } },
+        { ...good, fence: { ...good.fence, runtimeAttempt: "" } },
+        { ...good, fence: { ...good.fence, requestId: { toString: () => fence.requestId } } },
+      ]) {
+        writeFileSync(statePath, JSON.stringify(invalid));
+        await assert.rejects(checkpointTreeSnapshot(tree, fence.requestId), /invalid checkpoint fence|unconfigured tree/i);
+      }
+      writeFileSync(statePath, saved);
+      assert.equal((await checkpointTreeSnapshot(tree, fence.requestId)).drained, true);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
   it("guards the authenticated resume snapshot before reservation writes", async () => {
     const { openDelegationTree, reserveDelegation, bindDelegation, finishDelegation, reserveResume } = await import("../pi-extension/subagents/delegation-limits.ts");
     const root = mkdtempSync(join(tmpdir(), "tree-resume-guard-"));
@@ -9188,6 +9279,308 @@ describe("native messaging production protocol", () => {
 
 
 describe("native messaging registered routing", () => {
+  it("does not assert conflict absence after report-conflict persistence fails and receiver restarts", async () => {
+    const { openDelegationTree, reserveDelegation, fenceDelegationTree } = await import("../pi-extension/subagents/delegation-limits.ts");
+    const { startNativeReceiver, preflightNativeCheckpoint, sendNativeCheckpoint, readNativeCheckpoint } = await import("../pi-extension/subagents/native-messaging.ts");
+    const dir = realpathSync(createTestDir()), rootSession = join(dir, "root"), sessionFile = join(dir, "child");
+    mkdirSync(join(dir, ".pi")); writeFileSync(join(dir, ".pi/subagent-limits.json"), JSON.stringify({ version: 1, maxActive: 2, maxDepth: 1, maxTotalLaunches: 4 })); writeFileSync(rootSession, ""); writeFileSync(sessionFile, "");
+    const tree = (await openDelegationTree({ cwd: dir, sessionFile: rootSession }))!;
+    await reserveDelegation(tree, { childSession: sessionFile, attempt: "reservation", depth: 1 });
+    let notify!: () => void; const sent = new Promise<void>(resolve => { notify = resolve; });
+    const receiver = startNativeReceiver({ sessionFile, attempt: "runtime", send() { notify(); }, onError(error: Error) { throw error; }, intervalMs: 5 });
+    const savedGrant = process.env.PI_SUBAGENT_TREE_GRANT, originalLink = fs.linkSync; delete process.env.PI_SUBAGENT_TREE_GRANT;
+    const parent = createMockExtensionApi(), controller = new AbortController(); let replacement: ReturnType<typeof startNativeReceiver> | undefined;
+    try {
+      const incarnation = preflightNativeCheckpoint(sessionFile, "runtime").incarnation, id = "6eed3a64-611c-4c65-a5fd-16bb09f9b11e";
+      const binding = { sessionFile, rootSession, attempt: "runtime", reservationAttempt: "reservation", incarnation, id };
+      await fenceDelegationTree(tree, { requestId: id, ownerSession: rootSession, ownerAttempt: null, targetSession: sessionFile, reservationAttempt: "reservation", runtimeAttempt: "runtime", incarnation }, () => true);
+      const pending = sendNativeCheckpoint(binding, controller.signal).then(() => null, (e: Error) => e); await sent;
+      const message = (body: string) => ({ role: "assistant", stopReason: "stop", content: [{ type: "text", text: `[checkpoint-report ${id} ${incarnation}]\n${body}` }] });
+      await receiver.observe(message("first"));
+      try {
+        fs.linkSync = ((from: any, to: any) => { if (String(to).endsWith("/report-conflict.json")) throw new Error("injected conflict failure"); return originalLink(from, to); }) as typeof fs.linkSync; syncBuiltinESMExports();
+        await assert.rejects(receiver.observe(message("second")), /injected conflict failure/);
+      } finally { fs.linkSync = originalLink; syncBuiltinESMExports(); }
+      subagentsModule.default(parent.api); const stop = parent.registeredTools.find((t: any) => t.name === "subagent_stop"), ctx = { sessionManager: { getSessionId: () => "root", getSessionFile: () => rootSession } };
+      const status = () => stop.execute("id", { action: "checkpoint-status", requestId: id }, undefined, undefined, ctx);
+      assert.equal(readNativeCheckpoint(binding).report, "first"); const before = await status(); assert.equal(before.details.reportConflict, "unknown"); assert.match(before.content[0].text, /report conflict=unknown/);
+      receiver.stop(); controller.abort(); await pending;
+      replacement = startNativeReceiver({ sessionFile, attempt: "runtime", send() { throw new Error("unexpected replay"); }, onError(error: Error) { throw error; }, intervalMs: 5 });
+      await replacement.scan(); const after = await status();
+      assert.equal(after.details.report, "first"); assert.equal(after.details.reportConflict, "unknown"); assert.match(after.content[0].text, /report conflict=unknown/); assert.equal(readNativeCheckpoint(binding).reportConflict, "unknown");
+    } finally { fs.linkSync = originalLink; syncBuiltinESMExports(); controller.abort(); receiver.stop(); replacement?.stop(); restoreEnvVar("PI_SUBAGENT_TREE_GRANT", savedGrant); rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("keeps the question pending when it appears after checkpoint preflight and before dispatch", async () => {
+    const { openDelegationTree, reserveDelegation } = await import("../pi-extension/subagents/delegation-limits.ts");
+    const dir = realpathSync(createTestDir()), parentFile = join(dir, "parent"), sessionFile = join(dir, "child");
+    mkdirSync(join(dir, ".pi")); writeFileSync(join(dir, ".pi/subagent-limits.json"), JSON.stringify({ version: 1, maxActive: 2, maxDepth: 1, maxTotalLaunches: 4 }));
+    writeFileSync(parentFile, ""); writeFileSync(sessionFile, "");
+    const tree = (await openDelegationTree({ cwd: dir, sessionFile: parentFile }))!;
+    const reservation = await reserveDelegation(tree, { childSession: sessionFile, attempt: "reservation", depth: 1 });
+    const savedSession = process.env.PI_SUBAGENT_SESSION, savedId = process.env.PI_SUBAGENT_ID, savedGrant = process.env.PI_SUBAGENT_TREE_GRANT;
+    process.env.PI_SUBAGENT_SESSION = sessionFile; process.env.PI_SUBAGENT_ID = "runtime"; delete process.env.PI_SUBAGENT_TREE_GRANT;
+    const handlers = new Map<string, Function[]>(), tools: any[] = []; let dispatches = 0;
+    const emit = async (name: string, ...args: any[]) => { for (const fn of handlers.get(name) ?? []) await fn(...args); };
+    const childApi = { on(name: string, fn: Function) { handlers.set(name, [...(handlers.get(name) ?? []), fn]); }, registerTool(t: any) { tools.push(t); }, registerShortcut() {}, getAllTools() { return []; }, sendUserMessage() { dispatches++; } } as any;
+    const childCtx = { sessionManager: { getSessionFile: () => sessionFile }, ui: { setWidget() {} } }, map = (subagentsModule.__test__ as any).runningSubagents as Map<string, any>, parent = createMockExtensionApi(), originalLink = fs.linkSync;
+    try {
+      subagentDoneExtension(childApi); await emit("session_start", {}, childCtx);
+      map.set("runtime", { id: "runtime", parentSessionId: "parent-id", name: "worker", sessionFile, delegationReservation: reservation, abortController: new AbortController() });
+      subagentsModule.default(parent.api);
+      const ask = tools.find(t => t.name === "ask_question"), stop = parent.registeredTools.find((t: any) => t.name === "subagent_stop"), ctx = { sessionManager: { getSessionId: () => "parent-id", getSessionFile: () => parentFile } };
+      let question: Promise<any> | undefined;
+      fs.linkSync = ((from: any, to: any) => { const result = originalLink(from, to); if (String(to).endsWith("/envelope.json")) question = ask.execute("ask", { question: "Which?" }, undefined, undefined, childCtx); return result; }) as typeof fs.linkSync; syncBuiltinESMExports();
+      const outcome = await stop.execute("id", { action: "checkpoint-drain", scope: "tree", name: "worker" }, undefined, undefined, ctx).then(() => null, (e: Error) => e);
+      await question; assert.ok(outcome); assert.match(outcome.message, /fence retained|fenced/i); assert.equal(dispatches, 0);
+      const state = JSON.parse(readFileSync(join(tree.directory, "state.json"), "utf8")), status = await stop.execute("id", { action: "checkpoint-status", requestId: state.fence.requestId }, undefined, undefined, ctx);
+      assert.equal(state.version, 2); assert.equal(status.details.receipt, "failed"); assert.equal(status.details.drained, false);
+      const { preflightNativeCheckpoint } = await import("../pi-extension/subagents/native-messaging.ts");
+      assert.throws(() => preflightNativeCheckpoint(sessionFile, "runtime"), /pending question/);
+    } finally { fs.linkSync = originalLink; syncBuiltinESMExports(); map.delete("runtime"); await emit("session_shutdown", {}, childCtx); restoreEnvVar("PI_SUBAGENT_SESSION", savedSession); restoreEnvVar("PI_SUBAGENT_ID", savedId); restoreEnvVar("PI_SUBAGENT_TREE_GRANT", savedGrant); rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("refuses checkpoint dispatch when the receiver manifest becomes malformed after preflight", async () => {
+    const { startNativeReceiver, preflightNativeCheckpoint, sendNativeCheckpoint, readNativeCheckpoint } = await import("../pi-extension/subagents/native-messaging.ts");
+    const dir = realpathSync(createTestDir()), sessionFile = join(dir, "child"), rootSession = join(dir, "root");
+    writeFileSync(sessionFile, ""); writeFileSync(rootSession, "");
+    let calls = 0; const errors: Error[] = [];
+    const receiver = startNativeReceiver({ sessionFile, attempt: "runtime", send() { calls++; }, onError(error: Error) { errors.push(error); }, intervalMs: 5 });
+    const originalLink = fs.linkSync, currentPath = join(`${sessionFile}.native-messaging`, "current.json");
+    try {
+      const binding = { sessionFile, rootSession, attempt: "runtime", reservationAttempt: "reservation", incarnation: preflightNativeCheckpoint(sessionFile, "runtime").incarnation, id: "f79d85e1-5046-47ab-993e-984f9c828804" };
+      fs.linkSync = ((from: any, to: any) => {
+        const result = originalLink(from, to);
+        if (String(to).endsWith("/claim.json")) { const manifest = JSON.parse(readFileSync(currentPath, "utf8")); manifest.capabilities.push({ invalid: true }); writeFileSync(currentPath, JSON.stringify(manifest)); }
+        return result;
+      }) as typeof fs.linkSync; syncBuiltinESMExports();
+      await assert.rejects(sendNativeCheckpoint(binding, undefined, 500), /receiver refused dispatch/);
+      assert.equal(calls, 0); assert.equal(errors.length, 1);
+      assert.equal(readNativeCheckpoint(binding).receipt, "failed");
+    } finally { fs.linkSync = originalLink; syncBuiltinESMExports(); receiver.stop(); rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("retains uncertain delivery when checkpoint receipt publication fails and ignores a late event after shutdown", async () => {
+    const { startNativeReceiver, preflightNativeCheckpoint, sendNativeCheckpoint, readNativeCheckpoint } = await import("../pi-extension/subagents/native-messaging.ts");
+    const dir = realpathSync(createTestDir()), sessionFile = join(dir, "child"), rootSession = join(dir, "root");
+    writeFileSync(sessionFile, ""); writeFileSync(rootSession, "");
+    let text = "", wake!: () => void; const sent = new Promise<void>(resolve => { wake = resolve; });
+    const receiver = startNativeReceiver({ sessionFile, attempt: "runtime", send(value: string) { text = value; wake(); }, onError(error: Error) { throw error; }, intervalMs: 5 });
+    const controller = new AbortController(), originalLink = fs.linkSync;
+    try {
+      const binding = { sessionFile, rootSession, attempt: "runtime", reservationAttempt: "reservation", incarnation: preflightNativeCheckpoint(sessionFile, "runtime").incarnation, id: "417d6533-b8e6-48c2-b577-c44ba625f840" };
+      const outcome = sendNativeCheckpoint(binding, controller.signal).then(() => null, (error: Error) => error);
+      await sent;
+      try {
+        fs.linkSync = ((from: any, to: any) => { if (String(to).endsWith("/receipt.json")) throw new Error("injected receipt write failure"); return originalLink(from, to); }) as typeof fs.linkSync;
+        syncBuiltinESMExports();
+        await assert.rejects(receiver.observe({ role: "user", content: [{ type: "text", text }] }), /injected receipt/);
+      } finally { fs.linkSync = originalLink; syncBuiltinESMExports(); }
+      receiver.stop();
+      await receiver.observe({ role: "user", content: [{ type: "text", text }] });
+      controller.abort(); assert.match((await outcome)!.message, /uncertain|cancel/i);
+      assert.deepEqual(readNativeCheckpoint(binding), { request: "published", receipt: "unavailable", report: null, reportConflict: "unknown" });
+    } finally { fs.linkSync = originalLink; syncBuiltinESMExports(); receiver.stop(); rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("retains the public fence after cancellation, deadline, or receiver shutdown without replay", async () => {
+    const { openDelegationTree, reserveDelegation } = await import("../pi-extension/subagents/delegation-limits.ts");
+    const { startNativeReceiver } = await import("../pi-extension/subagents/native-messaging.ts");
+    for (const mode of ["cancel", "deadline", "shutdown", "ownership", "replacement"]) {
+      const dir = realpathSync(createTestDir()), parentFile = join(dir, "parent"), sessionFile = join(dir, "child");
+      mkdirSync(join(dir, ".pi")); writeFileSync(join(dir, ".pi/subagent-limits.json"), JSON.stringify({ version: 1, maxActive: 2, maxDepth: 1, maxTotalLaunches: 4 }));
+      writeFileSync(parentFile, ""); writeFileSync(sessionFile, "");
+      const tree = (await openDelegationTree({ cwd: dir, sessionFile: parentFile }))!;
+      const reservation = await reserveDelegation(tree, { childSession: sessionFile, attempt: "reservation", depth: 1 });
+      let notify!: () => void, calls = 0; const sent = new Promise<void>(resolve => { notify = resolve; });
+      const receiver = startNativeReceiver({ sessionFile, attempt: "runtime", send() { calls++; notify(); }, onError(error: Error) { throw error; }, intervalMs: 5 });
+      const savedGrant = process.env.PI_SUBAGENT_TREE_GRANT; delete process.env.PI_SUBAGENT_TREE_GRANT;
+      const map = (subagentsModule.__test__ as any).runningSubagents as Map<string, any>, parent = createMockExtensionApi(), controller = new AbortController();
+      try {
+        const child = { id: "runtime", parentSessionId: "parent-id", name: "worker", sessionFile, delegationReservation: reservation, abortController: new AbortController() };
+        if (mode === "ownership" || mode === "replacement") {
+          let checks = 0; Object.defineProperty(child, "trackingState", { get: () => { if (++checks >= 3) { if (mode === "ownership") return "retained-uncertain"; map.set("runtime", { ...child, trackingState: undefined }); } return undefined; } });
+        }
+        map.set("runtime", child);
+        subagentsModule.default(parent.api);
+        const tool = parent.registeredTools.find((t: any) => t.name === "subagent_stop"), ctx = { sessionManager: { getSessionId: () => "parent-id", getSessionFile: () => parentFile } };
+        const outcome = tool.execute("id", { name: "worker", action: "checkpoint-drain", scope: "tree" }, controller.signal, undefined, ctx).then(() => null, (error: Error) => error);
+        if (mode !== "ownership" && mode !== "replacement") await sent;
+        if (mode === "cancel") controller.abort();
+        if (mode === "shutdown") receiver.stop();
+        const error = await outcome; assert.ok(error); assert.match(error.message, /fence retained|fenced/i);
+        const state = JSON.parse(readFileSync(join(tree.directory, "state.json"), "utf8"));
+        assert.equal(state.version, 2); assert.match(error.message, new RegExp(state.fence.requestId));
+        const status = await tool.execute("id", { action: "checkpoint-status", requestId: state.fence.requestId }, undefined, undefined, ctx);
+        assert.equal(status.details.drained, false); assert.equal(status.details.receipt, "unavailable");
+        await assert.rejects(reserveDelegation(tree, { childSession: join(dir, "other"), attempt: "other", depth: 1 }), /fenced/);
+        assert.equal(calls, mode === "ownership" || mode === "replacement" ? 0 : 1);
+      } finally { map.delete("runtime"); receiver.stop(); restoreEnvVar("PI_SUBAGENT_TREE_GRANT", savedGrant); rmSync(dir, { recursive: true, force: true }); }
+    }
+  });
+  it("refuses public checkpoint while a correlated question is pending without fencing", async () => {
+    const { openDelegationTree, reserveDelegation } = await import("../pi-extension/subagents/delegation-limits.ts");
+    const { startNativeReceiver } = await import("../pi-extension/subagents/native-messaging.ts");
+    const dir = realpathSync(createTestDir()), parentFile = join(dir, "parent"), sessionFile = join(dir, "child");
+    mkdirSync(join(dir, ".pi")); writeFileSync(join(dir, ".pi/subagent-limits.json"), JSON.stringify({ version: 1, maxActive: 2, maxDepth: 1, maxTotalLaunches: 4 }));
+    writeFileSync(parentFile, ""); writeFileSync(sessionFile, "");
+    const tree = (await openDelegationTree({ cwd: dir, sessionFile: parentFile }))!;
+    const reservation = await reserveDelegation(tree, { childSession: sessionFile, attempt: "reservation", depth: 1 });
+    const receiver = startNativeReceiver({ sessionFile, attempt: "runtime", send() { throw new Error("unexpected dispatch"); }, onError(error: Error) { throw error; } });
+    const savedGrant = process.env.PI_SUBAGENT_TREE_GRANT; delete process.env.PI_SUBAGENT_TREE_GRANT;
+    const map = (subagentsModule.__test__ as any).runningSubagents as Map<string, any>, parent = createMockExtensionApi();
+    try {
+      receiver.askQuestion({ name: "worker", agent: "fixture", question: "Which?" });
+      map.set("runtime", { id: "runtime", parentSessionId: "parent-id", name: "worker", sessionFile, delegationReservation: reservation, abortController: new AbortController() });
+      subagentsModule.default(parent.api);
+      const tool = parent.registeredTools.find((t: any) => t.name === "subagent_stop");
+      await assert.rejects(tool.execute("id", { name: "worker", action: "checkpoint-drain", scope: "tree" }, undefined, undefined, { sessionManager: { getSessionId: () => "parent-id", getSessionFile: () => parentFile } }), /pending question/);
+      assert.equal(JSON.parse(readFileSync(join(tree.directory, "state.json"), "utf8")).version, 1);
+    } finally { map.delete("runtime"); receiver.stop(); restoreEnvVar("PI_SUBAGENT_TREE_GRANT", savedGrant); rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("preflights pending questions and retains checkpoint evidence without replay after receiver stop", async () => {
+    const { startNativeReceiver, preflightNativeCheckpoint, sendNativeCheckpoint, readNativeCheckpoint } = await import("../pi-extension/subagents/native-messaging.ts");
+    const dir = realpathSync(createTestDir()), sessionFile = join(dir, "child"), rootSession = join(dir, "root");
+    writeFileSync(sessionFile, ""); writeFileSync(rootSession, "");
+    let dispatched = "", dispatch!: () => void, errors: Error[] = [], calls = 0;
+    const sent = new Promise<void>(resolve => { dispatch = resolve; });
+    const receiver = startNativeReceiver({ sessionFile, attempt: "runtime", send(text: string) { calls++; dispatched = text; dispatch(); }, onError(error: Error) { errors.push(error); }, intervalMs: 5 });
+    try {
+      const incarnation = preflightNativeCheckpoint(sessionFile, "runtime").incarnation;
+      const binding = { sessionFile, attempt: "runtime", incarnation, rootSession, reservationAttempt: "reservation", id: "65b11c6c-c547-45f0-b4e6-97c4f27ea215" };
+      assert.deepEqual(readNativeCheckpoint(binding), { request: "unavailable", receipt: "unavailable", report: null, reportConflict: "unknown" });
+      const request = sendNativeCheckpoint(binding, undefined, 1000);
+      await sent;
+      const store = join(`${sessionFile}.native-messaging`, incarnation), duplicate = join(store, "1");
+      mkdirSync(duplicate, { mode: 0o700 }); copyFileSync(join(store, "0", "envelope.json"), join(duplicate, "envelope.json"));
+      await receiver.scan(); assert.equal(calls, 1);
+      assert.throws(() => readNativeCheckpoint(binding), /Conflicting checkpoint request evidence/);
+      rmSync(duplicate, { recursive: true });
+      receiver.stop();
+      await assert.rejects(request, /timed out/);
+      assert.deepEqual(readNativeCheckpoint(binding), { request: "published", receipt: "unavailable", report: null, reportConflict: "unknown" });
+      const replacement = startNativeReceiver({ sessionFile, attempt: "runtime", send() { throw new Error("must not replay old incarnation"); }, onError(error: Error) { errors.push(error); }, intervalMs: 5 });
+      try {
+        await replacement.scan();
+        const lateReport = { role: "assistant", stopReason: "stop", content: [{ type: "text", text: `[checkpoint-report ${binding.id} ${binding.incarnation}]\nlate stale` }] };
+        await receiver.observe(lateReport); await replacement.observe(lateReport);
+        await receiver.observe({ role: "user", content: [{ type: "text", text: dispatched }] });
+        assert.deepEqual(readNativeCheckpoint(binding), { request: "published", receipt: "unavailable", report: null, reportConflict: "unknown" });
+        replacement.askQuestion({ name: "child", agent: "fixture", question: "Which?" });
+        assert.throws(() => preflightNativeCheckpoint(sessionFile, "runtime"), /pending question/);
+        await assert.rejects(sendNativeCheckpoint(binding, undefined, 50), /pending question|incarnation changed/);
+        assert.match(dispatched, /native-checkpoint/); assert.equal(errors.length, 0);
+      } finally { replacement.stop(); }
+    } finally { receiver.stop(); rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("runs composed public checkpoint/status with a production watcher confirming target exit", async () => {
+    const { openDelegationTree, reserveDelegation, finishDelegation, reserveResume } = await import("../pi-extension/subagents/delegation-limits.ts");
+    const dir = realpathSync(createTestDir()), parentFile = join(dir, "parent"), sessionFile = join(dir, "child");
+    mkdirSync(join(dir, ".pi")); writeFileSync(join(dir, ".pi/subagent-limits.json"), JSON.stringify({ version: 1, maxActive: 3, maxDepth: 1, maxTotalLaunches: 6 }));
+    writeFileSync(parentFile, ""); writeFileSync(sessionFile, "");
+    const tree = (await openDelegationTree({ cwd: dir, sessionFile: parentFile }))!;
+    const reservation = await reserveDelegation(tree, { childSession: sessionFile, attempt: "reservation", depth: 1 });
+    const savedSession = process.env.PI_SUBAGENT_SESSION, savedId = process.env.PI_SUBAGENT_ID, savedGrant = process.env.PI_SUBAGENT_TREE_GRANT;
+    process.env.PI_SUBAGENT_SESSION = sessionFile; process.env.PI_SUBAGENT_ID = "runtime-attempt"; delete process.env.PI_SUBAGENT_TREE_GRANT;
+    const handlers = new Map<string, Function[]>();
+    const emit = async (name: string, ...args: any[]) => { for (const fn of handlers.get(name) ?? []) await fn(...args); };
+    let dispatched = "", notify!: () => void;
+    const sent = new Promise<void>(resolve => { notify = resolve; });
+    const childCtx = { sessionManager: { getSessionFile: () => sessionFile }, ui: { setWidget() {} } };
+    const childApi = { on(name: string, fn: Function) { handlers.set(name, [...(handlers.get(name) ?? []), fn]); }, registerTool() {}, registerShortcut() {}, getAllTools() { return []; }, sendUserMessage(text: string) { dispatched = text; notify(); } } as any;
+    const map = (subagentsModule.__test__ as any).runningSubagents as Map<string, any>, parent = createMockExtensionApi(), watcher = new AbortController();
+    try {
+      subagentDoneExtension(childApi); await emit("session_start", {}, childCtx);
+      subagentsModule.default(parent.api);
+      const running: any = { id: "runtime-attempt", parentSessionId: "parent-id", name: "worker", task: "fixture", surface: "fake", startTime: Date.now(), onePhase: true, sessionFile, delegationReservation: reservation, abortController: watcher };
+      map.set(running.id, running);
+      let confirmExit!: () => void; const exited = new Promise<void>(resolve => { confirmExit = resolve; });
+      let removed = 0;
+      const watched = watchSubagent(running, watcher.signal, { getExitProbe: () => () => 0, getModuleAbortSignal: () => watcher.signal, pollForExit: async () => { await exited; return { exitCode: 0, completionEvidence: "exit-probe" }; }, observeRunningSubagent() {}, deliverPendingQuestion() {}, readScreen: () => "", copyClaudeSession: () => ({ state: "missing" }), closeSurface() {}, isCurrent: () => map.get(running.id) === running, remove: (id: string) => { assert.equal(map.get(id), running); map.delete(id); removed++; }, release() {} });
+      const tool = parent.registeredTools.find((t: any) => t.name === "subagent_stop"), ctx = { sessionManager: { getSessionId: () => "parent-id", getSessionFile: () => parentFile } };
+      const call = (args: any) => tool.execute("id", args, undefined, undefined, ctx);
+      await assert.rejects(call({ name: "worker", action: "checkpoint-drain" }), /scope.*tree/i);
+      const cancelled = new AbortController(); cancelled.abort();
+      await assert.rejects(tool.execute("id", { name: "worker", action: "checkpoint-drain", scope: "tree" }, cancelled.signal, undefined, ctx), /cancelled before mutation/i);
+      running.cli = "claude"; await assert.rejects(call({ name: "worker", action: "checkpoint-drain", scope: "tree" }), /managed native/i); delete running.cli;
+      running.trackingState = "retained-uncertain"; await assert.rejects(call({ name: "worker", action: "checkpoint-drain", scope: "tree" }), /unknown|reconcile/i); delete running.trackingState;
+      assert.equal(JSON.parse(readFileSync(join(tree.directory, "state.json"), "utf8")).version, 1);
+      const pending = call({ name: "worker", action: "checkpoint-drain", scope: "tree" });
+      await sent;
+      await assert.rejects(reserveDelegation(tree, { childSession: join(dir, "new"), attempt: "new", depth: 1 }), /fenced/);
+      const id = /^\[native-checkpoint (.+?)\]/.exec(dispatched)![1];
+      const incarnation = JSON.parse(readFileSync(join(`${sessionFile}.native-messaging`, "current.json"), "utf8")).incarnation;
+      const reportText = `[checkpoint-report ${id} ${incarnation}]\nwork remains`;
+      for (const message of [{ role: "assistant", stopReason: "aborted", content: [{ type: "text", text: reportText }] }, { role: "assistant", stopReason: "error", content: [{ type: "text", text: reportText }] }, { role: "assistant", stopReason: "length", content: [{ type: "text", text: reportText }] }, { role: "toolResult", content: [{ type: "text", text: reportText }] }, { role: "assistant", stopReason: "stop", content: [{ type: "text", text: `[checkpoint-report ${id} wrong]\nstale` }] }, { role: "assistant", stopReason: "stop", content: [{ type: "text", text: reportText }, { type: "text", text: "ambiguous" }] }]) await emit("message_end", { message });
+      assert.equal((await call({ action: "checkpoint-status", requestId: id })).details.report, null);
+      const originalLink = fs.linkSync;
+      try {
+        fs.linkSync = ((from: any, to: any) => { if (String(to).endsWith("/report.json")) throw new Error("injected private report write failure"); return originalLink(from, to); }) as typeof fs.linkSync; syncBuiltinESMExports();
+        await emit("message_end", { message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: reportText }] } });
+      } finally { fs.linkSync = originalLink; syncBuiltinESMExports(); }
+      assert.equal((await call({ action: "checkpoint-status", requestId: id })).details.report, null);
+      await emit("message_end", { message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: reportText }] } });
+      const early = await call({ action: "checkpoint-status", requestId: id });
+      assert.equal(early.details.report, "work remains"); assert.equal(early.details.receipt, "unavailable");
+      await emit("message_end", { message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: reportText }] } });
+      assert.equal((await call({ action: "checkpoint-status", requestId: id })).details.reportConflict, "unknown");
+      await emit("message_end", { message: { role: "user", content: [{ type: "text", text: dispatched }] } });
+      await emit("message_end", { message: { role: "user", content: [{ type: "text", text: dispatched }] } });
+      const result = await pending;
+      assert.equal(result.details.receipt, "runtime-observed");
+      let status = await call({ action: "checkpoint-status", requestId: id });
+      assert.equal(status.details.report, "work remains"); assert.equal(status.details.drained, false); assert.equal(status.details.numericExit, "unavailable");
+      try {
+        fs.linkSync = ((from: any, to: any) => { if (String(to).endsWith("/report-conflict.json")) throw new Error("injected conflict write failure"); return originalLink(from, to); }) as typeof fs.linkSync; syncBuiltinESMExports();
+        await emit("message_end", { message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: `[checkpoint-report ${id} ${incarnation}]\nconflicting assertion` }] } });
+      } finally { fs.linkSync = originalLink; syncBuiltinESMExports(); }
+      const uncertainConflict = await call({ action: "checkpoint-status", requestId: id });
+      assert.equal(uncertainConflict.details.report, "work remains"); assert.equal(uncertainConflict.details.reportConflict, "unknown");
+      await emit("message_end", { message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: `[checkpoint-report ${id} ${incarnation}]\nconflicting assertion` }] } });
+      const conflictStatus = await call({ action: "checkpoint-status", requestId: id });
+      assert.equal(conflictStatus.details.report, "work remains"); assert.equal(conflictStatus.details.reportConflict, "confirmed"); assert.match(conflictStatus.content[0].text, /report conflict=confirmed/);
+      await emit("session_shutdown", {}, childCtx); await emit("session_start", {}, childCtx);
+      assert.equal((await call({ action: "checkpoint-status", requestId: id })).details.reportConflict, "confirmed");
+      const store = join(`${sessionFile}.native-messaging`, incarnation);
+      const slot = readdirSync(store).map(n => join(store, n)).find(p => existsSync(join(p, "envelope.json")) && JSON.parse(readFileSync(join(p, "envelope.json"), "utf8")).id === id)!;
+      const receiptPath = join(slot, "receipt.json"), claimPath = join(slot, "claim.json"), reportPath = join(slot, "report.json"), conflictPath = join(slot, "report-conflict.json"), receiptBytes = readFileSync(receiptPath), claimBytes = readFileSync(claimPath), reportBytes = readFileSync(reportPath), conflictBytes = readFileSync(conflictPath);
+      const receipt = JSON.parse(receiptBytes.toString()), report = JSON.parse(reportBytes.toString());
+      try {
+        for (const damaged of [{ ...receipt, version: 3 }, { ...receipt, reservationAttempt: "stale" }, { ...receipt, incarnation: "stale" }, { ...receipt, status: "success" }, { ...receipt, unexpected: true }]) {
+          writeFileSync(receiptPath, JSON.stringify(damaged));
+          await assert.rejects(call({ action: "checkpoint-status", requestId: id }), /Malformed checkpoint receipt/);
+        }
+        writeFileSync(receiptPath, receiptBytes);
+        for (const damaged of [{ ...report, version: 3 }, { ...report, id: "f79d85e1-5046-47ab-993e-984f9c828804" }, { ...report, attempt: "stale" }, { ...report, rootSession: sessionFile }, { ...report, text: "" }, { ...report, unexpected: true }]) {
+          writeFileSync(reportPath, JSON.stringify(damaged));
+          await assert.rejects(call({ action: "checkpoint-status", requestId: id }), /Malformed checkpoint report/);
+        }
+        writeFileSync(reportPath, "{"); await assert.rejects(call({ action: "checkpoint-status", requestId: id }), /Malformed/);
+        writeFileSync(reportPath, reportBytes); unlinkSync(claimPath);
+        await assert.rejects(call({ action: "checkpoint-status", requestId: id }));
+        writeFileSync(claimPath, claimBytes, { mode: 0o600 }); chmodSync(receiptPath, 0o644);
+        await assert.rejects(call({ action: "checkpoint-status", requestId: id }), /unsafe|permission|private/i);
+        chmodSync(receiptPath, 0o600); chmodSync(reportPath, 0o644);
+        await assert.rejects(call({ action: "checkpoint-status", requestId: id }), /unsafe|permission|private/i);
+        chmodSync(reportPath, 0o600); chmodSync(conflictPath, 0o644);
+        await assert.rejects(call({ action: "checkpoint-status", requestId: id }), /unsafe|permission|private/i);
+        chmodSync(conflictPath, 0o600); writeFileSync(conflictPath, "{");
+        await assert.rejects(call({ action: "checkpoint-status", requestId: id }), /Malformed/);
+      } finally { writeFileSync(receiptPath, receiptBytes); chmodSync(receiptPath, 0o600); writeFileSync(reportPath, reportBytes); chmodSync(reportPath, 0o600); writeFileSync(conflictPath, conflictBytes); chmodSync(conflictPath, 0o600); if (!existsSync(claimPath)) writeFileSync(claimPath, claimBytes, { mode: 0o600 }); }
+      const restored = await call({ action: "checkpoint-status", requestId: id });
+      assert.equal(restored.details.receipt, "runtime-observed"); assert.equal(restored.details.reportConflict, "confirmed");
+      confirmExit(); const resultFromWatcher = await watched;
+      assert.equal(resultFromWatcher.reportedExitCode, 0); assert.equal(removed, 1); assert.equal(map.has(running.id), false);
+      status = await call({ action: "checkpoint-status", requestId: id });
+      assert.equal(status.details.drained, true); assert.equal(status.details.activeManagedAttempts, 0);
+      await assert.rejects(reserveResume(tree, sessionFile, "resume"), /fenced/);
+    } finally { map.delete("runtime-attempt"); await emit("session_shutdown", {}, childCtx); restoreEnvVar("PI_SUBAGENT_SESSION", savedSession); restoreEnvVar("PI_SUBAGENT_ID", savedId); restoreEnvVar("PI_SUBAGENT_TREE_GRANT", savedGrant); rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("registers explicit tree checkpoint drain without weakening abort", async () => {
+    const parent = createMockExtensionApi();
+    subagentsModule.default(parent.api);
+    const tool = parent.registeredTools.find((t: any) => t.name === "subagent_stop");
+    const actions = tool.parameters.properties.action.anyOf?.map((v: any) => v.const) ?? tool.parameters.properties.action.enum;
+    assert.ok(actions.includes("checkpoint-drain"), "checkpoint-drain must be a registered action");
+    assert.ok(actions.includes("abort-request"));
+    await assert.rejects(tool.execute("id", { name: "child", action: "checkpoint-drain" }, undefined, undefined, { sessionManager: { getSessionId: () => "parent" } }), /scope.*tree/i);
+  });
   it("does not advertise abort for snapshot contexts while preserving guidance", async () => {
     const { sendNativeAbortRequest, sendNativeMessage } = await import("../pi-extension/subagents/native-messaging.ts");
     const dir = realpathSync(createTestDir()), sessionFile = join(dir, "child.jsonl"), savedSession = process.env.PI_SUBAGENT_SESSION, savedId = process.env.PI_SUBAGENT_ID;

@@ -106,7 +106,7 @@ Repeated right-splits halve the anchor's space, so panes drift to uneven widths.
 | --- | --- |
 | `subagent` | Spawn a sub-agent in a dedicated pane (tmux or Rex, async) |
 | `subagent_message` | Message a sub-agent by name — steers it if running, resumes its session if finished |
-| `subagent_stop` | Explicit cooperative abort request for a currently tracked native Pi child (not process stop) |
+| `subagent_stop` | Explicit native abort request or managed-tree checkpoint drain/status (not process stop) |
 | `subagents_list` | List available agent definitions |
 | `ask_question` | *(sub-agent sessions only)* Ask the orchestrator a question and wait for the reply |
 
@@ -141,6 +141,14 @@ The schema is prepared before dispatch. Invalid, unsupported, or unavailable sch
 Each completed attempt is checked against the retained schema using that attempt's final assistant text. The completion notification references a durable result record whose `verification` includes a schema digest and `status`: `valid`, `invalid`, `unavailable`, or `cancelled`, with a reason when not valid. Invalid JSON or a mismatch is not silently repaired; missing evidence, validation limits, and infrastructure failures are not success. Schema validation establishes only that the response matched the schema—not that the task, workspace, or checks succeeded. The response is limited to 16 MiB for validation.
 
 A finished child's `subagent_message` resume keeps its original schema and sandbox, even if the agent definition changes; each resumed attempt is validated separately. A nested child's schema is independent and must be requested explicitly. Missing, unsafe, or mismatched retained contract data prevents resume instead of downgrading it. The registry, loadout, and private contract artifacts are local coordination records, not OS isolation; preserve them for inspection after uncertain failures. Coordination is scoped to the current extension instance and does not establish durable exclusive ownership across restarts or multiple parent processes.
+
+### Cooperative checkpoint and managed-tree drain
+
+`subagent_stop({ name: "scout", action: "checkpoint-drain", scope: "tree" })` fences **all new managed spawn and resume admissions in the same delegation tree**, including siblings, then asks the named currently owned managed native Pi child for a best-effort checkpoint. `scope: "tree"` is required; unmanaged and external CLI children are unsupported. No workspace tools or permissions are added. The child may provide a bounded final-response report, which is an agent assertion, not a verified workspace artifact or proof of task success.
+
+Use `subagent_stop({ action: "checkpoint-status", requestId: "..." })` to inspect the persisted fence, request, runtime receipt, first report, report-conflict state and managed active count separately. `reportConflict` is `"confirmed"` when a conflict record exists and `"unknown"` otherwise; missing evidence does not prove that no conflict occurred, including after restart. Do not treat it as a boolean. Drained means **zero active managed child attempts**, not that the root parent, workspace, unmanaged descendants or operating-system processes are settled. A runtime receipt means only observed delivery, not understanding or completion; numeric process exit is not established by this status. Uncertain and already-admitted work remains counted until existing lifecycle evidence permits release.
+
+The fence persists even after drain, cancellation, timeout, delivery failure or restart; there is no automatic unlock or replay. Inspect retained private records and reconcile manually after uncertainty. A pending correlated question is not answered by checkpoint guidance. This is coordination, not OS isolation, cancellation, rollback or a guarantee that writes stopped. Live backend behavior is not established by fixture tests.
 
 ### Cooperative abort request
 

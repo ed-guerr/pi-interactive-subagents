@@ -2,7 +2,9 @@ import type { ExtensionAPI, ExtensionContext } from "@mariozechner/pi-coding-age
 import { keyHint } from "@mariozechner/pi-coding-agent";
 import { Type, type Static } from "@sinclair/typebox";
 import { StringEnum } from "@mariozechner/pi-ai";
-import { assertLegacyQuestionReceiver, claimQuestionNotification, readQuestionSignal, sendNativeMessage, sendNativeAbortRequest } from "./native-messaging.ts";
+import { assertLegacyQuestionReceiver, claimQuestionNotification, readQuestionSignal, sendNativeMessage, sendNativeAbortRequest, preflightNativeCheckpoint, sendNativeCheckpoint, readNativeCheckpoint } from "./native-messaging.ts";
+import { openExistingDelegationTree, fenceDelegationTree, checkpointTreeSnapshot } from "./delegation-limits.ts";
+import { randomUUID } from "node:crypto";
 import { Box, Text, truncateToWidth, visibleWidth } from "@mariozechner/pi-tui";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1406,10 +1408,42 @@ export default function subagentsExtension(pi: ExtensionAPI) {
   pi.registerTool({
     name: "subagent_stop",
     label: "Request Subagent Abort",
-    description: "Request cooperative SDK abort of a currently running native Pi child. Requires explicit action abort-request. Invocation does not establish process or descendant exit, tool completion, persistence, shutdown, or rollback. Queued messages may be cleared or restored to the editor.",
-    parameters: Type.Object({ name: Type.String(), action: StringEnum(["abort-request"] as const) }),
+    description: "Request native abort, or checkpoint-drain with explicit scope tree; checkpoint-status reads a request by ID. Tree drain counts managed child attempts only, not parent, workspace or unmanaged descendants. No request proves task success, exit or rollback.",
+    parameters: Type.Object({ name: Type.Optional(Type.String()), action: StringEnum(["abort-request", "checkpoint-drain", "checkpoint-status"] as const), scope: Type.Optional(StringEnum(["tree"] as const)), requestId: Type.Optional(Type.String()) }),
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-      if (typeof params.name !== "string" || !params.name.trim() || params.action !== "abort-request") throw new Error("Provide name and explicit action abort-request; no other stop mode is supported.");
+      const allowedKeys = params.action === "checkpoint-drain" ? ["action", "name", "scope"] : params.action === "checkpoint-status" ? ["action", "requestId"] : ["action", "name"];
+      if (Object.keys(params).some(key => !allowedKeys.includes(key))) throw new Error("Unexpected stop action argument.");
+      if (params.action === "checkpoint-drain" || params.action === "checkpoint-status") {
+        const isStatus = params.action === "checkpoint-status";
+        if (isStatus ? (typeof params.requestId !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(params.requestId) || params.name !== undefined || params.scope !== undefined) : (params.scope !== "tree" || typeof params.name !== "string" || !params.name.trim() || params.requestId !== undefined)) throw new Error(isStatus ? "Checkpoint status requires only an exact requestId." : "Checkpoint drain requires name and explicit scope tree only.");
+        const parentSessionId = ctx?.sessionManager?.getSessionId(), parentFile = ctx?.sessionManager?.getSessionFile?.();
+        if (!parentSessionId || !parentFile) throw new Error("Checkpoint requires a persistent current parent identity.");
+        if (signal?.aborted) throw new Error("Checkpoint cancelled before mutation.");
+        const tree = await openExistingDelegationTree({ sessionFile: parentFile, inherited: process.env.PI_SUBAGENT_TREE_GRANT });
+        if (isStatus) {
+          const snapshot = await checkpointTreeSnapshot(tree, params.requestId!);
+          const f = snapshot.fence;
+          const evidence = readNativeCheckpoint({ sessionFile: f.targetSession, attempt: f.runtimeAttempt, incarnation: f.incarnation, id: f.requestId, rootSession: tree.rootSession, reservationAttempt: f.reservationAttempt });
+          const details = { requestId: f.requestId, fence: "persisted", ...evidence, activeManagedAttempts: snapshot.activeManagedAttempts, drained: snapshot.drained, numericExit: "unavailable" };
+          return { content: [{ type: "text" as const, text: `Checkpoint ${f.requestId}: managed attempts ${snapshot.activeManagedAttempts}; drained=${snapshot.drained}; report conflict=${evidence.reportConflict}. Parent, workspace and unmanaged descendants are not covered. Report is an agent assertion; exit is not established.` }], details };
+        }
+        const matches = Array.from(runningSubagents.values()).filter(r => r.name === params.name!.trim() && r.parentSessionId === parentSessionId);
+        if (matches.length !== 1 || !(matches[0].cli === undefined || matches[0].cli === "pi") || !matches[0].delegationReservation) throw new Error("Checkpoint requires exactly one currently owned managed native Pi child; no fallback.");
+        const child = matches[0], reservation = child.delegationReservation!;
+        liveRuntime.assertControllable(child);
+        if (reservation.session !== child.sessionFile || reservation.tree.directory !== tree.directory || reservation.tree.parentSession !== tree.parentSession || reservation.tree.parentAttempt !== tree.parentAttempt) throw new Error("Checkpoint child is not owned by this tree parent.");
+        const { incarnation } = preflightNativeCheckpoint(child.sessionFile, child.id);
+        const fence = { requestId: randomUUID(), ownerSession: tree.parentSession, ownerAttempt: tree.parentAttempt ?? null, targetSession: reservation.session, reservationAttempt: reservation.attempt, runtimeAttempt: child.id, incarnation };
+        try { await fenceDelegationTree(tree, fence, () => { try { liveRuntime.assertControllable(child); return !signal?.aborted && runningSubagents.get(child.id) === child && child.delegationReservation === reservation; } catch { return false; } }); }
+        catch (cause) { throw new Error(`Checkpoint ${fence.requestId} fence failed or is uncertain; inspect tree before retrying.`, { cause }); }
+        try {
+          liveRuntime.assertControllable(child);
+          if (runningSubagents.get(child.id) !== child || child.delegationReservation !== reservation) throw new Error("Checkpoint target ownership changed after fencing");
+          const evidence = await sendNativeCheckpoint({ sessionFile: fence.targetSession, attempt: child.id, incarnation, id: fence.requestId, rootSession: tree.rootSession, reservationAttempt: fence.reservationAttempt }, signal);
+          return { content: [{ type: "text" as const, text: `Checkpoint ${fence.requestId}: tree fenced; runtime observed request only. Check status separately. No exit, task success or rollback established.` }], details: { requestId: fence.requestId, fence: "persisted", ...evidence } };
+        } catch (cause) { throw new Error(`Checkpoint ${fence.requestId} delivery failed or is uncertain; tree fence retained. Inspect checkpoint-status; no automatic retry.`, { cause }); }
+      }
+      if (typeof params.name !== "string" || !params.name.trim() || params.action !== "abort-request" || params.scope !== undefined || params.requestId !== undefined) throw new Error("Provide name and explicit action abort-request; no other stop mode is supported.");
       const name = params.name.trim();
       const parentSessionId = ctx?.sessionManager?.getSessionId();
       if (typeof parentSessionId !== "string" || !parentSessionId) throw new Error("Abort request requires a current parent session identity.");

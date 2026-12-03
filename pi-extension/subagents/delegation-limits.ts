@@ -5,7 +5,8 @@ import { createHash, randomBytes } from "node:crypto";
 /** These are managed attempt limits, not operating-system process isolation. */
 export interface DelegationPolicy { version: 1; maxActive: number; maxDepth: number; maxTotalLaunches: number }
 interface Attempt { session: string; parent: string; attempt: string; depth: number; active: boolean; loadoutHash: string | null }
-interface TreeState { version: 1; rootSession: string; policy: DelegationPolicy | null; attempts: Attempt[] }
+export interface CheckpointFence { requestId: string; ownerSession: string; ownerAttempt: string | null; targetSession: string; reservationAttempt: string; runtimeAttempt: string; incarnation: string }
+interface TreeState { version: 1 | 2; rootSession: string; policy: DelegationPolicy | null; attempts: Attempt[]; fence?: CheckpointFence }
 export interface DelegationTree { directory: string; rootSession: string; parentSession: string; depth: number; parentAttempt?: string }
 export interface DelegationReservation { tree: DelegationTree; session: string; attempt: string; depth: number }
 const MAX_LAUNCHES = 4096;
@@ -89,7 +90,13 @@ async function locked<T>(dir: string, callback: () => T): Promise<T> {
 }
 function stateOf(raw: string, root: string): TreeState {
   const v = parse(raw);
-  if (!exactKeys(v, ["version", "rootSession", "policy", "attempts"]) || v.version !== 1 || v.rootSession !== root || !Array.isArray(v.attempts) || v.attempts.length > MAX_LAUNCHES) throw new Error("Invalid delegation tree state");
+  const v1 = v?.version === 1 && exactKeys(v, ["version", "rootSession", "policy", "attempts"]);
+  const v2 = v?.version === 2 && exactKeys(v, ["version", "rootSession", "policy", "attempts", "fence"]);
+  if ((!v1 && !v2) || v.rootSession !== root || !Array.isArray(v.attempts) || v.attempts.length > MAX_LAUNCHES) throw new Error("Invalid delegation tree state");
+  if (v2) {
+    const f = v.fence, uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+    if (!exactKeys(f, ["requestId", "ownerSession", "ownerAttempt", "targetSession", "reservationAttempt", "runtimeAttempt", "incarnation"]) || typeof f.requestId !== "string" || !uuid.test(f.requestId) || typeof f.incarnation !== "string" || !uuid.test(f.incarnation) || typeof f.ownerSession !== "string" || sessionPath(f.ownerSession) !== f.ownerSession || (f.ownerAttempt !== null && (typeof f.ownerAttempt !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/.test(f.ownerAttempt))) || typeof f.targetSession !== "string" || sessionPath(f.targetSession) !== f.targetSession || typeof f.reservationAttempt !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/.test(f.reservationAttempt) || typeof f.runtimeAttempt !== "string" || !f.runtimeAttempt || f.runtimeAttempt.length > 200 || /[\x00-\x1f]/.test(f.runtimeAttempt)) throw new Error("Invalid checkpoint fence");
+  }
   if (v.policy !== null) policyOf(v.policy);
   if (!v.attempts.every((a: any) => exactKeys(a, ["session", "parent", "attempt", "depth", "active", "loadoutHash"]) && typeof a.session === "string" && sessionPath(a.session) === a.session && typeof a.parent === "string" && sessionPath(a.parent) === a.parent && (a.loadoutHash === null || (typeof a.loadoutHash === "string" && /^[a-f0-9]{64}$/.test(a.loadoutHash))) && typeof a.attempt === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(a.attempt) && Number.isSafeInteger(a.depth) && a.depth > 0 && a.depth <= MAX_LAUNCHES && typeof a.active === "boolean")) throw new Error("Invalid delegation attempt state");
   if (!v.policy && v.attempts.length) throw new Error("Unconfigured tree contains attempts");
@@ -100,6 +107,13 @@ function stateOf(raw: string, root: string): TreeState {
   for (const a of v.attempts as Attempt[]) {
     if (a.depth === 1 ? a.parent !== root : !v.attempts.some((p: Attempt) => p.session === a.parent && p.depth === a.depth - 1)) throw new Error("Invalid delegation ancestry");
     if (v.attempts.some((p: Attempt) => p.session === a.session && (p.parent !== a.parent || p.depth !== a.depth))) throw new Error("Conflicting delegation session identity");
+  }
+  if (v2) {
+    const f = v.fence as CheckpointFence;
+    const target = (v.attempts as Attempt[]).find(a => a.session === f.targetSession && a.attempt === f.reservationAttempt && a.parent === f.ownerSession);
+    if (!v.policy || !target || (f.ownerSession === root
+      ? f.ownerAttempt !== null || target.depth !== 1
+      : f.ownerAttempt === null || !(v.attempts as Attempt[]).some(a => a.session === f.ownerSession && a.attempt === f.ownerAttempt && a.depth + 1 === target.depth))) throw new Error("Invalid checkpoint fence ancestry");
   }
   return v;
 }
@@ -158,6 +172,23 @@ export async function openDelegationTree(input: { cwd: string; sessionFile: stri
     return initialPolicy ? tree : null;
   });
 }
+/** Open only an existing authenticated tree; unlike root discovery, never creates artifacts. */
+export async function openExistingDelegationTree(input: { sessionFile: string; inherited?: string | null }): Promise<DelegationTree> {
+  const parent = sessionPath(input.sessionFile);
+  if (input.inherited) {
+    const grant = parse(input.inherited);
+    if (!exactKeys(grant, ["version", "directory", "rootSession", "session", "depth", "attempt"]) || grant.version !== 1 || grant.session !== parent || typeof grant.rootSession !== "string" || typeof grant.directory !== "string" || typeof grant.attempt !== "string" || !Number.isSafeInteger(grant.depth) || grant.depth < 1) throw new Error("Invalid inherited delegation grant");
+    const root = sessionPath(grant.rootSession);
+    if (grant.directory !== `${root}.delegation-tree`) throw new Error("Cross-root delegation grant");
+    const tree: DelegationTree = { directory: grant.directory, rootSession: root, parentSession: parent, depth: grant.depth, parentAttempt: grant.attempt };
+    await locked(tree.directory, () => { const state = readState(tree); checkParent(tree, state); const a = state.attempts.find(a => a.session === parent && a.attempt === grant.attempt && a.depth === grant.depth && a.active); if (!a?.loadoutHash) throw new Error("Missing inherited delegation state"); verifyLoadout(parent, a.loadoutHash, input.inherited!); });
+    return tree;
+  }
+  if (safeRead(`${parent}.delegation-grant.json`, true) !== null) throw new Error("Managed delegation grant was not inherited");
+  const tree: DelegationTree = { directory: `${parent}.delegation-tree`, rootSession: parent, parentSession: parent, depth: 0 };
+  await locked(tree.directory, () => { const state = readState(tree); checkParent(tree, state); if (!state.policy) throw new Error("Delegation policy missing"); });
+  return tree;
+}
 function checkParent(tree: DelegationTree, state: TreeState): void {
   if (tree.depth === 0) {
     if (tree.parentSession !== tree.rootSession || tree.parentAttempt !== undefined) throw new Error("Invalid delegation root identity");
@@ -172,6 +203,7 @@ export async function reserveDelegation(tree: DelegationTree, input: { childSess
     const state = readState(tree), policy = state.policy;
     if (!policy) throw new Error("Delegation policy missing");
     checkParent(tree, state);
+    if (state.fence) throw new Error("Managed delegation tree is checkpoint fenced; inspect before recovery");
     if (input.depth > policy.maxDepth) throw new Error("Delegation depth limit reached");
     if (state.attempts.filter(a => a.active).length >= policy.maxActive) throw new Error("Delegation active limit reached");
     if (state.attempts.length >= policy.maxTotalLaunches) throw new Error("Delegation total launch limit reached");
@@ -189,6 +221,30 @@ export async function finishDelegation(reservation: DelegationReservation): Prom
     attempt.active = false; writeAtomic(join(reservation.tree.directory, "state.json"), state);
   });
 }
+/** Atomically fence new managed admissions while retaining all existing attempts. */
+export async function fenceDelegationTree(tree: DelegationTree, fence: CheckpointFence, stillOwned: () => boolean): Promise<void> {
+  await locked(tree.directory, () => {
+    const state = readState(tree);
+    checkParent(tree, state);
+    if (!state.policy || state.fence) throw new Error("Delegation tree unavailable or already checkpoint fenced");
+    if (fence.ownerSession !== tree.parentSession || fence.ownerAttempt !== (tree.parentAttempt ?? null) || !state.attempts.some(a => a.active && a.parent === tree.parentSession && a.session === fence.targetSession && a.attempt === fence.reservationAttempt && a.depth === tree.depth + 1) || !stillOwned()) throw new Error("Checkpoint target ownership changed");
+    const next = { ...state, version: 2 as const, fence };
+    // Validate the exact persisted form before making the fence visible.
+    stateOf(JSON.stringify(next), tree.rootSession);
+    writeAtomic(join(tree.directory, "state.json"), next);
+  });
+}
+
+/** No active managed attempts is not proof of parent, OS, or workspace settlement. */
+export async function checkpointTreeSnapshot(tree: DelegationTree, requestId: string): Promise<{ fence: CheckpointFence; activeManagedAttempts: number; drained: boolean }> {
+  return locked(tree.directory, () => {
+    const state = readState(tree), f = state.fence;
+    if (!f || f.requestId !== requestId || f.ownerSession !== tree.parentSession || f.ownerAttempt !== (tree.parentAttempt ?? null)) throw new Error("Checkpoint request not found for this tree owner");
+    const activeManagedAttempts = state.attempts.filter(a => a.active).length;
+    return { fence: f, activeManagedAttempts, drained: activeManagedAttempts === 0 };
+  });
+}
+
 /** Refund only an exact attempt known not to have reached a mutating backend call. */
 export async function unwindDelegation(reservation: DelegationReservation): Promise<void> {
   await locked(reservation.tree.directory, () => {
@@ -244,6 +300,7 @@ export async function reserveResume(tree: DelegationTree, session: string, attem
     const state = readState(tree), policy = state.policy;
     if (!policy) throw new Error("Delegation policy missing");
     checkParent(tree, state);
+    if (state.fence) throw new Error("Managed delegation tree is checkpoint fenced; inspect before recovery");
     const prior = [...state.attempts].reverse().find(a => a.session === session && a.parent === tree.parentSession && a.depth === tree.depth + 1);
     if (!prior || !prior.loadoutHash) throw new Error("Missing delegation resume grant");
     const oldGrant = JSON.stringify({ version: 1, directory: tree.directory, rootSession: tree.rootSession, session, depth: prior.depth, attempt: prior.attempt });

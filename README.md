@@ -104,6 +104,7 @@ Repeated right-splits halve the anchor's space, so panes drift to uneven widths.
 | --- | --- |
 | `subagent` | Spawn a sub-agent in a dedicated pane (tmux or Rex, async) |
 | `subagent_message` | Message a sub-agent by name — steers it if running, resumes its session if finished |
+| `subagent_stop` | Explicit cooperative abort request for a currently tracked native Pi child (not process stop) |
 | `subagents_list` | List available agent definitions |
 | `ask_question` | *(sub-agent sessions only)* Ask the orchestrator a question and wait for the reply |
 
@@ -138,6 +139,14 @@ The schema is prepared before dispatch. Invalid, unsupported, or unavailable sch
 Each completed attempt is checked against the retained schema using that attempt's final assistant text. The completion notification references a durable result record whose `verification` includes a schema digest and `status`: `valid`, `invalid`, `unavailable`, or `cancelled`, with a reason when not valid. Invalid JSON or a mismatch is not silently repaired; missing evidence, validation limits, and infrastructure failures are not success. Schema validation establishes only that the response matched the schema—not that the task, workspace, or checks succeeded. The response is limited to 16 MiB for validation.
 
 A finished child's `subagent_message` resume keeps its original schema and sandbox, even if the agent definition changes; each resumed attempt is validated separately. A nested child's schema is independent and must be requested explicitly. Missing, unsafe, or mismatched retained contract data prevents resume instead of downgrading it. The registry, loadout, and private contract artifacts are local coordination records, not OS isolation; preserve them for inspection after uncertain failures. Coordination is scoped to the current extension instance and does not establish durable exclusive ownership across restarts or multiple parent processes.
+
+### Cooperative abort request
+
+`subagent_stop({ name: "scout", action: "abort-request" })` requests the public Pi SDK abort for a currently tracked native Pi child and active turn. Both fields are required. External CLI children, finished children, older receivers and unsupported actions are rejected without terminal fallback or resume. An `abort-invoked` receipt means only that the child's public SDK `abort()` returned normally; it does **not** establish tool completion, process or descendant exit, persistence, shutdown, task cancellation or rollback. Tools that ignore cancellation and blocked synchronous code may continue; partial mutations remain. Inspect retained records after uncertain publication or receipt failure; do not automatically retry.
+
+This request requires a host whose public extension context exposes a live current-run `signal` accessor. The supported installed Earendil 1.7 implementation exposes that accessor; the repository's Mario 0.65 implementation snapshots the signal and is unsupported for abort requests. Such receivers omit the abort capability and the request is rejected before publication; ordinary native guidance and correlated replies remain available. The receiver binds the published turn nonce to the signal observed at publication and checks that the same non-aborted signal is current immediately before invoking abort. These compatibility statements are based on inspected SDK implementations and controlled fixtures, not live SDK integration testing.
+
+The host may clear queued steering and follow-up messages and restore their text to the editor when abort is requested. No queue-preservation promise is made, and a previously observed message is not proof of later execution. A pending correlated question is not answered by an abort request.
 
 ### Messaging
 
@@ -202,7 +211,7 @@ You are a specialized agent that does X...
 | `model` | string | Default model |
 | `thinking` | string | `minimal`, `low`, `medium`, or `high` |
 | `tools` | string | Strict tool allowlist. Built-ins: `read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`. Extension-backed: `web_search`, `web_fetch`, `safe_bash`, `video_extract`, `youtube_search`, `google_image_search`. Only the extensions backing the listed tools are loaded into the child |
-| `subagent_agents` | string | Comma-separated agent names this agent may spawn. **Presence of this field grants the spawning toolset** (`subagent`, `subagent_message`, `subagents_list`) and restricts spawn targets to the list. Omit it and the agent cannot spawn at all |
+| `subagent_agents` | string | Comma-separated agent names this agent may spawn. **Presence of this field grants the spawning toolset** (`subagent`, `subagent_message`, `subagent_stop`, `subagents_list`) and restricts spawn targets to the list. Omit it and the agent cannot spawn at all |
 | `skills` | string | Comma-separated skill names to auto-load |
 | `session-mode` | string | `standalone` (default), `lineage-only`, or `fork` — see below |
 | `system-prompt` | string | `append` or `replace`: pass the body as the child's `--append-system-prompt` / `--system-prompt`. Omit and the body is prepended to the task prompt instead |

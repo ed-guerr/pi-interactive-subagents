@@ -110,7 +110,7 @@ export function parseDeniedTools(rawValue: string | undefined): string[] {
     .filter(Boolean);
 }
 
-import { NativeQuestionPendingError, publishQuestionNotification, startNativeReceiver } from "./native-messaging.ts";
+import { NativeAbortIdleError, NativeQuestionPendingError, publishQuestionNotification, startNativeReceiver } from "./native-messaging.ts";
 
 export default function (pi: ExtensionAPI) {
   let toolNames: string[] = [];
@@ -188,10 +188,15 @@ export default function (pi: ExtensionAPI) {
   let correlatedWaiting = false;
   let pendingQuestionId: string | undefined;
   let nativeReceiver: ReturnType<typeof startNativeReceiver> | undefined;
+  let activeAbortContext: import("@mariozechner/pi-coding-agent").ExtensionContext | undefined;
+  let activeAbortSignal: AbortSignal | undefined;
+  // Snapshot contexts cannot safely bind an abort to the current run.
+  const liveSignalContext = (ctx: unknown) => !!ctx && typeof Object.getOwnPropertyDescriptor(ctx, "signal")?.get === "function";
+  const closeNativeReceiver = () => { activeAbortContext = undefined; activeAbortSignal = undefined; nativeReceiver?.stop(); nativeReceiver = undefined; };
   const nativeError = (error: Error) => {
     // Only fixed internal diagnostics and a bounded set of OS codes are safe;
     // SDK exception text can contain arbitrary user data or credentials.
-    const known = new Set(["Could not start native messaging receiver", "Native receiver scan failed; pending delivery is uncertain", "Native observation persistence failed; delivery is uncertain", "Native SDK invocation failed", "Invalid native messaging identity", "Unsafe native messaging session directory", "Unsafe native messaging session file", "Unsafe native messaging directory", "Unsafe native messaging record", "Malformed native messaging JSON record", "Malformed native receiver manifest", "Native receiver incarnation superseded", "Malformed or mismatched native envelope", "Malformed or mismatched native claim", "Conflicting native message identity", "Encoded native messaging record exceeds size limit"]);
+    const known = new Set(["Could not start native messaging receiver", "Native receiver scan failed; pending delivery is uncertain", "Native observation persistence failed; delivery is uncertain", "Native SDK invocation failed", "Native receiver validation failed", "Native abort signal unavailable", "Invalid native messaging identity", "Unsafe native messaging session directory", "Unsafe native messaging session file", "Unsafe native messaging directory", "Unsafe native messaging record", "Malformed native messaging JSON record", "Malformed native receiver manifest", "Native receiver incarnation superseded", "Malformed or mismatched native envelope", "Malformed or mismatched native claim", "Conflicting native message identity", "Encoded native messaging record exceeds size limit"]);
     const codes = new Set(["EACCES", "EPERM", "ENOENT", "EEXIST", "ENOSPC", "EIO", "EROFS", "EMFILE", "ENFILE", "ELOOP"]);
     const details: string[] = []; let cause: unknown = error;
     for (let depth = 0; cause instanceof Error && depth < 4; depth++) {
@@ -205,12 +210,22 @@ export default function (pi: ExtensionAPI) {
 
   // Show widget + status bar on session start
   pi.on("session_start", (_event, ctx) => {
+    closeNativeReceiver();
     recorder.sessionStart();
     const sessionFile = process.env.PI_SUBAGENT_SESSION;
     const attempt = process.env.PI_SUBAGENT_ID;
     if (sessionFile && attempt && ctx.sessionManager?.getSessionFile() === sessionFile) {
       try {
-        nativeReceiver = startNativeReceiver({ sessionFile, attempt, onError: nativeError, onAnswered(id) {
+        let supportsAbort = false;
+        try { supportsAbort = liveSignalContext(ctx); } catch (cause) { nativeError(new Error("Native abort signal unavailable", { cause })); }
+        nativeReceiver = startNativeReceiver({ sessionFile, attempt, onError: nativeError, ...(supportsAbort ? { abortRequest() {
+          const current = activeAbortContext, bound = activeAbortSignal;
+          try {
+            if (!current || !bound || !liveSignalContext(current) || current.sessionManager.getSessionFile() !== sessionFile || process.env.PI_SUBAGENT_SESSION !== sessionFile || process.env.PI_SUBAGENT_ID !== attempt || current.isIdle() || current.signal !== bound || bound.aborted) throw new NativeAbortIdleError("Native abort target is idle or stale");
+          } catch { throw new NativeAbortIdleError("Native abort target is idle or stale"); }
+          // No asynchronous gap between the live-signal check and invocation.
+          current.abort();
+        } } : {}), onAnswered(id) {
           if (pendingQuestionId === id) { pendingQuestionId = undefined; correlatedWaiting = false; awaitingAnswer = false; }
         }, send(text, kind) {
           if (awaitingAnswer && kind !== "reply") throw new NativeQuestionPendingError("Native guidance cannot answer a pending question; use a correlated native reply");
@@ -243,7 +258,14 @@ export default function (pi: ExtensionAPI) {
     recorder.beforeAgentStart();
   });
 
-  pi.on("agent_start", () => {
+  pi.on("agent_start", (_event, ctx) => {
+    activeAbortContext = undefined; activeAbortSignal = undefined;
+    try {
+      const signal = liveSignalContext(ctx) ? ctx.signal : undefined;
+      if (signal && !signal.aborted) { activeAbortContext = ctx; activeAbortSignal = signal; }
+    } catch (cause) { nativeError(new Error("Native abort signal unavailable", { cause })); }
+    try { nativeReceiver?.setAbortActive(!!activeAbortSignal); }
+    catch (error) { closeNativeReceiver(); nativeError(new Error("Native receiver scan failed; pending delivery is uncertain", { cause: error })); }
     agentStarted = true;
     // Only a qualifying input can resolve a question. agent_start carries no
     // source and may belong to delayed extension guidance.
@@ -251,6 +273,8 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("agent_end", (event, ctx) => {
+    activeAbortContext = undefined; activeAbortSignal = undefined;
+    try { nativeReceiver?.setAbortActive(false); } catch (error) { closeNativeReceiver(); nativeError(new Error("Native receiver scan failed; pending delivery is uncertain", { cause: error })); }
     const messages = (event as any).messages as any[] | undefined;
     // Never shut down while this session still has work in flight:
     //  - awaitingAnswer: an ask_question is pending the orchestrator's reply.
@@ -348,9 +372,16 @@ export default function (pi: ExtensionAPI) {
     catch (error) { nativeError(new Error("Native observation persistence failed; delivery is uncertain", { cause: error })); }
   });
 
+  const invalidateAbortTurn = () => {
+    activeAbortContext = undefined; activeAbortSignal = undefined;
+    try { nativeReceiver?.setAbortActive(false); } catch (error) { closeNativeReceiver(); nativeError(new Error("Native receiver scan failed; pending delivery is uncertain", { cause: error })); }
+  };
+  pi.on("session_before_switch", invalidateAbortTurn);
+  pi.on("session_before_fork", invalidateAbortTurn);
+  pi.on("session_before_tree", invalidateAbortTurn);
+
   pi.on("session_shutdown", (event) => {
-    nativeReceiver?.stop();
-    nativeReceiver = undefined;
+    closeNativeReceiver();
     recorder.sessionShutdown((event as any).reason);
   });
 

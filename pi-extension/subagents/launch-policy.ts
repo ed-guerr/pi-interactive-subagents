@@ -11,6 +11,7 @@ import type { SubagentLoadout } from "./session.ts";
 export const SPAWNING_TOOLS = [
   "subagent",
   "subagent_message",
+  "subagent_stop",
   "subagents_list",
   "subagent_status",
 ] as const;

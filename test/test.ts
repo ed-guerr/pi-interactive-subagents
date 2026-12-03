@@ -3854,6 +3854,7 @@ describe("resumeSubagent characterization", () => {
       assert.ok(cmd.includes(`--no-extensions --tools ${shellEscape(oldTools)} `));
       assert.ok(cmd.includes(`-e ${shellEscape(join(f.root, "custom.ts"))}`));
       assert.ok(!cmd.includes("subagent_status"));
+      assert.ok(!cmd.includes("subagent_stop"));
       assert.equal(statusRegistrationFromCommand(cmd), false);
     } finally { f.cleanup(); }
   });
@@ -4486,7 +4487,7 @@ describe("launchSubagent characterization", () => {
       assert.equal(r.parentSessionId, "parent");
       assert.strictEqual(f.registered(), r);
       const loadout = readSubagentLoadout(r.sessionFile);
-      assert.deepEqual(loadout, { agent: "fixture", toolAllowlist: "read,custom,subagent,subagent_message,subagents_list,subagent_status,ask_question", model: "model", thinking: "high", systemPromptMode: "append", identity: "identity", spawnable: ["scout"], autoExit: true, cwd: f.dir, agentDir: f.agentDir });
+      assert.deepEqual(loadout, { agent: "fixture", toolAllowlist: "read,custom,subagent,subagent_message,subagent_stop,subagents_list,subagent_status,ask_question", model: "model", thinking: "high", systemPromptMode: "append", identity: "identity", spawnable: ["scout"], autoExit: true, cwd: f.dir, agentDir: f.agentDir });
       const env = [`PI_CODING_AGENT_DIR=${shellEscape(f.agentDir)}`, `PI_SUBAGENT_ALLOWED=${shellEscape("scout")}`, "PI_SUBAGENT=1", "PI_SUBAGENT_STATUS_ALLOWED=1", `PI_SUBAGENT_NAME=${shellEscape(f.params.name)}`, `PI_SUBAGENT_AGENT=${shellEscape("fixture")}`, "PI_SUBAGENT_AUTO_EXIT=1", `PI_SUBAGENT_SESSION=${shellEscape(r.sessionFile)}`, `PI_SUBAGENT_ID=${shellEscape(r.id)}`, `PI_SUBAGENT_ACTIVITY_FILE=${shellEscape(r.activityFile!)}`, 'PI_SUBAGENT_SURFACE="$REX_BLOCK"'].join(" ");
       const cmd = f.command();
       assert.ok(cmd.startsWith(`cd ${shellEscape(f.dir)} && ${env} pi `));
@@ -5793,7 +5794,7 @@ describe("subagent discovery", () => {
       const allowlist = testApi.buildSubagentToolAllowlist(worker.tools, { grantSpawning: true });
       assert.ok(allowlist, "expected an allowlist");
       const tools = new Set(allowlist!.split(","));
-      for (const t of ["subagent", "subagent_message", "subagents_list", "subagent_status"]) {
+      for (const t of ["subagent", "subagent_message", "subagent_stop", "subagents_list", "subagent_status"]) {
         assert.ok(tools.has(t), `expected spawning tool ${t} in worker allowlist`);
       }
       assert.ok(tools.has("bash"), "expected worker to keep bash");
@@ -8463,6 +8464,176 @@ describe("durable result publication", () => {
   });
 });
 
+describe("native abort request", () => {
+  it("rejects FIFO, hardlink and records that grow past the bounded read", async () => {
+    const { startNativeReceiver, sendNativeAbortRequest } = await import("../pi-extension/subagents/native-messaging.ts");
+    const dir = realpathSync(createTestDir()), sessionFile = join(dir, "child.jsonl");
+    const receiver = startNativeReceiver({ sessionFile, attempt: "a", send() {}, abortRequest() {}, onError() {}, intervalMs: 10000 });
+    const manifest = join(`${sessionFile}.native-messaging`, "current.json"), originalStat = fs.fstatSync;
+    try {
+      const saved = readFileSync(manifest); unlinkSync(manifest); execFileSync("mkfifo", [manifest]); chmodSync(manifest, 0o600);
+      await assert.rejects(sendNativeAbortRequest({ sessionFile, attempt: "a" }), /unsafe/i);
+      unlinkSync(manifest); writeFileSync(manifest, saved, { mode: 0o600 });
+      const alias = join(dir, "alias"); linkSync(manifest, alias);
+      await assert.rejects(sendNativeAbortRequest({ sessionFile, attempt: "a" }), /unsafe/i); unlinkSync(alias);
+      appendFileSync(manifest, " ".repeat(41 * 1024));
+      fs.fstatSync = ((fd: any, ...args: any[]) => { const st = originalStat(fd, ...args); return Object.assign(Object.create(Object.getPrototypeOf(st)), st, { size: 1 }); }) as typeof fs.fstatSync; syncBuiltinESMExports();
+      await assert.rejects(sendNativeAbortRequest({ sessionFile, attempt: "a" }), /size limit/i);
+    } finally { fs.fstatSync = originalStat; syncBuiltinESMExports(); receiver.stop(); rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("rejects idle, unsupported, stale-turn and cancelled requests without invocation", async () => {
+    const { startNativeReceiver, sendNativeAbortRequest } = await import("../pi-extension/subagents/native-messaging.ts");
+    const dir = realpathSync(createTestDir()), sessionFile = join(dir, "child.jsonl"); let calls = 0;
+    const receiver = startNativeReceiver({ sessionFile, attempt: "a", send() {}, abortRequest() { calls++; }, onError() {}, intervalMs: 10000 });
+    try {
+      await assert.rejects(sendNativeAbortRequest({ sessionFile, attempt: "a" }), /idle|stale/i);
+      const controller = new AbortController(); controller.abort();
+      await assert.rejects(sendNativeAbortRequest({ sessionFile, attempt: "a", signal: controller.signal }), /before publication/i);
+      receiver.setAbortActive(true);
+      const pending = sendNativeAbortRequest({ sessionFile, attempt: "a", timeoutMs: 1000 });
+      receiver.setAbortActive(false); receiver.setAbortActive(true);
+      await receiver.scan(); await assert.rejects(pending, /idle|stale/i);
+      assert.equal(calls, 0);
+      const manifestPath = join(`${sessionFile}.native-messaging`, "current.json");
+      const manifest = JSON.parse(readFileSync(manifestPath, "utf8")); manifest.capabilities = []; writeFileSync(manifestPath, JSON.stringify(manifest));
+      await assert.rejects(sendNativeAbortRequest({ sessionFile, attempt: "a" }), /support/i);
+      assert.equal(calls, 0);
+    } finally { receiver.stop(); rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("stops its owned timer and leaves published requests uncertain on shutdown", async () => {
+    const { startNativeReceiver, sendNativeAbortRequest } = await import("../pi-extension/subagents/native-messaging.ts");
+    const dir = realpathSync(createTestDir()), sessionFile = join(dir, "child.jsonl"); let calls = 0, errors = 0;
+    const receiver = startNativeReceiver({ sessionFile, attempt: "a", send() {}, abortRequest() { calls++; }, onError() { errors++; }, intervalMs: 1 });
+    try {
+      receiver.setAbortActive(true);
+      const pending = sendNativeAbortRequest({ sessionFile, attempt: "a", timeoutMs: 35 });
+      receiver.stop();
+      await assert.rejects(pending, /timed out.*uncertain/i);
+      await receiver.scan(); assert.equal(calls, 0); assert.equal(errors, 0);
+    } finally { receiver.stop(); rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("rejects misplaced and malformed v3 fields in each durable role", async () => {
+    const { startNativeReceiver, sendNativeAbortRequest } = await import("../pi-extension/subagents/native-messaging.ts");
+    for (const role of ["envelope", "intent", "claim", "receipt"] as const) {
+      const dir = realpathSync(createTestDir()), sessionFile = join(dir, "child.jsonl"); let calls = 0;
+      const receiver = startNativeReceiver({ sessionFile, attempt: "a", send() {}, abortRequest() { calls++; }, onError() {}, intervalMs: 10000 });
+      const cancel = new AbortController(); let settled: Promise<unknown> | undefined;
+      try {
+        receiver.setAbortActive(true); const pending = sendNativeAbortRequest({ sessionFile, attempt: "a", signal: cancel.signal, timeoutMs: 300 }); settled = pending.catch(() => undefined);
+        const root = `${sessionFile}.native-messaging`, manifest = JSON.parse(readFileSync(join(root, "current.json"), "utf8")), store = join(root, manifest.incarnation), slot = join(store, "0");
+        const envelope = JSON.parse(readFileSync(join(slot, "envelope.json"), "utf8"));
+        if (role !== "envelope") await receiver.scan();
+        const path = role === "intent" ? join(root, `id-${envelope.id}.json`) : join(slot, `${role}.json`);
+        const record = JSON.parse(readFileSync(path, "utf8"));
+        Object.assign(record, role === "envelope" ? { state: "bogus", status: "abort-invoked", reason: { injected: true } } : role === "receipt" ? { reason: { injected: true } } : { status: "abort-invoked" });
+        writeFileSync(path, JSON.stringify(record));
+        if (role !== "envelope") { mkdirSync(join(store, "1"), { mode: 0o700 }); writeFileSync(join(store, "1", "envelope.json"), JSON.stringify(envelope), { mode: 0o600 }); }
+        await assert.rejects(receiver.scan(), /malformed|conflicting/i);
+        assert.equal(calls, role === "envelope" ? 0 : 1, `${role} must not dispatch or replay`);
+        if (role === "envelope") assert.equal(existsSync(join(slot, "claim.json")), false);
+        else assert.equal(existsSync(join(store, "1", "claim.json")), false);
+      } finally { cancel.abort(); await settled; receiver.stop(); rmSync(dir, { recursive: true, force: true }); }
+    }
+  });
+  it("classifies manifest validation failures before SDK invocation", async () => {
+    const { startNativeReceiver, sendNativeAbortRequest } = await import("../pi-extension/subagents/native-messaging.ts");
+    for (const failure of ["EACCES", "EIO", "malformed"]) {
+      const dir = realpathSync(createTestDir()), sessionFile = join(dir, "child.jsonl"); let calls = 0; const errors: Error[] = [];
+      const receiver = startNativeReceiver({ sessionFile, attempt: "a", send() {}, abortRequest() { calls++; }, onError(e) { errors.push(e); }, intervalMs: 10000, readAbortManifest() {
+        if (failure === "malformed") return { version: 99 };
+        throw Object.assign(new Error("private detail"), { code: failure });
+      } });
+      try {
+        receiver.setAbortActive(true); const pending = sendNativeAbortRequest({ sessionFile, attempt: "a", timeoutMs: 300 });
+        await receiver.scan();
+        await assert.rejects(pending, (e: Error) => /receiver validation failed.*SDK not invoked/.test(e.message) && !e.message.includes("private detail") && (failure === "malformed" || e.message.includes(failure)));
+        assert.equal(calls, 0); assert.equal(errors[0]?.message, "Native receiver validation failed");
+        assert.ok(errors[0]?.cause instanceof Error); await receiver.scan(); assert.equal(calls, 0);
+      } finally { receiver.stop(); rmSync(dir, { recursive: true, force: true }); }
+    }
+  });
+  it("does not downgrade malformed control envelopes or retry after a deadline", async () => {
+    const { startNativeReceiver, sendNativeAbortRequest } = await import("../pi-extension/subagents/native-messaging.ts");
+    const dir = realpathSync(createTestDir()), sessionFile = join(dir, "child.jsonl"); let calls = 0, messages = 0;
+    const receiver = startNativeReceiver({ sessionFile, attempt: "a", send() { messages++; }, abortRequest() { calls++; }, onError() {}, intervalMs: 10000 });
+    try {
+      receiver.setAbortActive(true);
+      const pending = sendNativeAbortRequest({ sessionFile, attempt: "a", timeoutMs: 25 });
+      await assert.rejects(pending, /timed out.*uncertain/i);
+      const manifest = JSON.parse(readFileSync(join(`${sessionFile}.native-messaging`, "current.json"), "utf8"));
+      const path = join(`${sessionFile}.native-messaging`, manifest.incarnation, "0", "envelope.json");
+      const envelope = JSON.parse(readFileSync(path, "utf8"));
+      writeFileSync(path, JSON.stringify({ ...envelope, version: 1, kind: undefined, message: "not control" }));
+      await assert.rejects(receiver.scan(), /malformed/i); assert.equal(calls, 0); assert.equal(messages, 0);
+      writeFileSync(path, JSON.stringify(envelope)); await receiver.scan(); await receiver.scan();
+      assert.equal(calls, 1);
+    } finally { receiver.stop(); rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("reports post-publication cancellation as uncertain rather than revoking the request", async () => {
+    const { startNativeReceiver, sendNativeAbortRequest } = await import("../pi-extension/subagents/native-messaging.ts");
+    const dir = realpathSync(createTestDir()), sessionFile = join(dir, "child.jsonl"), cancel = new AbortController(); let calls = 0;
+    const receiver = startNativeReceiver({ sessionFile, attempt: "a", send() {}, abortRequest() { calls++; }, onError() {}, intervalMs: 10000 });
+    try {
+      receiver.setAbortActive(true);
+      const pending = sendNativeAbortRequest({ sessionFile, attempt: "a", signal: cancel.signal });
+      cancel.abort(); await assert.rejects(pending, /uncertain.*not revoked/i);
+      assert.equal(getEventListeners(cancel.signal, "abort").length, 0);
+      await receiver.scan(); assert.equal(calls, 1);
+    } finally { receiver.stop(); rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("does not reinvoke a repeated identity across slots or receiver replacement", async () => {
+    const { startNativeReceiver, sendNativeAbortRequest } = await import("../pi-extension/subagents/native-messaging.ts");
+    const dir = realpathSync(createTestDir()), sessionFile = join(dir, "child.jsonl"), root = `${sessionFile}.native-messaging`; let calls = 0;
+    const make = () => startNativeReceiver({ sessionFile, attempt: "a", send() {}, abortRequest() { calls++; }, onError() {}, intervalMs: 10000 });
+    const first = make(); let second: ReturnType<typeof make> | undefined;
+    try {
+      first.setAbortActive(true);
+      const pending = sendNativeAbortRequest({ sessionFile, attempt: "a", timeoutMs: 1000 });
+      await first.scan(); await pending;
+      const manifest = JSON.parse(readFileSync(join(root, "current.json"), "utf8"));
+      const envelope = JSON.parse(readFileSync(join(root, manifest.incarnation, "0", "envelope.json"), "utf8"));
+      const duplicate = join(root, manifest.incarnation, "1"); mkdirSync(duplicate, { mode: 0o700 }); writeFileSync(join(duplicate, "envelope.json"), JSON.stringify(envelope), { mode: 0o600 });
+      await first.scan(); assert.equal(calls, 1); first.stop();
+      second = make(); second.setAbortActive(true);
+      const newer = JSON.parse(readFileSync(join(root, "current.json"), "utf8"));
+      const slot = join(root, newer.incarnation, "0"); mkdirSync(slot, { mode: 0o700 });
+      writeFileSync(join(slot, "envelope.json"), JSON.stringify({ ...envelope, incarnation: newer.incarnation, turn: newer.abortTurn }), { mode: 0o600 });
+      await assert.rejects(second.scan(), /conflicting/i); assert.equal(calls, 1);
+    } finally { first.stop(); second?.stop(); rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("does not replay after a receipt write failure", async () => {
+    const { startNativeReceiver, sendNativeAbortRequest } = await import("../pi-extension/subagents/native-messaging.ts");
+    const dir = realpathSync(createTestDir()), sessionFile = join(dir, "child.jsonl"), cancel = new AbortController(); let calls = 0;
+    const receiver = startNativeReceiver({ sessionFile, attempt: "a", send() {}, abortRequest() { calls++; }, onError() {}, intervalMs: 10000 });
+    const original = fs.linkSync; let pending: Promise<any> | undefined;
+    try {
+      receiver.setAbortActive(true);
+      pending = sendNativeAbortRequest({ sessionFile, attempt: "a", signal: cancel.signal }).catch((e: Error) => e);
+      fs.linkSync = ((a: any, b: any) => { if (String(b).endsWith("receipt.json")) throw Object.assign(new Error("injected"), { code: "EIO" }); return original(a, b); }) as typeof fs.linkSync; syncBuiltinESMExports();
+      await assert.rejects(receiver.scan(), /injected/); assert.equal(calls, 1);
+      fs.linkSync = original; syncBuiltinESMExports();
+      await receiver.scan(); assert.equal(calls, 1);
+      cancel.abort(); assert.match((await pending).message, /uncertain/i);
+    } finally { fs.linkSync = original; syncBuiltinESMExports(); cancel.abort(); await pending; receiver.stop(); rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("invokes the receiver callback once and returns an invocation-only receipt", async () => {
+    const { startNativeReceiver, sendNativeAbortRequest } = await import("../pi-extension/subagents/native-messaging.ts");
+    const dir = realpathSync(createTestDir()), sessionFile = join(dir, "child.jsonl");
+    let invoked = 0;
+    const receiver = startNativeReceiver({ sessionFile, attempt: "a", send() {}, abortRequest() { invoked++; }, onError() {}, intervalMs: 10000 });
+    try {
+      receiver.setAbortActive(true);
+      const pending = sendNativeAbortRequest({ sessionFile, attempt: "a", timeoutMs: 1000 });
+      await receiver.scan();
+      const receipt = await pending;
+      assert.equal(receipt.status, "abort-invoked");
+      assert.equal(invoked, 1);
+      await receiver.scan();
+      assert.equal(invoked, 1);
+    } finally { receiver.stop(); rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
 describe("correlated native questions", () => {
   it("retains old incarnations, rejects older receiver capability and malformed notification", async () => {
     const { startNativeReceiver, sendNativeMessage, publishQuestionNotification, claimQuestionNotification } = await import("../pi-extension/subagents/native-messaging.ts");
@@ -8758,6 +8929,103 @@ describe("native messaging production protocol", () => {
 
 
 describe("native messaging registered routing", () => {
+  it("does not advertise abort for snapshot contexts while preserving guidance", async () => {
+    const { sendNativeAbortRequest, sendNativeMessage } = await import("../pi-extension/subagents/native-messaging.ts");
+    const dir = realpathSync(createTestDir()), sessionFile = join(dir, "child.jsonl"), savedSession = process.env.PI_SUBAGENT_SESSION, savedId = process.env.PI_SUBAGENT_ID;
+    Object.assign(process.env, { PI_SUBAGENT_SESSION: sessionFile, PI_SUBAGENT_ID: "snapshot" });
+    const handlers = new Map<string, Function[]>();
+    const emit = async (name: string, ...args: any[]) => { for (const fn of handlers.get(name) ?? []) await fn(...args); };
+    const controller = new AbortController(); let dispatched = "", signalDispatched!: () => void;
+    const observed = new Promise<void>(resolve => { signalDispatched = resolve; });
+    const ctx = { signal: controller.signal, sessionManager: { getSessionFile: () => sessionFile }, ui: { setWidget() {} }, isIdle: () => false, abort() { throw new Error("must not abort"); } };
+    const child = { on(name: string, fn: Function) { handlers.set(name, [...(handlers.get(name) ?? []), fn]); }, registerTool() {}, registerShortcut() {}, getAllTools() { return []; }, sendUserMessage(text: string) { dispatched = text; signalDispatched(); } } as any;
+    try {
+      subagentDoneExtension(child); await emit("session_start", {}, ctx); await emit("agent_start", {}, ctx);
+      await assert.rejects(sendNativeAbortRequest({ sessionFile, attempt: "snapshot" }), /does not support/i);
+      const manifest = JSON.parse(readFileSync(join(`${sessionFile}.native-messaging`, "current.json"), "utf8"));
+      assert.equal(existsSync(join(`${sessionFile}.native-messaging`, manifest.incarnation, "0")), false);
+      const pending = sendNativeMessage({ sessionFile, attempt: "snapshot", message: "guidance", timeoutMs: 1000 });
+      await observed; await emit("message_end", { message: { role: "user", content: [{ type: "text", text: dispatched }] } });
+      assert.equal((await pending).status, "runtime-observed");
+      const throwingCtx = { ...ctx, get signal() { throw new Error("private getter detail"); } };
+      await emit("agent_start", {}, throwingCtx);
+      const observedAgain = new Promise<void>(resolve => { signalDispatched = resolve; });
+      const another = sendNativeMessage({ sessionFile, attempt: "snapshot", message: "still available", timeoutMs: 1000 });
+      await observedAgain; await emit("message_end", { message: { role: "user", content: [{ type: "text", text: dispatched }] } });
+      assert.equal((await another).status, "runtime-observed");
+    } finally { await emit("session_shutdown", {}, ctx); restoreEnvVar("PI_SUBAGENT_SESSION", savedSession); restoreEnvVar("PI_SUBAGENT_ID", savedId); rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("routes public abort to the active child context without resolving a question", async () => {
+    const dir = realpathSync(createTestDir()), sessionFile = join(dir, "child.jsonl");
+    const savedSession = process.env.PI_SUBAGENT_SESSION, savedId = process.env.PI_SUBAGENT_ID;
+    process.env.PI_SUBAGENT_SESSION = sessionFile; process.env.PI_SUBAGENT_ID = "abort-attempt";
+    const handlers = new Map<string, Function[]>(), tools: any[] = [];
+    const emit = async (name: string, ...args: any[]) => { for (const fn of handlers.get(name) ?? []) await fn(...args); };
+    let invocations = 0, idle = false, currentFile = sessionFile, failAbort = false;
+    const cooperative = new AbortController(), watcher = new AbortController();
+    let currentRun = cooperative;
+    const ctx = { sessionManager: { getSessionFile: () => currentFile }, ui: { setWidget() {} }, isIdle: () => idle, get signal() { return currentRun.signal; }, abort() { invocations++; if (failAbort) throw new Error("sensitive SDK error"); currentRun.abort(); } };
+    const child = { on(name: string, fn: Function) { handlers.set(name, [...(handlers.get(name) ?? []), fn]); }, registerTool(t: any) { tools.push(t); }, registerShortcut() {}, getAllTools() { return []; }, sendUserMessage() { throw new Error("unexpected guidance"); } } as any;
+    const map = (subagentsModule.__test__ as any).runningSubagents as Map<string, any>, parent = createMockExtensionApi();
+    try {
+      subagentDoneExtension(child); await emit("session_start", {}, ctx); await emit("agent_start", {}, ctx);
+      subagentsModule.default(parent.api);
+      map.set("abort-attempt", { id: "abort-attempt", parentSessionId: "parent", name: "native-test", sessionFile, cli: "pi", abortController: watcher });
+      const question = await tools.find(t => t.name === "ask_question").execute("q", { question: "Which?" });
+      const tool = parent.registeredTools.find((t: any) => t.name === "subagent_stop");
+      const invoke = (args: any, parentId = "parent") => tool.execute("id", args, undefined, undefined, { sessionManager: { getSessionId: () => parentId } });
+      // Core run B starts while A's queued agent_end and B's agent_start are
+      // deliberately withheld. The published turn is still A's, not B's.
+      const runB = new AbortController(); currentRun = runB;
+      await assert.rejects(invoke({ name: "native-test", action: "abort-request" }), /idle|stale/i);
+      assert.equal(invocations, 0); assert.equal(runB.signal.aborted, false);
+      // Publish an A request, then process an old delayed start while B is
+      // current. Its new nonce binds B and cannot authorize the A request.
+      currentRun = cooperative;
+      const { sendNativeAbortRequest } = await import("../pi-extension/subagents/native-messaging.ts");
+      const oldRequest = sendNativeAbortRequest({ sessionFile, attempt: "abort-attempt", timeoutMs: 1000 });
+      currentRun = runB; await emit("agent_start", {}, ctx);
+      await assert.rejects(oldRequest, /idle|stale/i);
+      assert.equal(invocations, 0); assert.equal(runB.signal.aborted, false);
+      const newRequest = await invoke({ name: "native-test", action: "abort-request" });
+      assert.equal(newRequest.details.status, "abort-invoked"); assert.equal(runB.signal.aborted, true);
+      await assert.rejects(invoke({ name: "native-test", action: "abort-request" }), /idle|stale/i);
+      await emit("agent_end", { messages: [] }, ctx); // delayed old end is fail-closed
+      await assert.rejects(invoke({ name: "native-test", action: "abort-request" }), /idle|stale/i);
+      invocations = 0; currentRun = cooperative; await emit("agent_start", {}, ctx);
+      await assert.rejects(invoke({ name: "native-test" }), /explicit/i);
+      await assert.rejects(invoke({ name: "native-test", action: "kill" }), /explicit/i);
+      await assert.rejects(invoke({ name: "missing", action: "abort-request" }), /currently tracked/i);
+      await assert.rejects(invoke({ name: "native-test", action: "abort-request" }, "other-parent"), /currently tracked/i);
+      const manifestPath = join(`${sessionFile}.native-messaging`, "current.json");
+      const savedManifest = readFileSync(manifestPath, "utf8"), oldManifest = JSON.parse(savedManifest); oldManifest.capabilities = ["correlated-questions-v2"];
+      writeFileSync(manifestPath, JSON.stringify(oldManifest));
+      await assert.rejects(invoke({ name: "native-test", action: "abort-request" }), /support/i);
+      writeFileSync(manifestPath, savedManifest);
+      idle = true; await assert.rejects(invoke({ name: "native-test", action: "abort-request" }), /idle|stale/i); idle = false;
+      currentFile = join(dir, "other.jsonl"); await assert.rejects(invoke({ name: "native-test", action: "abort-request" }), /idle|stale/i); currentFile = sessionFile;
+      const cooperativeTool = new Promise<string>(resolve => cooperative.signal.addEventListener("abort", () => resolve("aborted"), { once: true }));
+      const result = await invoke({ name: "native-test", action: "abort-request" });
+      assert.equal(result.details.status, "abort-invoked"); assert.equal(invocations, 1); assert.equal(await cooperativeTool, "aborted");
+      assert.equal(map.has("abort-attempt"), true, "abort must not clear running child"); assert.equal(watcher.signal.aborted, false);
+      const manifest = JSON.parse(readFileSync(join(`${sessionFile}.native-messaging`, "current.json"), "utf8"));
+      const q = JSON.parse(readFileSync(join(`${sessionFile}.native-messaging`, manifest.incarnation, `question-${question.details.questionId}.json`), "utf8"));
+      assert.equal(q.state, "pending");
+      currentRun = new AbortController(); await emit("agent_start", {}, ctx);
+      failAbort = true;
+      await assert.rejects(invoke({ name: "native-test", action: "abort-request" }), (e: Error) => /SDK dispatch failed/i.test(e.message) && !/sensitive/.test(e.message));
+      assert.equal(invocations, 2); failAbort = false;
+      await emit("session_before_switch", {}, ctx);
+      await assert.rejects(invoke({ name: "native-test", action: "abort-request" }), /idle|stale/i);
+      await emit("agent_start", {}, ctx); await emit("agent_end", { messages: [] }, ctx);
+      await assert.rejects(invoke({ name: "native-test", action: "abort-request" }), /idle|stale/i);
+      map.set("abort-attempt", { id: "abort-attempt", parentSessionId: "parent", name: "native-test", sessionFile, cli: "other" });
+      await assert.rejects(invoke({ name: "native-test", action: "abort-request" }), /native Pi/);
+      assert.equal(invocations, 2);
+    } finally {
+      await emit("session_shutdown", {}); map.delete("abort-attempt"); restoreEnvVar("PI_SUBAGENT_SESSION", savedSession); restoreEnvVar("PI_SUBAGENT_ID", savedId); rmSync(dir, { recursive: true, force: true });
+    }
+  });
   it("notifies an agentless child's registered question without accepting mismatched identities", async () => {
     const dir = realpathSync(createTestDir()), sessionFile = join(dir, "child.jsonl");
     const keys = ["PI_SUBAGENT_SESSION", "PI_SUBAGENT_ID", "PI_SUBAGENT_NAME", "PI_SUBAGENT_AGENT"] as const, saved = keys.map(k => process.env[k]);

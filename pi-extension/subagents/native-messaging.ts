@@ -1,13 +1,14 @@
 import { randomUUID } from "node:crypto";
-import { constants, closeSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, linkSync, unlinkSync, writeFileSync } from "node:fs";
+import { constants, closeSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, linkSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 
 const LIMIT = 128;
 const MAX_MESSAGE = 16 * 1024;
 const MAX_RECORD = 40 * 1024;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
-type Identity = { version: 1 | 2; sessionFile: string; attempt: string; incarnation: string };
-type Envelope = Identity & { id: string; message: string; kind?: "reply"; questionId?: string };
+type Identity = { version: 1 | 2 | 3; sessionFile: string; attempt: string; incarnation: string };
+type Envelope = Identity & { id: string; message?: string; kind?: "reply" | "abort-request"; questionId?: string; turn?: string };
+export class NativeAbortIdleError extends Error {}
 type Question = Identity & { version: 2; questionId: string; name: string; agent: string; question: string; state: "pending" | "answered"; answerId?: string };
 export class NativeQuestionPendingError extends Error {}
 
@@ -38,12 +39,20 @@ function present(path: string) {
   try { lstatSync(path); return true; } catch (e: any) { if (e.code === "ENOENT") return false; throw e; }
 }
 function readRecord(path: string): any {
-  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  if (typeof constants.O_NOFOLLOW !== "number" || constants.O_NOFOLLOW === 0 || typeof constants.O_NONBLOCK !== "number" || constants.O_NONBLOCK === 0) throw new Error("Native messaging requires no-follow and nonblocking file opens");
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const st = fstatSync(fd);
     if (!st.isFile() || st.nlink !== 1 || (st.mode & 0o077) !== 0 || (typeof process.getuid === "function" && st.uid !== process.getuid()) || st.size > MAX_RECORD) throw new Error("Unsafe native messaging record");
-    const text = readFileSync(fd, "utf8");
-    try { return JSON.parse(text); } catch { throw new Error("Malformed native messaging JSON record"); }
+    const bytes = Buffer.allocUnsafe(MAX_RECORD + 1);
+    let length = 0;
+    while (length < bytes.length) {
+      const count = readSync(fd, bytes, length, bytes.length - length, null);
+      if (count === 0) break;
+      length += count;
+    }
+    if (length > MAX_RECORD) throw new Error("Unsafe native messaging record: size limit exceeded");
+    try { return JSON.parse(bytes.toString("utf8", 0, length)); } catch { throw new Error("Malformed native messaging JSON record"); }
   } finally { closeSync(fd); }
 }
 function encodedRecord(value: unknown) {
@@ -63,14 +72,28 @@ function publish(path: string, value: unknown, replace = false) {
   } catch (e) { try { unlinkSync(temp); } catch {} throw e; }
 }
 function validIdentity(value: any, expected: { sessionFile: string; attempt: string }): value is Identity {
-  return value && (value.version === 1 || value.version === 2) && value.sessionFile === expected.sessionFile && value.attempt === expected.attempt && typeof value.incarnation === "string" && UUID.test(value.incarnation);
+  return value && (value.version === 1 || value.version === 2 || value.version === 3) && value.sessionFile === expected.sessionFile && value.attempt === expected.attempt && typeof value.incarnation === "string" && UUID.test(value.incarnation);
+}
+const controlKeys = ["version", "sessionFile", "attempt", "incarnation", "id", "kind", "turn"];
+const safeCodes = ["EACCES", "EPERM", "ENOENT", "EIO", "EROFS", "EMFILE", "ENFILE", "ELOOP"];
+function controlCore(value: any, expected: Identity): boolean {
+  return !!validIdentity(value, expected) && value.version === 3 && value.incarnation === expected.incarnation && typeof value.id === "string" && UUID.test(value.id) && value.kind === "abort-request" && typeof value.turn === "string" && UUID.test(value.turn);
+}
+function controlRole(value: any, expected: Identity, role: "envelope" | "intent" | "claim" | "receipt"): boolean {
+  if (!controlCore(value, expected)) return false;
+  const extras = role === "envelope" ? [] : role === "receipt" ? ["status", "reason", "code"] : ["state"];
+  if (!Object.keys(value).every(k => [...controlKeys, ...extras].includes(k))) return false;
+  if (role === "intent" || role === "claim") return value.state === "dispatching";
+  if (role === "receipt") return value.status === "abort-invoked" ? value.reason === undefined && value.code === undefined : value.status === "failed" && ["idle-or-stale", "sdk-error", "receiver-validation"].includes(value.reason) && (value.code === undefined || (value.reason === "receiver-validation" && safeCodes.includes(value.code)));
+  return true;
 }
 function validEnvelope(value: any, expected: Identity): value is Envelope {
-  return validIdentity(value, expected) && value.incarnation === expected.incarnation && typeof value.id === "string" && UUID.test(value.id) && typeof value.message === "string" && Buffer.byteLength(value.message) <= MAX_MESSAGE && value.message.length > 0 && (value.version === 1 ? value.kind === undefined && value.questionId === undefined : value.kind === "reply" && typeof value.questionId === "string" && UUID.test(value.questionId));
+  return value?.version === 3 ? controlRole(value, expected, "envelope") : validIdentity(value, expected) && value.incarnation === expected.incarnation && typeof value.id === "string" && UUID.test(value.id) && value.turn === undefined && typeof value.message === "string" && Buffer.byteLength(value.message) <= MAX_MESSAGE && value.message.length > 0 && (value.version === 1 ? value.kind === undefined && value.questionId === undefined : value.kind === "reply" && typeof value.questionId === "string" && UUID.test(value.questionId));
 }
 function rootPath(sessionFile: string) { return `${sessionFile}.native-messaging`; }
 function payload(e: Envelope) { return `[native-message ${e.id}]\n${e.message}`; }
-function same(a: Envelope, b: any) { return validEnvelope(b, a) && a.version === b.version && a.kind === b.kind && a.questionId === b.questionId && a.id === b.id && a.message === b.message; }
+function same(a: Envelope, b: any) { return (a.version === 3 ? controlCore(b, a) : validEnvelope(b, a)) && a.version === b.version && a.kind === b.kind && a.questionId === b.questionId && a.turn === b.turn && a.id === b.id && a.message === b.message; }
+function roleOK(envelope: Envelope, record: any, role: "intent" | "claim" | "receipt") { return envelope.version !== 3 || controlRole(record, envelope, role); }
 function questionPath(store: string, id: string) { return join(store, `question-${id}.json`); }
 function readQuestion(store: string, expected: Identity, id: string): Question {
   if (!UUID.test(id)) throw new Error("Invalid question ID");
@@ -90,7 +113,7 @@ function requirePending(store: string, expected: Identity, id: string) {
   return q;
 }
 
-export function startNativeReceiver(options: { sessionFile: string; attempt: string; send: (text: string, kind?: "reply") => void; onAnswered?: (questionId: string) => void; onError: (error: Error) => void; intervalMs?: number }) {
+export function startNativeReceiver(options: { sessionFile: string; attempt: string; send: (text: string, kind?: "reply") => void; abortRequest?: () => void; onAnswered?: (questionId: string) => void; onError: (error: Error) => void; intervalMs?: number; readAbortManifest?: (path: string) => unknown }) {
   const target = identity(options.sessionFile, options.attempt);
   const root = rootPath(target.sessionFile);
   ensureDir(root);
@@ -101,7 +124,10 @@ export function startNativeReceiver(options: { sessionFile: string; attempt: str
   const current: Identity = { version: 1, ...target, incarnation: randomUUID() };
   const store = join(root, current.incarnation);
   mkdirSync(store, { mode: 0o700 }); directory(store); syncDir(root);
-  publish(join(root, "current.json"), { ...current, capabilities: ["correlated-questions-v2"] }, true);
+  const capabilities = ["correlated-questions-v2", ...(options.abortRequest ? ["abort-request-v1"] : [])];
+  let turn: string | undefined;
+  const publishManifest = () => publish(join(root, "current.json"), { ...current, capabilities, ...(turn ? { abortTurn: turn } : {}) }, true);
+  publishManifest();
   const pending = new Map<string, { envelope: Envelope; path: string }>();
   let stopped = false, scanning = false;
   async function scan() {
@@ -130,16 +156,16 @@ export function startNativeReceiver(options: { sessionFile: string; attempt: str
         if (hasReceipt && !claimed) throw new Error("Malformed or mismatched native receipt: claim missing");
         if (claimed) {
           const claim = readRecord(join(path, "claim.json"));
-          if (!same(envelope, claim) || claim.state !== "dispatching") throw new Error("Malformed or mismatched native claim");
-          const intent = readRecord(join(store, `id-${envelope.id}.json`));
-          if (!same(envelope, intent) || intent.state !== "dispatching") throw new Error("Conflicting native message identity");
+          if (!same(envelope, claim) || !roleOK(envelope, claim, "claim") || claim.state !== "dispatching") throw new Error("Malformed or mismatched native claim");
+          const intent = readRecord(join(envelope.kind === "abort-request" ? root : store, `id-${envelope.id}.json`));
+          if (!same(envelope, intent) || !roleOK(envelope, intent, "intent") || intent.state !== "dispatching") throw new Error("Conflicting native message identity");
           if (envelope.kind === "reply") {
             const replyIntent = readRecord(join(store, `reply-${envelope.questionId}.json`));
             if (!same(envelope, replyIntent) || replyIntent.state !== "reply-intent") throw new Error("Conflicting native question reply intent");
           }
           if (hasReceipt) {
             const receipt = readRecord(join(path, "receipt.json"));
-            if (!same(envelope, receipt) || !["runtime-observed", "failed"].includes(receipt.status)) throw new Error("Malformed or mismatched native receipt");
+            if (!same(envelope, receipt) || !roleOK(envelope, receipt, "receipt") || !(envelope.kind === "abort-request" ? ["abort-invoked", "failed"] : ["runtime-observed", "failed"]).includes(receipt.status)) throw new Error("Malformed or mismatched native receipt");
             if (envelope.kind === "reply" && receipt.status === "runtime-observed") {
               const q = readQuestion(store, current, envelope.questionId!);
               if (q.state !== "answered" || q.answerId !== envelope.id) throw new Error("Mismatched answered question evidence");
@@ -151,10 +177,10 @@ export function startNativeReceiver(options: { sessionFile: string; attempt: str
       for (const { path, envelope, claimed } of slots) {
         if (stopped) break;
         if (claimed) continue;
-        const intentPath = join(store, `id-${envelope.id}.json`);
+        const intentPath = join(envelope.kind === "abort-request" ? root : store, `id-${envelope.id}.json`);
         if (present(intentPath)) {
           const intent = readRecord(intentPath);
-          if (!same(envelope, intent) || intent.state !== "dispatching") throw new Error("Conflicting native message identity");
+          if (!same(envelope, intent) || !roleOK(envelope, intent, "intent") || intent.state !== "dispatching") throw new Error("Conflicting native message identity");
           continue;
         }
         if (envelope.kind === "reply") {
@@ -168,11 +194,35 @@ export function startNativeReceiver(options: { sessionFile: string; attempt: str
         catch (e: any) {
           if (e.code !== "EEXIST") throw e;
           const intent = readRecord(intentPath);
-          if (!same(envelope, intent) || intent.state !== "dispatching") throw new Error("Conflicting native message identity");
+          if (!same(envelope, intent) || !roleOK(envelope, intent, "intent") || intent.state !== "dispatching") throw new Error("Conflicting native message identity");
           continue;
         }
         try { publish(join(path, "claim.json"), { ...envelope, state: "dispatching" }); }
         catch (e: any) { if (e.code === "EEXIST") continue; throw e; }
+        if (envelope.kind === "abort-request") {
+          let latest: any;
+          try {
+            latest = (options.readAbortManifest ?? readRecord)(join(root, "current.json"));
+            if (!validIdentity(latest, current) || latest.version !== 1 || !Array.isArray(latest.capabilities) || !latest.capabilities.every((capability: unknown) => typeof capability === "string") || !latest.capabilities.includes("abort-request-v1") || (latest.abortTurn !== undefined && (typeof latest.abortTurn !== "string" || !UUID.test(latest.abortTurn)))) throw new Error("Malformed native receiver manifest");
+          } catch (e) {
+            const code = (e as NodeJS.ErrnoException)?.code;
+            publish(join(path, "receipt.json"), { ...envelope, status: "failed", reason: "receiver-validation", ...(typeof code === "string" && safeCodes.includes(code) ? { code } : {}) });
+            options.onError(new Error("Native receiver validation failed", { cause: e }));
+            continue;
+          }
+          if (latest.incarnation !== current.incarnation || latest.abortTurn !== turn || !options.abortRequest || !turn || envelope.turn !== turn) {
+            publish(join(path, "receipt.json"), { ...envelope, status: "failed", reason: "idle-or-stale" });
+            continue;
+          }
+          try { options.abortRequest(); }
+          catch (e) {
+            publish(join(path, "receipt.json"), { ...envelope, status: "failed", reason: e instanceof NativeAbortIdleError ? "idle-or-stale" : "sdk-error" });
+            if (!(e instanceof NativeAbortIdleError)) options.onError(new Error("Native SDK invocation failed", { cause: e }));
+            continue;
+          }
+          publish(join(path, "receipt.json"), { ...envelope, status: "abort-invoked" });
+          continue;
+        }
         pending.set(envelope.id, { envelope, path });
         try { options.send(payload(envelope), envelope.kind); }
         catch (e) {
@@ -219,7 +269,14 @@ export function startNativeReceiver(options: { sessionFile: string; attempt: str
     publish(questionPath(store, q.questionId), q);
     return q;
   }
-  return { scan, observe, askQuestion, stop() { stopped = true; clearInterval(timer); pending.clear(); } };
+  return { scan, observe, askQuestion, setAbortActive(active: boolean) {
+    if (stopped) return;
+    directory(root); directory(store);
+    const manifest = readRecord(join(root, "current.json"));
+    if (!validIdentity(manifest, current) || manifest.version !== 1 || manifest.incarnation !== current.incarnation) throw new Error("Native receiver incarnation superseded");
+    turn = active ? randomUUID() : undefined;
+    publishManifest();
+  }, stop() { stopped = true; turn = undefined; clearInterval(timer); pending.clear(); } };
 }
 
 // Legacy signals may have older permissions, but must still be bounded regular
@@ -268,8 +325,14 @@ export function claimQuestionNotification(sessionFile: string, attempt: string, 
 }
 
 export async function sendNativeMessage(options: { sessionFile: string; attempt: string; message: string; questionId?: string; signal?: AbortSignal; timeoutMs?: number }) {
+  return sendNative(options);
+}
+export async function sendNativeAbortRequest(options: { sessionFile: string; attempt: string; signal?: AbortSignal; timeoutMs?: number }) {
+  return sendNative({ ...options, abortRequest: true });
+}
+async function sendNative(options: { sessionFile: string; attempt: string; message?: string; abortRequest?: boolean; questionId?: string; signal?: AbortSignal; timeoutMs?: number }) {
   const target = identity(options.sessionFile, options.attempt);
-  if (typeof options.message !== "string" || !options.message.trim() || Buffer.byteLength(options.message) > MAX_MESSAGE) throw new Error("Native message must be nonempty and at most 16 KiB");
+  if (!options.abortRequest && (typeof options.message !== "string" || !options.message.trim() || Buffer.byteLength(options.message) > MAX_MESSAGE)) throw new Error("Native message must be nonempty and at most 16 KiB");
   if (options.signal?.aborted) throw new Error("Native message cancelled before publication");
   const root = rootPath(target.sessionFile);
   directory(root);
@@ -277,7 +340,9 @@ export async function sendNativeMessage(options: { sessionFile: string; attempt:
   if (!validIdentity(manifest, target) || manifest.version !== 1) throw new Error("Native receiver identity mismatch or unsupported protocol");
   const store = join(root, manifest.incarnation); directory(store);
   if (options.questionId !== undefined && (!Array.isArray(manifest.capabilities) || !manifest.capabilities.includes("correlated-questions-v2"))) throw new Error("Native receiver does not support correlated question replies");
-  const envelope: Envelope = { version: options.questionId === undefined ? 1 : 2, sessionFile: manifest.sessionFile, attempt: manifest.attempt, incarnation: manifest.incarnation, id: randomUUID(), message: options.message, ...(options.questionId === undefined ? {} : { kind: "reply" as const, questionId: options.questionId }) };
+  if (options.abortRequest && (!Array.isArray(manifest.capabilities) || !manifest.capabilities.every((value: unknown) => typeof value === "string") || !manifest.capabilities.includes("abort-request-v1"))) throw new Error("Native receiver does not support abort requests");
+  if (options.abortRequest && (typeof manifest.abortTurn !== "string" || !UUID.test(manifest.abortTurn))) throw new Error("Native abort target is idle or stale");
+  const envelope: Envelope = { version: options.abortRequest ? 3 : options.questionId === undefined ? 1 : 2, sessionFile: manifest.sessionFile, attempt: manifest.attempt, incarnation: manifest.incarnation, id: randomUUID(), ...(options.abortRequest ? { kind: "abort-request" as const, turn: manifest.abortTurn } : { message: options.message, ...(options.questionId === undefined ? {} : { kind: "reply" as const, questionId: options.questionId }) }) };
   if (options.questionId !== undefined) requirePending(store, manifest, options.questionId);
   // Validate every record shape before creating a visible slot.
   for (const record of [envelope, { ...envelope, state: "dispatching" }, { ...envelope, status: "runtime-observed" }, { ...envelope, status: "failed", reason: "question-pending" }, { ...envelope, status: "failed", reason: "sdk-error" }]) encodedRecord(record);
@@ -302,10 +367,12 @@ export async function sendNativeMessage(options: { sessionFile: string; attempt:
     try {
       directory(root); directory(store); directory(path);
       receipt = readRecord(join(path, "receipt.json"));
-      if (!same(envelope, receipt) || !["runtime-observed", "failed"].includes(receipt.status)) throw new Error("Malformed or mismatched native receipt");
+      if (!same(envelope, receipt) || !roleOK(envelope, receipt, "receipt") || !(options.abortRequest ? ["abort-invoked", "failed"] : ["runtime-observed", "failed"]).includes(receipt.status)) throw new Error("Malformed or mismatched native receipt");
     } catch (e: any) { if (e.code !== "ENOENT") throw new Error(`Native message ${envelope.id} receipt error; delivery uncertain`, { cause: e }); }
     if (receipt) {
-      if (receipt.status !== "runtime-observed") {
+      if (receipt.status !== (options.abortRequest ? "abort-invoked" : "runtime-observed")) {
+        if (receipt.reason === "idle-or-stale" && options.abortRequest) throw new Error(`Native abort request ${envelope.id} refused: target idle or stale`);
+        if (receipt.reason === "receiver-validation" && options.abortRequest) throw new Error(`Native abort request ${envelope.id} receiver validation failed${receipt.code ? ` (${receipt.code})` : ""}; SDK not invoked; inspect retained records before retrying`);
         if (receipt.reason === "question-pending") throw new Error(`Native message ${envelope.id} refused: question pending; use an explicit correlated native reply`);
         throw new Error(`Native message ${envelope.id} SDK dispatch failed; delivery may be uncertain`);
       }
@@ -315,7 +382,7 @@ export async function sendNativeMessage(options: { sessionFile: string; attempt:
           if (q.state !== "answered" || q.answerId !== envelope.id) throw new Error("Mismatched answered question evidence");
         } catch (cause) { throw new Error(`Native reply ${envelope.id} lacks matching answered evidence; delivery uncertain, inspect before retrying`, { cause }); }
       }
-      return { status: "runtime-observed" as const, id: envelope.id, attempt: envelope.attempt, incarnation: envelope.incarnation };
+      return { status: options.abortRequest ? "abort-invoked" as const : "runtime-observed" as const, id: envelope.id, attempt: envelope.attempt, incarnation: envelope.incarnation };
     }
     if (Date.now() >= deadline) throw new Error(`Native message ${envelope.id} timed out; delivery uncertain and not revoked`);
     await new Promise<void>((resolve) => {

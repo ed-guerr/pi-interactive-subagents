@@ -2,7 +2,7 @@ import type { ExtensionAPI, ExtensionContext } from "@mariozechner/pi-coding-age
 import { keyHint } from "@mariozechner/pi-coding-agent";
 import { Type, type Static } from "@sinclair/typebox";
 import { StringEnum } from "@mariozechner/pi-ai";
-import { assertLegacyQuestionReceiver, claimQuestionNotification, readQuestionSignal, sendNativeMessage } from "./native-messaging.ts";
+import { assertLegacyQuestionReceiver, claimQuestionNotification, readQuestionSignal, sendNativeMessage, sendNativeAbortRequest } from "./native-messaging.ts";
 import { Box, Text, truncateToWidth, visibleWidth } from "@mariozechner/pi-tui";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1380,6 +1380,30 @@ export default function subagentsExtension(pi: ExtensionAPI) {
     });
 
 
+
+  // An invocation receipt is not a process, descendant, or task completion.
+  pi.registerTool({
+    name: "subagent_stop",
+    label: "Request Subagent Abort",
+    description: "Request cooperative SDK abort of a currently running native Pi child. Requires explicit action abort-request. Invocation does not establish process or descendant exit, tool completion, persistence, shutdown, or rollback. Queued messages may be cleared or restored to the editor.",
+    parameters: Type.Object({ name: Type.String(), action: StringEnum(["abort-request"] as const) }),
+    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+      if (typeof params.name !== "string" || !params.name.trim() || params.action !== "abort-request") throw new Error("Provide name and explicit action abort-request; no other stop mode is supported.");
+      const name = params.name.trim();
+      const parentSessionId = ctx?.sessionManager?.getSessionId();
+      if (typeof parentSessionId !== "string" || !parentSessionId) throw new Error("Abort request requires a current parent session identity.");
+      const matches = Array.from(runningSubagents.values()).filter(r => r.name === name && r.parentSessionId === parentSessionId);
+      if (matches.length !== 1 || !(matches[0].cli === undefined || matches[0].cli === "pi")) throw new Error(`Abort request requires exactly one currently tracked native Pi child named ${JSON.stringify(name)}; no resume or terminal fallback.`);
+      const child = matches[0];
+      try {
+        const receipt = await sendNativeAbortRequest({ sessionFile: child.sessionFile, attempt: child.id, signal });
+        return { content: [{ type: "text" as const, text: `Native abort request ${receipt.id}: abort-invoked only; process, descendants, tool completion, persistence and shutdown are not established. Queued messages may be cleared or restored to the editor.` }], details: { ...receipt, name } };
+      } catch (cause) {
+        const reason = cause instanceof Error ? cause.message : "unknown error";
+        throw new Error(`Abort request for ${JSON.stringify(name)} failed or is uncertain: ${reason}. No retry or terminal fallback.`, { cause });
+      }
+    },
+  });
 
   // ── subagent_message tool ──
   pi.registerTool({

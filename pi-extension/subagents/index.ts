@@ -20,7 +20,7 @@ export { buildSubagentEnvParts } from "./launch-policy.ts";
 import { launchSubagent, preflightStructuredOutput, resolveEffectiveSessionMode, resolveLaunchBehavior, resolveEffectiveInteractive, type AgentDefaults, type SubagentSessionMode, type LaunchDependencies } from "./launch.ts";
 import { createResumeSessionGuard, resumeSubagent, resolveResumeLaunchBehavior } from "./resume.ts";
 import { createLiveSubagentRuntime } from "./live-runtime.ts";
-import { captureStructuredResultSnapshot, createStructuredResultPublicationOwner, publishWatchedResult } from "./results.ts";
+import { captureStructuredResultSnapshot, createStructuredResultPublicationOwner, PublicationSupersededError, publishWatchedResult } from "./results.ts";
 import { canonicalResultSessionPath, captureCliTranscript, watchSubagent as watchRuntimeSubagent, type RunningSubagent, type SubagentResult, type WatcherDependencies } from "./runtime.ts";
 import {
   isMuxAvailable,
@@ -635,15 +635,19 @@ function borderBottom(width: number): string {
 }
 
 function renderSubagentWidgetLines(agents: RunningSubagent[], width: number): string[] {
-  const count = agents.length;
+  const uncertain = agents.filter(agent => agent.trackingState === "retained-uncertain").length;
   const title = "Subagents";
-  const info = `${count} running`;
+  const info = `${agents.length - uncertain} active · ${uncertain} uncertain`;
 
   const lines: string[] = [borderTop(title, info, width)];
 
   for (const agent of agents) {
     const elapsed = formatElapsedMMSS(agent.startTime);
     const agentTag = agent.agent ? ` (${agent.agent})` : "";
+    if (agent.trackingState === "retained-uncertain") {
+      lines.push(borderLine(` ? ${agent.name}${agentTag} `, " uncertain — inspect; process unknown ", width));
+      continue;
+    }
     const snapshot = classifyStatus(agent.statusState, Date.now());
     const icon = widgetIcon(snapshot.kind);
     const left = ` ${icon} ${elapsed}  ${agent.name}${agentTag} `;
@@ -660,7 +664,14 @@ function renderSubagentWidgetLines(agents: RunningSubagent[], width: number): st
   return lines;
 }
 
+function stopIdleAutomation() {
+  if ([...runningSubagents.values()].some(r => r.trackingState !== "retained-uncertain")) return;
+  if (widgetInterval) { clearInterval(widgetInterval); widgetInterval = null; (globalThis as any)[WIDGET_INTERVAL_KEY] = null; }
+  if (statusInterval) { clearInterval(statusInterval); statusInterval = null; (globalThis as any)[STATUS_INTERVAL_KEY] = null; }
+}
+
 function updateWidget() {
+  stopIdleAutomation();
   if (!latestCtx?.hasUI) return;
 
   if (runningSubagents.size === 0) {
@@ -763,6 +774,7 @@ function handleSubagentSteer(
   }
 
   const running = resolved.running;
+  liveRuntime.assertControllable(running);
   const now = Date.now();
   observeRunningSubagent(running, now);
 
@@ -792,7 +804,7 @@ function startStatusRefresh(pi: ExtensionAPI) {
   if (!statusConfig.enabled || statusInterval) return;
 
   statusInterval = setInterval(() => {
-    if (runningSubagents.size === 0) {
+    if (![...runningSubagents.values()].some(r => r.trackingState !== "retained-uncertain")) {
       if (statusInterval) {
         clearInterval(statusInterval);
         statusInterval = null;
@@ -806,6 +818,7 @@ function startStatusRefresh(pi: ExtensionAPI) {
     let shouldRefreshWidget = false;
 
     for (const running of runningSubagents.values()) {
+      if (running.trackingState === "retained-uncertain") continue;
       observeRunningSubagent(running, now);
       const { nextState, snapshot, transition } = advanceStatusState(running.statusState, now);
       if (nextState.currentKind !== running.statusState.currentKind) {
@@ -986,8 +999,8 @@ const watcherDependencies: WatcherDependencies = {
   release: (id: string) => compactionWatcher.release(id),
 };
 
-function watchSubagent(running: RunningSubagent, signal: AbortSignal, captureBeforeRelease?: () => void): Promise<SubagentResult> {
-  return watchRuntimeSubagent(running, signal, { ...watcherDependencies, captureBeforeRelease });
+function watchSubagent(running: RunningSubagent, signal: AbortSignal, captureBeforeRelease?: () => void, onOwnedRemoval?: () => void): Promise<SubagentResult> {
+  return watchRuntimeSubagent(running, signal, { ...watcherDependencies, captureBeforeRelease, isCurrent: () => runningSubagents.get(running.id) === running, remove: id => { if (runningSubagents.get(id) === running && watcherDependencies.remove(id)) onOwnedRemoval?.(); }, release: id => { if (runningSubagents.get(id) === running || !runningSubagents.has(id)) watcherDependencies.release(id); } });
 }
 
 export default function subagentsExtension(pi: ExtensionAPI) {
@@ -999,6 +1012,8 @@ export default function subagentsExtension(pi: ExtensionAPI) {
   const resumeGuard = createResumeSessionGuard();
   function watchAndPublish(running: RunningSubagent, signal: AbortSignal, options: { resumed: boolean; entryCountBefore?: number; sessionId?: string }) {
     const owner = resultOwner;
+    const ownership = liveRuntime.trackWatcher(running);
+    let removedBySelf = false;
     let captured: ReturnType<typeof captureStructuredResultSnapshot> | undefined;
     const capture = () => {
       if (running.structuredOutput !== undefined && !captured) captured = captureStructuredResultSnapshot(running, options.resumed ? options.entryCountBefore : running.entryCountBefore);
@@ -1012,16 +1027,22 @@ export default function subagentsExtension(pi: ExtensionAPI) {
       console.error(`Subagent result publication or notification failed${safeCode} for attempt ${JSON.stringify(attempt)}; inspect ${JSON.stringify(ref + ".results")}. Delivery may be uncertain.`);
     };
     const deliver = (result: SubagentResult) => {
-      try { updateWidget(); } catch { console.error("Subagent widget refresh failed."); }
+      if (!ownership.admit(removedBySelf)) { ownership.dispose(); return; }
       try {
+        stopIdleAutomation();
+        try { updateWidget(); } catch { console.error("Subagent widget refresh failed."); }
         if (running.structuredOutput !== undefined) {
-          void owner.publish(running, result, { ...options, entryCountBefore: undefined, snapshot: captured }).catch(reportPublicationError);
+          void owner.publish(running, result, { ...options, entryCountBefore: undefined, snapshot: captured, ownership: { identity: running, admit: () => ownership.admit(removedBySelf) } }).then(
+            () => ownership.dispose(),
+            error => { ownership.dispose(); if (!(error instanceof PublicationSupersededError)) reportPublicationError(error); },
+          );
         } else {
-          publishWatchedResult(running, result, options, message => pi.sendMessage(message, { triggerTurn: true, deliverAs: "steer" }));
+          try { publishWatchedResult(running, result, options, message => pi.sendMessage(message, { triggerTurn: true, deliverAs: "steer" })); }
+          finally { ownership.dispose(); }
         }
-      } catch (error: any) { reportPublicationError(error); }
+      } catch (error: any) { ownership.dispose(); reportPublicationError(error); }
     };
-    void watchSubagent(running, signal, capture).then(deliver, () => deliver({
+    void watchSubagent(running, signal, capture, () => { removedBySelf = true; }).then(deliver, () => deliver({
       name: running.name, task: running.task, summary: "Watcher failed.",
       outputKind: "missing", error: "watcher failed", exitCode: 1,
       elapsed: Math.floor((Date.now() - running.startTime) / 1000), sessionFile: running.sessionFile,
@@ -1058,12 +1079,12 @@ export default function subagentsExtension(pi: ExtensionAPI) {
       statusInterval = null;
       (globalThis as any)[STATUS_INTERVAL_KEY] = null;
     }
+    liveRuntime.retainAll();
     const moduleAbort = (globalThis as any)[POLL_ABORT_KEY] as AbortController | undefined;
     if (moduleAbort) moduleAbort.abort();
     for (const [_id, agent] of runningSubagents) {
       agent.abortController?.abort();
     }
-    liveRuntime.clearRunning();
     await closingOwner;
   });
 
@@ -1395,6 +1416,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
       const matches = Array.from(runningSubagents.values()).filter(r => r.name === name && r.parentSessionId === parentSessionId);
       if (matches.length !== 1 || !(matches[0].cli === undefined || matches[0].cli === "pi")) throw new Error(`Abort request requires exactly one currently tracked native Pi child named ${JSON.stringify(name)}; no resume or terminal fallback.`);
       const child = matches[0];
+      liveRuntime.assertControllable(child);
       try {
         const receipt = await sendNativeAbortRequest({ sessionFile: child.sessionFile, attempt: child.id, signal });
         return { content: [{ type: "text" as const, text: `Native abort request ${receipt.id}: abort-invoked only; process, descendants, tool completion, persistence and shutdown are not established. Queued messages may be cleared or restored to the editor.` }], details: { ...receipt, name } };
@@ -1492,6 +1514,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           return { content: [{ type: "text" as const, text: err }], details: { error: err } };
         }
         const runningMatch = matches[0];
+        if (runningMatch) liveRuntime.assertControllable(runningMatch);
         const nativePi = runningMatch && (runningMatch.cli === undefined || runningMatch.cli === "pi");
         if (params.delivery === "native" || (params.delivery === undefined && nativePi)) {
           if (!runningMatch || !nativePi) throw new Error(`Native delivery requires a currently running native Pi child named "${requestedName}"; it will not resume or use a terminal.`);

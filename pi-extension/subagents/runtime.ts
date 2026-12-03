@@ -134,6 +134,9 @@ export function captureCliTranscript(sentinel: string, sessionFile: string, atte
 /** State for a launched (but not yet completed) subagent. */
 export interface RunningSubagent {
   structuredOutput?: import("./structured-output-contract.ts").StructuredContractMarker;
+  /** Watcher stopped without safe cleanup; cached identity is retained, not liveness proof. */
+  trackingState?: "retained-uncertain";
+  retainedReason?: "watcher-cancelled" | "watcher-failed" | "cleanup-failed" | "session-shutdown";
   delegationReservation?: DelegationReservation;
   parentSessionId?: string;
   id: string;
@@ -164,6 +167,7 @@ export interface RunningSubagent {
 }
 
 export interface WatcherDependencies {
+  isCurrent?(): boolean;
   getExitProbe(): ExitProbe | null;
   pollForExit(surface: string, signal: AbortSignal, options: PollOptions): Promise<PollResult>;
   getModuleAbortSignal(): AbortSignal;
@@ -184,6 +188,19 @@ export async function watchSubagent(
   deps: WatcherDependencies,
 ): Promise<SubagentResult> {
   const { name, task, surface, startTime, sessionFile } = running;
+  let cleanupStarted = false;
+  let removedBySelf = false;
+  let confirmedExit = false;
+  let resultCode: number | undefined;
+  let captureAttempted = false;
+  const capture = () => { if (!captureAttempted) { captureAttempted = true; deps.captureBeforeRelease?.(); } };
+  const isCurrent = () => deps.isCurrent?.() !== false;
+  const cleanup = () => {
+    if (!isCurrent() || running.trackingState === "retained-uncertain") return;
+    cleanupStarted = true;
+    deps.closeSurface(surface);
+    if (isCurrent()) { deps.remove(running.id); removedBySelf = true; }
+  };
 
   try {
     const exitProbe = running.onePhase ? deps.getExitProbe() ?? undefined : undefined;
@@ -195,11 +212,16 @@ export async function watchSubagent(
       // never exits, so last_exit would mask the real completion signal.
       exitProbe,
       onTick() {
+        if (!isCurrent() || running.trackingState === "retained-uncertain") return;
         deps.observeRunningSubagent(running);
         deps.deliverPendingQuestion(running);
       },
     });
 
+    if (!isCurrent()) throw new Error("Watcher attempt superseded; ownership retained by current attempt");
+    if (running.trackingState === "retained-uncertain" || signal.aborted) throw new Error("Watcher abandoned before completion");
+    confirmedExit = !!running.onePhase && result.completionEvidence === "exit-probe" && Number.isSafeInteger(result.exitCode);
+    if (confirmedExit) resultCode = result.exitCode;
     const elapsed = Math.floor((Date.now() - startTime) / 1000);
     // Structured attempt evidence must not be read after managed release can
     // admit another writer. A failed read is not replaced by a later one.
@@ -207,10 +229,11 @@ export async function watchSubagent(
     const structuredEntries = running.structuredOutput !== undefined
       ? getNewEntries(sessionFile, running.entryCountBefore!)
       : undefined;
-    deps.captureBeforeRelease?.();
+    capture();
     // Screen sentinels, sidecars, cancellation and watcher failures do not
     // establish that the managed pane program exited.
-    if (running.delegationReservation && running.onePhase && !running.cli && result.completionEvidence === "exit-probe") await (deps.finishDelegation ?? finishDelegation)(running.delegationReservation);
+    if (isCurrent() && running.trackingState !== "retained-uncertain" && running.delegationReservation && confirmedExit && !running.cli) await (deps.finishDelegation ?? finishDelegation)(running.delegationReservation);
+    if (!isCurrent() || running.trackingState === "retained-uncertain" || signal.aborted) throw new Error("Watcher ownership changed during completion");
 
     if (running.cli === "claude") {
       // Claude Code result extraction
@@ -245,9 +268,7 @@ export async function watchSubagent(
         }
       }
 
-      deps.closeSurface(surface);
-      deps.remove(running.id);
-      deps.release(running.id);
+      cleanup();
 
       return { name, task, summary, output, outputKind: output ? "cli-capture" : "missing", exitCode: result.exitCode, reportedExitCode: result.exitCode, elapsed, ...(result.errorMessage ? { errorMessage: result.errorMessage } : {}), transcript, ...(transcript.state === "available" ? { claudeSessionId: basename(transcript.path) } : {}) };
     }
@@ -281,9 +302,7 @@ export async function watchSubagent(
     const stats = existsSync(sessionFile) ? summarizeSessionStats(sessionFile) : null;
     const subagentSessionId = existsSync(sessionFile) ? getSessionId(sessionFile) : null;
 
-    deps.closeSurface(surface);
-    deps.remove(running.id);
-    deps.release(running.id);
+    cleanup();
 
     return {
       name,
@@ -301,12 +320,11 @@ export async function watchSubagent(
       ...(stats ? { stats } : {}),
     };
   } catch (err: any) {
-    try { deps.captureBeforeRelease?.(); } catch { /* Publication reports unavailable evidence. */ }
-    try {
-      deps.closeSurface(surface);
-    } catch {}
-    deps.remove(running.id);
-    deps.release(running.id);
+    try { if (isCurrent()) capture(); } catch { /* Publication reports unavailable evidence. */ }
+    if (running.trackingState !== "retained-uncertain") {
+      running.trackingState = "retained-uncertain";
+      running.retainedReason = cleanupStarted ? "cleanup-failed" : signal.aborted || deps.getModuleAbortSignal().aborted ? "watcher-cancelled" : "watcher-failed";
+    }
 
     if (signal.aborted || deps.getModuleAbortSignal().aborted) {
       return {
@@ -314,7 +332,8 @@ export async function watchSubagent(
         task,
         summary: "Subagent cancelled.",
         outputKind: "missing",
-        exitCode: 1,
+        exitCode: confirmedExit ? resultCode! : 1,
+        ...(confirmedExit ? { reportedExitCode: resultCode } : {}),
         elapsed: Math.floor((Date.now() - startTime) / 1000),
         error: "cancelled",
         sessionFile,
@@ -325,9 +344,12 @@ export async function watchSubagent(
       task,
       summary: `Subagent error: ${err?.message ?? String(err)}`,
       outputKind: "missing",
-      exitCode: 1,
+      exitCode: confirmedExit ? resultCode! : 1,
       elapsed: Math.floor((Date.now() - startTime) / 1000),
       error: err?.message ?? String(err),
+      ...(confirmedExit ? { reportedExitCode: resultCode } : {}),
     };
+  } finally {
+    try { if (isCurrent() || removedBySelf) deps.release(running.id); } catch { console.error(`Subagent watcher resource release failed for attempt ${JSON.stringify(running.id)}; inspect retained state.`); }
   }
 }

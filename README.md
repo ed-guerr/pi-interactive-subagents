@@ -6,10 +6,10 @@ Async subagents for [pi](https://github.com/badlogic/pi-mono), running in tmux o
 
 ## How it works
 
-`subagent()` returns immediately. The sub-agent runs in its own pane — a right split off the parent pi pane (a tmux pane, or a named Rex block in the parent's session), so pane creation never steals keyboard focus. A live widget above the input tracks every running sub-agent, and when one finishes, its result is steered into the main session as a notification that triggers a new turn.
+`subagent()` returns immediately. The sub-agent runs in its own pane — a right split off the parent pi pane (a tmux pane, or a named Rex block in the parent's session), so pane creation never steals keyboard focus. A widget above the input distinguishes active watchers from retained uncertain attempts, and when a result is available it is steered into the main session as a notification that triggers a new turn.
 
 ```
-╭─ Subagents ──────────────────────────── 2 running ─╮
+╭─ Subagents ───────────────── 2 active · 0 uncertain ─╮
 │ 00:23  scout      active · bash 7m                 │
 │ 00:45  scout-2    waiting 2m                       │
 ╰────────────────────────────────────────────────────╯
@@ -22,6 +22,8 @@ Spawn several in parallel — they run concurrently and steer results back indep
 Initial and resumed attempts publish private, versioned records under `<child-session>.results/` before attempting a parent notification. Each attempt retains its own envelope and, when available, an output file. The notification contains a bounded summary and the result and session references, not the full output in its details. Summaries are at most 8 KiB UTF-8, envelopes at most 64 KiB, and output copies at most 16 MiB. For larger output the record identifies overflow rather than presenting a truncated copy as complete; inspect the original session reference. CLI captures may be incomplete and are not equivalent to a full native transcript. Records are not automatically deleted.
 
 A response being available does not verify the task or prove a process/descendants stopped. Missing output is unknown, provider/runtime failure is failed, and watcher cancellation records cancellation rather than proof of termination. Reported exit codes are not OS-exit evidence; workspace and check verification are unavailable unless separately established. Resume output is restricted to the new attempt.
+
+If a watcher fails or is cancelled, the current runtime retains the attempt as `retained-uncertain` instead of closing its surface or treating it as finished. The widget labels it uncertain without presenting cached activity as current; status reports unknown process state; control and resume are refused until the situation is manually inspected and reconciled. There is no automatic recovery or unlock here. The in-process guard is not a durable cross-parent lease; restarting or reloading does not prove the child exited. Ordinary legacy completion still uses its existing weaker evidence, and managed descendant stop remains separate work.
 
 A durable notification intent records an **attempt**, not delivery or model acceptance. A crash or send error can leave delivery uncertain; duplicate callbacks do not automatically resend. Persistence failures and partial/conflicting records are retained for inspection rather than overwritten or repaired automatically. There is no result-retrieval tool or replay scheduler. Optional structured-output schema validation is described below.
 

@@ -5,7 +5,15 @@ export function createLiveSubagentRuntime(deps: {
   send: (surface: string, command: string) => void;
   backendLabel: () => string | null | undefined;
 }) {
-  const runningSubagents = new Map<string, RunningSubagent>();
+  const watchers = new Map<string, Set<RunningSubagent>>();
+  const superseded = new WeakSet<RunningSubagent>();
+  class RunningMap extends Map<string, RunningSubagent> {
+    override set(id: string, running: RunningSubagent) {
+      for (const prior of watchers.get(id) ?? []) if (prior !== running) superseded.add(prior);
+      return super.set(id, running);
+    }
+  }
+  const runningSubagents = new RunningMap();
   const reservedNames = new Set<string>();
 
   function uniqueRunningName(base: string, registryNames?: Set<string>): string {
@@ -40,6 +48,10 @@ export function createLiveSubagentRuntime(deps: {
     return { error: `Ambiguous subagent name "${requestedName}". Matches: ${candidates}` };
   }
 
+  function assertControllable(running: RunningSubagent): void {
+    if (running.trackingState === "retained-uncertain") throw new Error(`Subagent ${JSON.stringify(running.name)} watcher ended; process state unknown. Inspect and reconcile the retained attempt before control or resume; no automatic retry.`);
+  }
+
   /** Cached records only: neither ownership nor a surface hint verifies a process. */
   function inspect(parentSessionId: string | undefined, name?: string) {
     if (name !== undefined && (typeof name !== "string" || !name.trim())) {
@@ -63,7 +75,8 @@ export function createLiveSubagentRuntime(deps: {
       const backendHint = r.surface.startsWith("block:") ? "rex" : /^%\d+$/.test(r.surface) ? "tmux" : "unknown";
       return {
         id: bounded("id", r.id), name: bounded("name", r.name), surface: bounded("surface", r.surface), runner, backendHint,
-        trackingState: "tracked", processState: "unverified",
+        trackingState: r.trackingState ?? "tracked", processState: r.trackingState ? "unknown" : "unverified",
+        ...(r.trackingState ? { reason: r.retainedReason, action: "Inspect and reconcile the retained attempt; termination is not established." } : {}),
         cachedStatus: r.statusState?.currentKind ? bounded("cachedStatus", r.statusState.currentKind) : null,
         truncatedFields,
         capabilities: {
@@ -82,6 +95,7 @@ export function createLiveSubagentRuntime(deps: {
     message: string,
     send: (surface: string, command: string) => void = deps.send,
   ): { ok: true } | { error: string } {
+    assertControllable(running);
     const flattened = message.replace(/\s*\n\s*/g, " ").trim();
     try {
       send(running.surface, flattened);
@@ -100,7 +114,18 @@ export function createLiveSubagentRuntime(deps: {
     reservedNames: reservedNames as ReadonlySet<string>,
     register: (running: RunningSubagent) => { runningSubagents.set(running.id, running); },
     remove: (id: string) => runningSubagents.delete(id),
+    assertControllable,
+    trackWatcher: (running: RunningSubagent) => {
+      const id = running.id;
+      const entries = watchers.get(id) ?? new Set<RunningSubagent>();
+      entries.add(running); watchers.set(id, entries);
+      return {
+        admit: (removedBySelf: boolean) => !superseded.has(running) && (runningSubagents.get(id) === running || (removedBySelf && !runningSubagents.has(id))),
+        dispose: () => { entries.delete(running); if (!entries.size) watchers.delete(id); },
+      };
+    },
     clearRunning: () => runningSubagents.clear(),
+    retainAll: () => { for (const running of runningSubagents.values()) { running.trackingState = "retained-uncertain"; running.retainedReason ??= "session-shutdown"; } },
     reserveName: (name: string) => { reservedNames.add(name); },
     releaseName: (name: string) => reservedNames.delete(name),
     uniqueRunningName,

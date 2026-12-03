@@ -3615,6 +3615,122 @@ describe("resume session inflight guard", () => {
 });
 
 describe("resumeSubagent actual tool path", () => {
+  it("retains abandoned watcher ownership across shutdown and blocks public controls", () => {
+    const dir = createTestDir();
+    try {
+      const bin = join(dir, "bin"), config = join(dir, "config"), agents = join(config, "agents");
+      mkdirSync(bin); mkdirSync(agents, { recursive: true });
+      writeFileSync(join(agents, "worker.md"), '---\nname: worker\ntools: read\n---\nWorker\n');
+      writeFileSync(join(bin, "tmux"), '#!/bin/sh\necho "$1" >> "$FIXTURE_DIR/ops"\ncase "$1" in split-window) echo "%fixture";; capture-pane) if [ ! -e "$FIXTURE_DIR/once" ]; then : > "$FIXTURE_DIR/once"; : > "$FIXTURE_DIR/ready"; read x < "$FIXTURE_DIR/gate"; echo "__SUBAGENT_DONE_0__"; fi;; send-keys|kill-pane|select-layout) :;; *) exit 1;; esac\n', { mode: 0o755 });
+      execFileSync("mkfifo", [join(dir, "gate")]);
+      const extensionUrl = new URL("../pi-extension/subagents/index.ts", import.meta.url).href;
+      const sessionUrl = new URL("../pi-extension/subagents/session.ts", import.meta.url).href;
+      const script = `
+        import assert from 'node:assert/strict';
+        import {mkdirSync,writeFileSync,readFileSync,realpathSync,chmodSync,existsSync,watch} from 'node:fs'; import {join,dirname,basename} from 'node:path';
+        import extension, {__test__} from ${JSON.stringify(extensionUrl)}; import {registerName,readNameRegistry} from ${JSON.stringify(sessionUrl)};
+        import {startNativeReceiver,publishQuestionNotification,claimQuestionNotification} from ${JSON.stringify(new URL('../pi-extension/subagents/native-messaging.ts', import.meta.url).href)};
+        const intervals=new Set(); globalThis.setInterval=(fn)=>{const h={fn}; intervals.add(h); return h}; globalThis.clearInterval=h=>intervals.delete(h);
+        const dir=realpathSync(process.env.FIXTURE_DIR), sd=join(dir,'sessions'), parent=join(sd,'parent.jsonl'); mkdirSync(sd,{recursive:true}); writeFileSync(parent,JSON.stringify({type:'session',id:'parent'})+'\\n');
+        const tools=[], handlers=new Map(), messages=[]; let notify; const pi={on(n,f){handlers.set(n,f)},registerTool(t){tools.push(t)},registerCommand(){},registerMessageRenderer(){},sendUserMessage(){},sendMessage(m){messages.push(m);notify?.(m)}};
+        extension(pi); let parentId='parent',widget; const ctx={cwd:dir,hasUI:true,sessionManager:{getSessionDir:()=>sd,getSessionId:()=>parentId,getSessionFile:()=>parent},ui:{setWidget(_key,value){widget=value}}};
+        const rendered=()=>widget(null,null).render(120).join('\\n').replace(/\\x1b\\[[0-9;]*m/g,'');
+        await handlers.get('session_start')({},ctx);
+        const tool=n=>tools.find(t=>t.name===n), call=(n,p)=>tool(n).execute('id',p,undefined,undefined,ctx);
+        const ready=new Promise((resolve,reject)=>{const w=watch(dir,()=>{if(existsSync(join(dir,'ready'))){w.close();clearTimeout(t);resolve()}});const t=setTimeout(()=>{w.close();reject(Error('poll entry deadline'))},3000)});
+        const started=await call('subagent',{agent:'worker',name:'worker',task:'task',cwd:dir}); assert.equal(started.details.status,'started'); await ready;
+        writeFileSync(started.details.sessionFile,JSON.stringify({type:'session',id:'child'})+'\\n');
+        const registry=join(sd,'artifacts','parent'), entry=readNameRegistry(registry).worker; registerName(registry,'alias',entry);
+        const child=join(realpathSync(dirname(started.details.sessionFile)),basename(started.details.sessionFile)); chmodSync(dirname(child),0o700);
+        const receiver=startNativeReceiver({sessionFile:child,attempt:started.details.id,send(){},onError(){},intervalMs:10000});
+        const q=receiver.askQuestion({name:'worker',agent:'worker',question:'Which?'}); publishQuestionNotification(q); claimQuestionNotification(child,started.details.id,'worker','worker');
+        const ask=child+'.ask', intent=join(child+'.native-messaging',q.incarnation,'notification-'+q.questionId+'.json');
+        const askBefore=readFileSync(ask,'utf8'), intentBefore=readFileSync(intent,'utf8'); receiver.stop();
+        const notified=new Promise((resolve,reject)=>{const timer=setTimeout(()=>reject(Error('watcher notification deadline')),3000); notify=m=>{clearTimeout(timer);resolve(m)}});
+        await handlers.get('session_shutdown')({},ctx);
+        assert.equal(__test__.runningSubagents.get(started.details.id).trackingState,'retained-uncertain'); assert.equal(messages.length,0);
+        writeFileSync(join(dir,'gate'),'go\\n');
+        const observed=await notified; assert.equal(observed.details.outcome,'cancelled'); assert.match(observed.content,/termination is not established/);
+        assert.equal(intervals.size,0,'retained child leaves no automatic interval');
+        assert.match(rendered(),/0 active.*1 uncertain/); assert.match(rendered(),/worker.*uncertain/i); assert.doesNotMatch(rendered(),/1 running/);
+        await handlers.get('session_start')({},ctx);
+        const before=readFileSync(join(dir,'ops'),'utf8');
+        const status=await call('subagent_status',{name:'worker'}); assert.equal(status.details.records[0].trackingState,'retained-uncertain'); assert.equal(status.details.records[0].processState,'unknown');
+        for(const p of [{name:'worker',message:'x'},{name:'worker',message:'x',delivery:'terminal'},{name:'worker',message:'x',delivery:'native',questionId:'q'},{name:'alias',message:'x'}]) await assert.rejects(call('subagent_message',p),/retained|reconcile|unknown/i);
+        await assert.rejects(call('subagent_stop',{name:'worker',action:'abort-request'}),/retained|reconcile|unknown/i);
+        assert.equal(readFileSync(join(dir,'ops'),'utf8'),before); assert.ok(!before.includes('kill-pane'));
+        const active=await call('subagent',{agent:'worker',name:'new-worker',task:'task',cwd:dir}); assert.equal(active.details.status,'started'); assert.ok(intervals.size>0);
+        assert.match(rendered(),/1 active.*1 uncertain/); assert.match(rendered(),/worker.*uncertain/i); assert.match(rendered(),/new-worker/);
+        const opsBefore=readFileSync(join(dir,'ops'),'utf8'); for(const h of [...intervals]) h.fn();
+        assert.equal(readFileSync(ask,'utf8'),askBefore); assert.equal(readFileSync(intent,'utf8'),intentBefore); assert.equal(readFileSync(join(dir,'ops'),'utf8'),opsBefore); assert.ok(!messages.some(m=>m.customType==='subagent_question'));
+        parentId='other'; assert.equal((await call('subagent_status',{name:'worker'})).details.trackingState,'not-tracked');
+        await handlers.get('session_shutdown')({},ctx); assert.equal(intervals.size,0);
+      `;
+      execFileSync(process.execPath, ["--input-type=module", "-e", script], { timeout: 20000, encoding: "utf8", env: { PATH: `${bin}:/usr/bin:/bin`, FIXTURE_DIR: dir, HOME: dir, PI_CODING_AGENT_DIR: config, PI_SUBAGENT_MUX: "tmux", PI_SUBAGENT_SHELL_READY_DELAY_MS: "0", TMUX: "fixture", TMUX_PANE: "%parent", REX_BLOCK: "" } });
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("protects replacement ownership and its compaction subscription from an old public watcher", () => {
+    const dir = createTestDir();
+    try {
+      const bin = join(dir, "bin"), config = join(dir, "config"), agents = join(config, "agents");
+      mkdirSync(bin); mkdirSync(agents, { recursive: true });
+      writeFileSync(join(agents, "worker.md"), '---\nname: worker\ntools: read\n---\nWorker\n');
+      writeFileSync(join(bin, "tmux"), '#!/bin/sh\necho "$1" >> "$FIXTURE_DIR/ops"\ncase "$1" in split-window) echo "%fixture";; capture-pane) : > "$FIXTURE_DIR/ready"; read x < "$FIXTURE_DIR/gate"; echo "__SUBAGENT_DONE_0__";; send-keys|kill-pane|select-layout) :;; *) exit 1;; esac\n', { mode: 0o755 });
+      execFileSync("mkfifo", [join(dir, "gate")]);
+      const extensionUrl = new URL("../pi-extension/subagents/index.ts", import.meta.url).href;
+      const script = `
+        import assert from 'node:assert/strict'; import fs from 'node:fs'; import {mkdirSync,writeFileSync,readFileSync,existsSync,watch,realpathSync} from 'node:fs'; import {join} from 'node:path'; import {syncBuiltinESMExports} from 'node:module';
+        const originalRead=fs.readFileSync; fs.readFileSync=(p,...args)=>String(p).endsWith('/config.json') ? JSON.stringify({status:{enabled:true},compactionWatch:{enabled:true,warnAt:6,ceilingAt:20}}) : originalRead(p,...args); syncBuiltinESMExports();
+        const {default:extension,__test__}=await import(${JSON.stringify(extensionUrl)}); fs.readFileSync=originalRead; syncBuiltinESMExports();
+        const intervals=new Set(); globalThis.setInterval=(fn)=>{const h={fn};intervals.add(h);return h}; globalThis.clearInterval=h=>intervals.delete(h);
+        const dir=realpathSync(process.env.FIXTURE_DIR), sd=join(dir,'sessions'), parent=join(sd,'parent.jsonl'); mkdirSync(sd,{recursive:true}); writeFileSync(parent,JSON.stringify({type:'session',id:'parent'})+'\\n');
+        let notify; const tools=[],handlers=new Map(),pi={on(n,f){handlers.set(n,f)},registerTool(t){tools.push(t)},registerCommand(){},registerMessageRenderer(){},sendUserMessage(){},sendMessage(m){notify?.(m)}};
+        extension(pi); const ctx={cwd:dir,sessionManager:{getSessionDir:()=>sd,getSessionId:()=> 'parent',getSessionFile:()=>parent},ui:{setWidget(){}}};
+        const ready=new Promise((resolve,reject)=>{const w=watch(dir,()=>{if(existsSync(join(dir,'ready'))){w.close();clearTimeout(t);resolve()}});const t=setTimeout(()=>{w.close();reject(Error('poll deadline'))},3000)});
+        const spawn=tools.find(t=>t.name==='subagent'); const started=await spawn.execute('id',{agent:'worker',name:'worker',task:'task',cwd:dir},undefined,undefined,ctx); await ready;
+        const original=__test__.runningSubagents.get(started.details.id), freshFile=join(dir,'replacement.jsonl');
+        writeFileSync(freshFile,Array.from({length:6},()=>'{"type":"compaction"}').join('\\n')+'\\n');
+        const replacement={...original,name:'replacement',surface:'%replacement',sessionFile:freshFile,interactive:false,abortController:new AbortController()}; __test__.runningSubagents.set(original.id,replacement);
+        const initial=readFileSync(join(dir,'ops'),'utf8'); for(const h of [...intervals]) h.fn();
+        const before=readFileSync(join(dir,'ops'),'utf8'); assert.ok(before.length>initial.length && before.slice(initial.length).includes('send-keys'),'replacement compaction subscription must be exercised');
+        let notified=false; notify=()=>{notified=true};
+        writeFileSync(join(dir,'gate'),'go\\n'); const deadline=Date.now()+3000; while(original.trackingState!=='retained-uncertain'){if(Date.now()>deadline)throw Error('completion deadline');await new Promise(r=>setImmediate(r))} await new Promise(r=>setImmediate(r)); assert.equal(notified,false,'superseded watcher must not notify');
+        assert.equal(__test__.runningSubagents.get(original.id),replacement); for(const h of [...intervals]) h.fn();
+        assert.equal(readFileSync(join(dir,'ops'),'utf8'),before,'old completion must not close surface or release replacement subscription');
+        await handlers.get('session_shutdown')({},ctx);
+      `;
+      execFileSync(process.execPath, ["--input-type=module", "-e", script], { timeout: 20000, encoding: "utf8", env: { PATH: `${bin}:/usr/bin:/bin`, FIXTURE_DIR: dir, HOME: dir, PI_CODING_AGENT_DIR: config, PI_SUBAGENT_MUX: "tmux", PI_SUBAGENT_SHELL_READY_DELAY_MS: "0", TMUX: "fixture", TMUX_PANE: "%parent", REX_BLOCK: "" } });
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("does not publish a superseded same-session watcher for legacy or structured attempts", () => {
+    for (const structured of [false, true]) {
+      const dir = createTestDir();
+      try {
+        const bin=join(dir,'bin'), config=join(dir,'config'), agents=join(config,'agents'); mkdirSync(bin); mkdirSync(agents,{recursive:true});
+        writeFileSync(join(agents,'worker.md'),'---\nname: worker\ntools: read\n---\nWorker\n');
+        writeFileSync(join(bin,'tmux'), '#!/bin/sh\ncase "$1" in split-window) if [ ! -e "$FIXTURE_DIR/first" ]; then : > "$FIXTURE_DIR/first"; echo "%first"; else echo "%second"; fi;; capture-pane) case "$4" in %first) n=1;; *) n=2;; esac; : > "$FIXTURE_DIR/ready$n"; read x < "$FIXTURE_DIR/gate$n"; echo "__SUBAGENT_DONE_0__";; send-keys|kill-pane|select-layout) :;; *) exit 1;; esac\n',{mode:0o755});
+        execFileSync('mkfifo',[join(dir,'gate1'),join(dir,'gate2')]);
+        const script=`
+          import assert from 'node:assert/strict'; import {mkdirSync,writeFileSync,existsSync,watch,realpathSync} from 'node:fs'; import {join} from 'node:path';
+          import extension,{__test__} from ${JSON.stringify(new URL('../pi-extension/subagents/index.ts', import.meta.url).href)};
+          const dir=realpathSync(process.env.FIXTURE_DIR),sd=join(dir,'sessions'),parent=join(sd,'parent.jsonl'); mkdirSync(sd,{recursive:true});writeFileSync(parent,JSON.stringify({type:'session',id:'parent'})+'\\n');
+          const tools=[],handlers=new Map(),messages=[];let notify;const pi={on(n,f){handlers.set(n,f)},registerTool(t){tools.push(t)},registerCommand(){},registerMessageRenderer(){},sendUserMessage(){},sendMessage(m){messages.push(m);notify?.(m)}};
+          extension(pi);const ctx={cwd:dir,sessionManager:{getSessionDir:()=>sd,getSessionId:()=> 'parent',getSessionFile:()=>parent},ui:{setWidget(){}}};
+          const waitFile=name=>new Promise((resolve,reject)=>{if(existsSync(join(dir,name)))return resolve();const w=watch(dir,()=>{if(existsSync(join(dir,name))){w.close();clearTimeout(t);resolve()}});const t=setTimeout(()=>{w.close();reject(Error('ready deadline'))},4000)});
+          Math.random=()=>0.5;
+          const spawn=tools.find(t=>t.name==='subagent'),params=(name)=>({agent:'worker',name,task:'task',cwd:dir,...(process.env.STRUCTURED==='1'?{outputSchema:'{"type":"object"}'}:{})});
+          const a=await spawn.execute('a',params('old'),undefined,undefined,ctx);await waitFile('ready1');const old=__test__.runningSubagents.get(a.details.id);
+          const b=await spawn.execute('b',params('new'),undefined,undefined,ctx);await waitFile('ready2');const replacement=__test__.runningSubagents.get(b.details.id);
+          assert.equal(old.id,replacement.id); old.sessionFile=replacement.sessionFile; __test__.runningSubagents.delete(old.id);
+          writeFileSync(join(dir,'gate1'),'go\\n'); const deadline=Date.now()+4000;while(old.trackingState!=='retained-uncertain'){if(Date.now()>deadline)throw Error('old completion deadline');await new Promise(r=>setImmediate(r))} await new Promise(r=>setImmediate(r));
+          assert.equal(messages.length,0,'superseded watcher must not notify');assert.equal(existsSync(replacement.sessionFile+'.results'),false,'superseded watcher must not create result artifacts');
+          __test__.runningSubagents.set(old.id,replacement);const done=new Promise((resolve,reject)=>{const t=setTimeout(()=>reject(Error('replacement result deadline')),8000);notify=m=>{clearTimeout(t);resolve(m)}});
+          writeFileSync(join(dir,'gate2'),'go\\n');const result=await done;assert.equal(result.details.name,'new');assert.equal(messages.length,1);assert.ok(existsSync(result.details.resultRef));await handlers.get('session_shutdown')({},ctx);
+        `;
+        execFileSync(process.execPath,['--input-type=module','-e',script],{timeout:20000,encoding:'utf8',env:{PATH:`${bin}:/usr/bin:/bin`,FIXTURE_DIR:dir,HOME:dir,PI_CODING_AGENT_DIR:config,PI_SUBAGENT_MUX:'tmux',PI_SUBAGENT_SHELL_READY_DELAY_MS:'0',TMUX:'fixture',TMUX_PANE:'%parent',REX_BLOCK:'',STRUCTURED:structured?'1':'0'}});
+      } finally { rmSync(dir,{recursive:true,force:true}); }
+    }
+  });
   it("exercises public structured launch, publication, resume and publication with fake backend", () => {
     const dir = createTestDir();
     try {
@@ -6826,6 +6942,21 @@ describe("live subagent runtime factory", () => {
     assert.equal(a.runningSubagents.size, 0);
   });
 
+  it("retains uncertain attempts while active attempts remain controllable", () => {
+    const sent: string[] = [];
+    const runtime = createLiveSubagentRuntime({ send: (_surface, text) => sent.push(text), backendLabel: () => "test" });
+    const old: any = { ...record("old", "old"), parentSessionId: "p" };
+    const active: any = { ...record("new", "new"), parentSessionId: "q" };
+    runtime.register(old); runtime.retainAll(); runtime.register(active);
+    assert.throws(() => runtime.steerSubagent(old, "no"), /reconcile/);
+    assert.deepEqual(runtime.steerSubagent(active, "yes"), { ok: true });
+    assert.deepEqual(sent, ["yes"]);
+    const own = runtime.inspect("p", "old") as any;
+    assert.equal(own.records[0].trackingState, "retained-uncertain");
+    assert.equal(own.records[0].processState, "unknown");
+    assert.equal(runtime.inspect("q", "old").trackingState, "not-tracked");
+  });
+
   it("retains name resolution and steering semantics with injected and override sends", () => {
     const sent: string[][] = [];
     const runtime = createLiveSubagentRuntime({
@@ -7624,6 +7755,98 @@ describe("watchSubagent characterization", () => {
     const invalid = await pollForExit("surface", signal, { interval: 1, exitProbe: () => NaN }, screen);
     assert.equal(invalid.completionEvidence, undefined);
   });
+  it("does not touch replacement ownership when an old watcher resolves late", async () => {
+    const f = fixture(); f.running.onePhase = true; f.running.delegationReservation = {};
+    let resolve!: (result: any) => void, current = true, finish = 0;
+    f.deps.isCurrent = () => current;
+    f.deps.pollForExit = () => new Promise(r => { resolve = r; });
+    f.deps.finishDelegation = async () => { finish++; };
+    const watching = run(f); current = false;
+    resolve({ exitCode: 0, completionEvidence: "exit-probe" });
+    await watching;
+    assert.equal(finish, 0);
+    assert.deepEqual(f.events, ["probe"]);
+  });
+
+  it("does not extract or capture after shutdown followed by late completion", async () => {
+    const f = fixture(); f.running.onePhase = true; f.running.delegationReservation = {};
+    let resolve!: (result: any) => void, finish = 0, capture = 0;
+    f.deps.pollForExit = () => new Promise(r => { resolve = r; });
+    f.deps.captureBeforeRelease = () => { capture++; };
+    f.deps.finishDelegation = async () => { finish++; };
+    const abort = new AbortController(), watching = run(f, abort.signal);
+    f.running.trackingState = "retained-uncertain"; f.running.retainedReason = "session-shutdown"; abort.abort();
+    resolve({ exitCode: 0, completionEvidence: "exit-probe" });
+    const result = await watching;
+    assert.equal(result.error, "cancelled"); assert.equal(finish, 0);
+    assert.deepEqual(f.events, ["probe", "release"]); assert.equal(capture, 1);
+  });
+
+  it("does not perform old-attempt work after managed finish yields to replacement", async () => {
+    const f = fixture(); f.running.onePhase = true; f.running.delegationReservation = {};
+    let current = true, release!: () => void, entered!: () => void;
+    const started = new Promise<void>(r => { entered = r; });
+    f.deps.isCurrent = () => current;
+    f.deps.pollForExit = async () => ({ exitCode: 0, completionEvidence: "exit-probe" });
+    f.deps.finishDelegation = () => { entered(); return new Promise<void>(r => { release = r; }); };
+    let capture = 0; f.deps.captureBeforeRelease = () => { capture++; };
+    const watching = run(f); await started; current = false; release(); await watching;
+    assert.equal(capture, 1); assert.deepEqual(f.events, ["probe"]);
+  });
+
+  it("publishes confirmed zero and nonzero exit evidence with runtime failure", async () => {
+    const { publishWatchedResult, readAttemptResult } = await import('../pi-extension/subagents/results.ts');
+    for (const code of [0, 7]) for (const failure of ['capture', 'finish', 'close', 'extraction'] as const) {
+      dir = newDir(); const f = fixture(); f.running.onePhase = true;
+      f.running.delegationReservation = {}; if (failure === 'extraction') f.running.cli = 'claude';
+      f.deps.pollForExit = async () => ({ exitCode: code, completionEvidence: 'exit-probe' });
+      let closes = 0;
+      f.deps.captureBeforeRelease = () => { if (failure === 'capture') throw Error('capture failed'); };
+      f.deps.finishDelegation = async () => { if (failure === 'finish') throw Error('finish failed'); };
+      f.deps.closeSurface = () => { closes++; if (failure === 'close') throw Error('close failed'); };
+      f.deps.readScreen = () => { throw Error('extraction failed'); };
+      const result = await run(f), messages: any[] = [];
+      const published = publishWatchedResult(f.running, result, { resumed: false }, m => messages.push(m));
+      const e = readAttemptResult(published.resultRef, f.running);
+      assert.equal(e.outcome, 'failed', `${failure} ${code}`); assert.equal(e.failure, 'runtime');
+      assert.deepEqual(e.process, { reportedExitCode: code, osExit: 'unavailable' });
+      assert.equal(messages.length, 1); assert.equal(messages[0].details.outcome, 'failed'); assert.equal(closes, failure === 'close' ? 1 : 0);
+    }
+  });
+
+  it("publishes cancellation after a confirmed probe without losing the exit code", async () => {
+    const { publishWatchedResult, readAttemptResult } = await import('../pi-extension/subagents/results.ts');
+    for (const code of [0, 7]) {
+      dir = newDir(); const f = fixture(), abort = new AbortController(); f.running.onePhase = true;
+      f.deps.pollForExit = async () => ({ exitCode: code, completionEvidence: 'exit-probe' });
+      f.deps.captureBeforeRelease = () => abort.abort();
+      const result = await watchSubagent(f.running, abort.signal, f.deps);
+      const publication = publishWatchedResult(f.running, result, { resumed: false }, () => {});
+      const e = readAttemptResult(publication.resultRef, f.running);
+      assert.equal(e.outcome, 'cancelled'); assert.equal(e.failure, 'watcher-cancelled'); assert.equal(e.process.reportedExitCode, code);
+    }
+  });
+
+  it("retains confirmed-probe failures without repeating capture, finish, or close", async () => {
+    for (const failure of ["extraction", "capture", "finish", "close"] as const) {
+      const f = fixture(); f.running.onePhase = true; f.running.delegationReservation = {};
+      f.deps.pollForExit = async () => ({ exitCode: 7, completionEvidence: "exit-probe" });
+      let captures = 0, finishes = 0, closes = 0;
+      if (failure === "extraction") { f.running.structuredOutput = {}; }
+      f.deps.captureBeforeRelease = () => { captures++; if (failure === "capture") throw Error("capture failure"); };
+      f.deps.finishDelegation = async () => { finishes++; if (failure === "finish") throw Error("finish failure"); };
+      f.deps.closeSurface = () => { closes++; if (failure === "close") throw Error("close failure"); };
+      const result = await run(f);
+      assert.equal(result.reportedExitCode, 7, failure);
+      assert.equal(f.running.trackingState, "retained-uncertain", failure);
+      assert.equal(captures, 1, failure);
+      assert.equal(finishes, failure === "finish" || failure === "close" ? 1 : 0, failure);
+      assert.equal(closes, failure === "close" ? 1 : 0, failure);
+      assert.ok(!f.events.includes("remove"), failure);
+      assert.deepEqual(f.events, ["probe", "release"], failure);
+    }
+  });
+
   it("captures the completed attempt before awaiting managed release", async () => {
     const f = fixture();
     f.running.onePhase = true;
@@ -7685,10 +7908,15 @@ describe("watchSubagent characterization", () => {
       await run(f);
       await assert.rejects(reserveDelegation(tree, { childSession: join(dir, "other"), attempt: "weak", depth: 1 }), /active/i);
     }
-    f.deps.pollForExit = () => pollForExit("surface", new AbortController().signal, { interval: 1, exitProbe: () => 0 }, async () => "");
-    await run(f);
+    assert.equal(f.running.trackingState, "retained-uncertain");
+    // An independent confirmed-exit scenario, not a retry/unlock of the abandoned watcher.
+    const confirmed = fixture();
+    confirmed.running.onePhase = true;
+    confirmed.running.delegationReservation = f.running.delegationReservation;
+    confirmed.deps.pollForExit = () => pollForExit("surface", new AbortController().signal, { interval: 1, exitProbe: () => 0 }, async () => "");
+    await run(confirmed);
     const second = await reserveDelegation(tree, { childSession: join(dir, "other"), attempt: "fourth", depth: 1 });
-    await run(f); // late completion of the first attempt cannot release the second
+    await run(confirmed); // late completion of the first attempt cannot release the second
     await assert.rejects(reserveDelegation(tree, { childSession: join(dir, "another"), attempt: "fifth", depth: 1 }), /active/i);
     assert.ok(second);
   });
@@ -7828,16 +8056,19 @@ describe("watchSubagent characterization", () => {
       const result = await run(f, caller.signal);
       assert.equal(result.error, kind === "failure" ? "poll failed" : "cancelled");
       assert.equal(result.reportedExitCode, undefined); assert.equal(result.outputKind, "missing");
-      assert.deepEqual(f.events, ["close", "remove", "release"]);
+      assert.deepEqual(f.events, ["release"]);
+      assert.equal(f.running.trackingState, "retained-uncertain");
     }
   });
 
-  it("retries close after a close failure and reports the first error", async () => {
+  it("retains ownership without retrying an uncertain close", async () => {
     const f = fixture(); let calls = 0;
     f.deps.closeSurface = (surface: string) => { assert.equal(surface, f.running.surface); f.events.push("close"); if (++calls === 1) throw new Error("close failed"); };
     const result = await run(f);
     assert.equal(result.error, "close failed");
-    assert.deepEqual(f.events, ["shell", "activity", "question", "close", "close", "remove", "release"]);
+    assert.deepEqual(f.events, ["shell", "activity", "question", "close", "release"]);
+    assert.equal(f.running.trackingState, "retained-uncertain");
+    assert.equal(f.running.retainedReason, "cleanup-failed");
   });
 });
 
@@ -8040,6 +8271,34 @@ describe("durable result publication", () => {
         } finally { rmSync(f.dir, { recursive: true, force: true }); }
       }
     } finally { await v.dispose(); }
+  });
+
+  it("suppresses a superseded structured job after validation and admits an overlapping same-binding replacement", async () => {
+    const { StructuredOutputValidator } = await import('../pi-extension/subagents/structured-output.ts');
+    const { persistStructuredContract } = await import('../pi-extension/subagents/structured-output-contract.ts');
+    const { createStructuredResultPublicationOwner, readAttemptResult } = await import('../pi-extension/subagents/results.ts');
+    const { createLiveSubagentRuntime } = await import('../pi-extension/subagents/live-runtime.ts');
+    const f = fixture(), prep = new StructuredOutputValidator(), runtime = createLiveSubagentRuntime({ send: () => {}, backendLabel: () => null });
+    const pending: Array<(v: any) => void> = []; let sent = 0;
+    const owner = createStructuredResultPublicationOwner({ validator: { validate: () => new Promise(resolve => pending.push(resolve)), dispose: async () => {} } as any, send: () => { sent++; }, diagnose: () => {} });
+    try {
+      const prepared = await prep.prepare('{"type":"object"}'); if (prepared.status !== 'valid') throw Error('schema preparation failed');
+      writeFileSync(f.running.sessionFile, JSON.stringify({ type: 'message', message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: '{}' }] } }) + '\n');
+      f.running.structuredOutput = persistStructuredContract(f.running.sessionFile, prepared.descriptor);
+      runtime.register(f.running); const old = runtime.trackWatcher(f.running); runtime.remove(f.running.id);
+      const oldOptions: any = { resumed: false, entryCountBefore: 0, ownership: { identity: f.running, admit: () => old.admit(true) } };
+      const first = owner.publish(f.running, f.result, oldOptions);
+      assert.equal(owner.publish(f.running, f.result, oldOptions), first, 'same owner deduplicates');
+      const replacement = { ...f.running }, replacementResult = { ...f.result, summary: 'replacement' };
+      runtime.register(replacement); const current = runtime.trackWatcher(replacement);
+      const second = owner.publish(replacement, replacementResult, { resumed: false, entryCountBefore: 0, ownership: { identity: replacement, admit: () => current.admit(true) } } as any);
+      assert.notEqual(second, first, 'same-binding replacement owns a separate job'); assert.equal(pending.length, 2);
+      runtime.remove(replacement.id); pending[0]({ status: 'valid' });
+      await assert.rejects(first, /superseded/i); old.dispose();
+      assert.equal(existsSync(f.running.sessionFile + '.results'), false); assert.equal(sent, 0);
+      pending[1]({ status: 'valid' }); const published = await second; current.dispose();
+      assert.equal(readAttemptResult(published.resultRef, replacement).summary, '{}'); assert.equal(sent, 1);
+    } finally { await owner.close(); await prep.dispose(); rmSync(f.dir, { recursive: true, force: true }); }
   });
 
   it("owns structured publication jobs and suppresses intent after parent shutdown", async () => {

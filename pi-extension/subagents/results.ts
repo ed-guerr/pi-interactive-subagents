@@ -320,6 +320,11 @@ export function publishAttemptResult(running: RunningSubagent, result: SubagentR
   return { resultRef: p.resultRef, notified: true };
 }
 
+/** The attempt lost publication ownership before its first durable mutation. */
+export class PublicationSupersededError extends Error {
+  constructor() { super("Structured publication superseded before commit"); }
+}
+
 /** Owns validation only; it never stops or claims to stop a child process. */
 export function createStructuredResultPublicationOwner(options: {
   validator?: Pick<StructuredOutputValidator, "validate" | "dispose">;
@@ -328,12 +333,13 @@ export function createStructuredResultPublicationOwner(options: {
 }) {
   const validator = options.validator ?? new StructuredOutputValidator();
   const controller = new AbortController();
-  const jobs = new Map<string, Promise<{ resultRef: string; notified: boolean }>>();
+  const defaultOwner = Symbol("default publication owner");
+  const jobs = new Map<string, Map<object | symbol, Promise<{ resultRef: string; notified: boolean }>>>();
   let closing: Promise<void> | undefined;
   let disposal: Promise<boolean> | undefined;
-  function publish(running: RunningSubagent, result: SubagentResult, attempt: { resumed: boolean; entryCountBefore?: number; sessionId?: string; snapshot?: StructuredSnapshot }) {
-    const b = binding(running), key = JSON.stringify(b);
-    const previous = jobs.get(key);
+  function publish(running: RunningSubagent, result: SubagentResult, attempt: { resumed: boolean; entryCountBefore?: number; sessionId?: string; snapshot?: StructuredSnapshot; ownership?: { identity: object; admit: () => boolean } }) {
+    const b = binding(running), key = JSON.stringify(b), identity = attempt.ownership?.identity ?? defaultOwner;
+    const previous = jobs.get(key)?.get(identity);
     if (previous) return previous;
     // Both boundaries and all input are captured synchronously, before validation awaits.
     const snapshot = attempt.snapshot ?? captureStructuredResultSnapshot(running, attempt.entryCountBefore);
@@ -343,10 +349,13 @@ export function createStructuredResultPublicationOwner(options: {
         proof = Object.freeze({ snapshot, outcome: Object.freeze({ status: "unavailable" as const, reason: "cleanup-uncertain" }) });
       }
       const current = attempt.sessionId ? { ...result, sessionId: attempt.sessionId } : result;
+      // No await between this ownership check and the synchronous durable commit.
+      if (attempt.ownership && !attempt.ownership.admit()) throw new PublicationSupersededError();
       return publishAttemptResult(running, current, { resumed: attempt.resumed, structured: proof, suppressNotification: controller.signal.aborted }, options.send);
     })();
-    jobs.set(key, job);
-    void job.then(() => { if (jobs.get(key) === job) jobs.delete(key); }, () => { if (jobs.get(key) === job) jobs.delete(key); });
+    const owners = jobs.get(key) ?? new Map(); owners.set(identity, job); jobs.set(key, owners);
+    const remove = () => { if (owners.get(identity) === job) owners.delete(identity); if (!owners.size && jobs.get(key) === owners) jobs.delete(key); };
+    void job.then(remove, remove);
     return job;
   }
   function close(): Promise<void> {
@@ -367,7 +376,7 @@ export function createStructuredResultPublicationOwner(options: {
         let timer: ReturnType<typeof setTimeout> | undefined;
         try {
           await Promise.race([
-            Promise.allSettled([disposal!, ...jobs.values()]),
+            Promise.allSettled([disposal!, ...Array.from(jobs.values()).flatMap(owners => [...owners.values()])]),
             new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("job cleanup deadline")), 3500); }),
           ]);
         } catch { options.diagnose("structured publication cleanup deadline"); }

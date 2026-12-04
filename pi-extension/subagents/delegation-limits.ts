@@ -6,7 +6,9 @@ import { createHash, randomBytes } from "node:crypto";
 export interface DelegationPolicy { version: 1; maxActive: number; maxDepth: number; maxTotalLaunches: number }
 interface Attempt { session: string; parent: string; attempt: string; depth: number; active: boolean; loadoutHash: string | null }
 export interface CheckpointFence { requestId: string; ownerSession: string; ownerAttempt: string | null; targetSession: string; reservationAttempt: string; runtimeAttempt: string; incarnation: string }
-interface TreeState { version: 1 | 2; rootSession: string; policy: DelegationPolicy | null; attempts: Attempt[]; fence?: CheckpointFence }
+export interface SubtreeStopFence extends CheckpointFence { kind: "subtree-stop"; participants: Attempt[] }
+export interface SubtreeStopBinding { reservationAttempt: string; runtimeAttempt: string; incarnation: string; controller: "unavailable" | "accepted" | "dispatching" | "draining" | "checkpointing" | "awaiting-report" | "failed"; checkpointId: string | null; shutdown: "none" | "intent" | "invoked"; numericExit: number | null }
+interface TreeState { version: 1 | 2 | 3; rootSession: string; policy: DelegationPolicy | null; attempts: Attempt[]; fence?: CheckpointFence | SubtreeStopFence; bindings?: SubtreeStopBinding[] }
 export interface DelegationTree { directory: string; rootSession: string; parentSession: string; depth: number; parentAttempt?: string }
 export interface DelegationReservation { tree: DelegationTree; session: string; attempt: string; depth: number }
 const MAX_LAUNCHES = 4096;
@@ -88,14 +90,24 @@ async function locked<T>(dir: string, callback: () => T): Promise<T> {
   try { return callback(); } catch (error) { primary = error; throw error; }
   finally { try { rmdirSync(lock); } catch (error) { if (!primary) throw error; console.error(`Delegation lock cleanup failed: ${lock}`); } }
 }
+function descendsFrom(attempts: Attempt[], child: Attempt, target: Attempt): boolean {
+  let current = child;
+  while (current.depth > target.depth) {
+    const parent = attempts.find(a => a.session === current.parent && a.depth === current.depth - 1);
+    if (!parent) return false;
+    current = parent;
+  }
+  return current.session === target.session && current.depth === target.depth;
+}
 function stateOf(raw: string, root: string): TreeState {
   const v = parse(raw);
   const v1 = v?.version === 1 && exactKeys(v, ["version", "rootSession", "policy", "attempts"]);
   const v2 = v?.version === 2 && exactKeys(v, ["version", "rootSession", "policy", "attempts", "fence"]);
-  if ((!v1 && !v2) || v.rootSession !== root || !Array.isArray(v.attempts) || v.attempts.length > MAX_LAUNCHES) throw new Error("Invalid delegation tree state");
-  if (v2) {
+  const v3 = v?.version === 3 && exactKeys(v, ["version", "rootSession", "policy", "attempts", "fence", "bindings"]);
+  if ((!v1 && !v2 && !v3) || v.rootSession !== root || !Array.isArray(v.attempts) || v.attempts.length > MAX_LAUNCHES) throw new Error("Invalid delegation tree state");
+  if (v2 || v3) {
     const f = v.fence, uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
-    if (!exactKeys(f, ["requestId", "ownerSession", "ownerAttempt", "targetSession", "reservationAttempt", "runtimeAttempt", "incarnation"]) || typeof f.requestId !== "string" || !uuid.test(f.requestId) || typeof f.incarnation !== "string" || !uuid.test(f.incarnation) || typeof f.ownerSession !== "string" || sessionPath(f.ownerSession) !== f.ownerSession || (f.ownerAttempt !== null && (typeof f.ownerAttempt !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/.test(f.ownerAttempt))) || typeof f.targetSession !== "string" || sessionPath(f.targetSession) !== f.targetSession || typeof f.reservationAttempt !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/.test(f.reservationAttempt) || typeof f.runtimeAttempt !== "string" || !f.runtimeAttempt || f.runtimeAttempt.length > 200 || /[\x00-\x1f]/.test(f.runtimeAttempt)) throw new Error("Invalid checkpoint fence");
+    if (!exactKeys(f, v3 ? ["kind", "participants", "requestId", "ownerSession", "ownerAttempt", "targetSession", "reservationAttempt", "runtimeAttempt", "incarnation"] : ["requestId", "ownerSession", "ownerAttempt", "targetSession", "reservationAttempt", "runtimeAttempt", "incarnation"]) || (v3 && (f.kind !== "subtree-stop" || !Array.isArray(f.participants) || f.participants.length < 1 || f.participants.length > MAX_LAUNCHES)) || typeof f.requestId !== "string" || !uuid.test(f.requestId) || typeof f.incarnation !== "string" || !uuid.test(f.incarnation) || typeof f.ownerSession !== "string" || sessionPath(f.ownerSession) !== f.ownerSession || (f.ownerAttempt !== null && (typeof f.ownerAttempt !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/.test(f.ownerAttempt))) || typeof f.targetSession !== "string" || sessionPath(f.targetSession) !== f.targetSession || typeof f.reservationAttempt !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/.test(f.reservationAttempt) || typeof f.runtimeAttempt !== "string" || !f.runtimeAttempt || f.runtimeAttempt.length > 200 || /[\x00-\x1f]/.test(f.runtimeAttempt)) throw new Error("Invalid checkpoint fence");
   }
   if (v.policy !== null) policyOf(v.policy);
   if (!v.attempts.every((a: any) => exactKeys(a, ["session", "parent", "attempt", "depth", "active", "loadoutHash"]) && typeof a.session === "string" && sessionPath(a.session) === a.session && typeof a.parent === "string" && sessionPath(a.parent) === a.parent && (a.loadoutHash === null || (typeof a.loadoutHash === "string" && /^[a-f0-9]{64}$/.test(a.loadoutHash))) && typeof a.attempt === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(a.attempt) && Number.isSafeInteger(a.depth) && a.depth > 0 && a.depth <= MAX_LAUNCHES && typeof a.active === "boolean")) throw new Error("Invalid delegation attempt state");
@@ -108,12 +120,32 @@ function stateOf(raw: string, root: string): TreeState {
     if (a.depth === 1 ? a.parent !== root : !v.attempts.some((p: Attempt) => p.session === a.parent && p.depth === a.depth - 1)) throw new Error("Invalid delegation ancestry");
     if (v.attempts.some((p: Attempt) => p.session === a.session && (p.parent !== a.parent || p.depth !== a.depth))) throw new Error("Conflicting delegation session identity");
   }
-  if (v2) {
+  if (v2 || v3) {
     const f = v.fence as CheckpointFence;
     const target = (v.attempts as Attempt[]).find(a => a.session === f.targetSession && a.attempt === f.reservationAttempt && a.parent === f.ownerSession);
     if (!v.policy || !target || (f.ownerSession === root
       ? f.ownerAttempt !== null || target.depth !== 1
       : f.ownerAttempt === null || !(v.attempts as Attempt[]).some(a => a.session === f.ownerSession && a.attempt === f.ownerAttempt && a.depth + 1 === target.depth))) throw new Error("Invalid checkpoint fence ancestry");
+    if (v3) {
+      const participants = (v.fence as SubtreeStopFence).participants;
+      const ids = new Set<string>(), sessions = new Set<string>();
+      for (const p of participants) {
+        if (!exactKeys(p, ["session", "parent", "attempt", "depth", "active", "loadoutHash"]) || p.active !== true || ids.has(p.attempt) || sessions.has(p.session)) throw new Error("Invalid subtree stop participant");
+        const original = (v.attempts as Attempt[]).find(a => a.attempt === p.attempt);
+        if (!original || original.session !== p.session || original.parent !== p.parent || original.depth !== p.depth || (p.loadoutHash !== null && (typeof p.loadoutHash !== "string" || original.loadoutHash !== p.loadoutHash))) throw new Error("Invalid subtree stop participant binding");
+        if (!descendsFrom(v.attempts, p, target)) throw new Error("Invalid subtree stop participant ancestry");
+        ids.add(p.attempt); sessions.add(p.session);
+      }
+      if (!ids.has(f.reservationAttempt) || (v.attempts as Attempt[]).some(a => a.active && descendsFrom(v.attempts, a, target) && !ids.has(a.attempt))) throw new Error("Missing subtree stop participant");
+      if (!Array.isArray(v.bindings) || v.bindings.length > participants.length) throw new Error("Invalid subtree stop bindings");
+      const bound = new Set<string>();
+      for (const b of v.bindings as SubtreeStopBinding[]) {
+        if (!exactKeys(b, ["reservationAttempt", "runtimeAttempt", "incarnation", "controller", "checkpointId", "shutdown", "numericExit"]) || !ids.has(b.reservationAttempt) || bound.has(b.reservationAttempt) || typeof b.runtimeAttempt !== "string" || !b.runtimeAttempt || b.runtimeAttempt.length > 200 || /[\x00-\x1f]/.test(b.runtimeAttempt) || typeof b.incarnation !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(b.incarnation) || !["unavailable", "accepted", "dispatching", "draining", "checkpointing", "awaiting-report", "failed"].includes(b.controller) || !(b.checkpointId === null || (typeof b.checkpointId === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(b.checkpointId))) || !["none", "intent", "invoked"].includes(b.shutdown) || !(b.numericExit === null || Number.isSafeInteger(b.numericExit))) throw new Error("Invalid subtree stop binding");
+        bound.add(b.reservationAttempt);
+      }
+      const rootBinding = v.bindings.find((b: SubtreeStopBinding) => b.reservationAttempt === f.reservationAttempt);
+      if (!rootBinding || rootBinding.runtimeAttempt !== f.runtimeAttempt || rootBinding.incarnation !== f.incarnation) throw new Error("Invalid subtree stop target binding");
+    }
   }
   return v;
 }
@@ -171,6 +203,17 @@ export async function openDelegationTree(input: { cwd: string; sessionFile: stri
     writeAtomic(statePath, { version: 1, rootSession: parent, policy: initialPolicy, attempts: [] });
     return initialPolicy ? tree : null;
   });
+}
+/** Permit unmanaged delivery only when retained child identity cannot indicate management. */
+export function assertUnmanagedNativeSession(sessionFile: string): void {
+  const parent = sessionPath(sessionFile);
+  if (safeRead(`${parent}.delegation-grant.json`, true) !== null) throw new Error("Managed delegation grant was not inherited");
+  const raw = safeRead(`${parent}.loadout.json`, true);
+  if (raw !== null) {
+    const loadout = parse(raw);
+    if (!loadout || typeof loadout !== "object" || Array.isArray(loadout)) throw new Error("Invalid retained loadout");
+    if (Object.hasOwn(loadout, "delegation")) throw new Error("Managed delegation grant was not inherited");
+  }
 }
 /** Open only an existing authenticated tree; unlike root discovery, never creates artifacts. */
 export async function openExistingDelegationTree(input: { sessionFile: string; inherited?: string | null }): Promise<DelegationTree> {
@@ -235,11 +278,150 @@ export async function fenceDelegationTree(tree: DelegationTree, fence: Checkpoin
   });
 }
 
+/** Fence all admissions and capture only the target's active subtree under the same lock. */
+export async function fenceSubtreeStop(tree: DelegationTree, binding: CheckpointFence, stillOwned: () => boolean): Promise<SubtreeStopFence> {
+  return locked(tree.directory, () => {
+    const state = readState(tree);
+    checkParent(tree, state);
+    if (!state.policy || state.fence) throw new Error("Delegation tree unavailable or already fenced");
+    const target = state.attempts.find(a => a.active && a.parent === tree.parentSession && a.session === binding.targetSession && a.attempt === binding.reservationAttempt && a.depth === tree.depth + 1);
+    if (binding.ownerSession !== tree.parentSession || binding.ownerAttempt !== (tree.parentAttempt ?? null) || !target || !target.loadoutHash || !stillOwned()) throw new Error("Subtree stop target ownership or resolved loadout unavailable");
+    const participants: Attempt[] = state.attempts.filter(a => a.active && descendsFrom(state.attempts, a, target)).sort((a, b) => a.depth - b.depth).map(a => ({ ...a }));
+    const fence: SubtreeStopFence = { ...binding, kind: "subtree-stop", participants };
+    const bindings: SubtreeStopBinding[] = [{ reservationAttempt: binding.reservationAttempt, runtimeAttempt: binding.runtimeAttempt, incarnation: binding.incarnation, controller: "unavailable", checkpointId: null, shutdown: "none", numericExit: null }];
+    const next = { ...state, version: 3 as const, fence, bindings };
+    stateOf(JSON.stringify(next), tree.rootSession);
+    writeAtomic(join(tree.directory, "state.json"), next);
+    return fence;
+  });
+}
+
+export async function subtreeStopSnapshot(tree: DelegationTree, requestId: string): Promise<{ fence: SubtreeStopFence; bindings: SubtreeStopBinding[]; activeAttempts: string[] }> {
+  return locked(tree.directory, () => {
+    const state = readState(tree), fence = state.fence;
+    if (state.version !== 3 || !fence || fence.requestId !== requestId || fence.ownerSession !== tree.parentSession || fence.ownerAttempt !== (tree.parentAttempt ?? null)) throw new Error("Subtree stop request not found for this tree owner");
+    const stop = fence as SubtreeStopFence;
+    return { fence: stop, bindings: state.bindings!, activeAttempts: stop.participants.filter(p => state.attempts.some(a => a.attempt === p.attempt && a.active)).map(p => p.attempt) };
+  });
+}
+
+/** Read a fenced participant only through its authenticated inherited tree grant. */
+export class SubtreeWorkFencedError extends Error {}
+/** Serialize terminal dispatch with subtree fencing, using the owner's exact live reservation. */
+export async function dispatchSubtreeChildWork<T>(reservation: DelegationReservation, stillOwned: () => boolean, dispatch: () => T): Promise<T> {
+  return locked(reservation.tree.directory, () => {
+    const state = readState(reservation.tree);
+    checkParent(reservation.tree, state);
+    const child = state.attempts.find(a => a.active && a.parent === reservation.tree.parentSession && a.session === reservation.session && a.attempt === reservation.attempt && a.depth === reservation.depth);
+    if (!child || !stillOwned()) throw new Error("Managed child ownership changed before terminal dispatch");
+    const fence = state.fence as SubtreeStopFence | undefined;
+    if (state.version === 3 && fence?.kind === "subtree-stop" && fence.participants.some(p => p.attempt === child.attempt && p.session === child.session)) throw new SubtreeWorkFencedError("New ordinary work rejected: subtree stop fence retained");
+    return dispatch();
+  });
+}
+export async function dispatchSubtreeWork(tree: DelegationTree, dispatch: () => void): Promise<void> {
+  await locked(tree.directory, () => {
+    const state = readState(tree);
+    checkParent(tree, state);
+    if (state.version === 3 && (state.fence as SubtreeStopFence).participants.some(p => p.session === tree.parentSession && p.attempt === tree.parentAttempt)) throw new SubtreeWorkFencedError("New ordinary work rejected: subtree stop fence retained");
+    dispatch();
+  });
+}
+export async function subtreeStopOwnerView(tree: DelegationTree, requestId: string): Promise<{ participant: Attempt; binding: SubtreeStopBinding | undefined; direct: Attempt[]; activeDescendants: string[]; unverifiedDescendants: string[] }> {
+  return locked(tree.directory, () => {
+    const state = readState(tree), fence = state.fence;
+    checkParent(tree, state);
+    if (state.version !== 3 || !fence || fence.requestId !== requestId || !tree.parentAttempt) throw new Error("Subtree stop participant unavailable");
+    const stop = fence as SubtreeStopFence;
+    const participant = stop.participants.find(p => p.session === tree.parentSession && p.attempt === tree.parentAttempt);
+    if (!participant || !participant.loadoutHash) throw new Error("Subtree stop participant binding unavailable");
+    const direct = stop.participants.filter(p => p.parent === participant.session && p.depth === participant.depth + 1);
+    const activeDescendants = stop.participants.filter(p => p.attempt !== participant.attempt && descendsFrom(state.attempts, p, participant) && state.attempts.some(a => a.attempt === p.attempt && a.active)).map(p => p.attempt);
+    const unverifiedDescendants = stop.participants.filter(p => p.attempt !== participant.attempt && descendsFrom(state.attempts, p, participant) && !state.bindings!.some(b => b.reservationAttempt === p.attempt && b.numericExit !== null)).map(p => p.attempt);
+    return { participant, binding: state.bindings!.find(b => b.reservationAttempt === participant.attempt), direct, activeDescendants, unverifiedDescendants };
+  });
+}
+
+export async function bindSubtreeStopChild(tree: DelegationTree, requestId: string, binding: Pick<SubtreeStopBinding, "reservationAttempt" | "runtimeAttempt" | "incarnation">, stillOwned: () => boolean): Promise<void> {
+  await locked(tree.directory, () => {
+    const state = readState(tree), fence = state.fence as SubtreeStopFence | undefined;
+    checkParent(tree, state);
+    if (state.version !== 3 || !fence || fence.requestId !== requestId || !tree.parentAttempt || !fence.participants.some(p => p.session === tree.parentSession && p.attempt === tree.parentAttempt && p.loadoutHash)) throw new Error("Subtree owner unavailable");
+    const child = fence.participants.find(p => p.attempt === binding.reservationAttempt && p.parent === tree.parentSession && p.depth === tree.depth + 1);
+    if (!child || !child.loadoutHash || !state.attempts.some(a => a.attempt === child.attempt && a.active && a.loadoutHash === child.loadoutHash) || !stillOwned()) throw new Error("Subtree child ownership or loadout uncertain");
+    if (state.bindings!.some(b => b.reservationAttempt === child.attempt)) throw new Error("Subtree child binding already exists; no replay");
+    state.bindings!.push({ ...binding, controller: "unavailable", checkpointId: null, shutdown: "none", numericExit: null });
+    stateOf(JSON.stringify(state), tree.rootSession);
+    writeAtomic(join(tree.directory, "state.json"), state);
+  });
+}
+export async function advanceSubtreeController(tree: DelegationTree, requestId: string, binding: Pick<SubtreeStopBinding, "reservationAttempt" | "runtimeAttempt" | "incarnation">, expected: SubtreeStopBinding["controller"][], next: SubtreeStopBinding["controller"], stillCurrent: () => boolean): Promise<void> {
+  await locked(tree.directory, () => {
+    const state = readState(tree), fence = state.fence as SubtreeStopFence | undefined;
+    checkParent(tree, state);
+    if (state.version !== 3 || !fence || fence.requestId !== requestId || tree.parentAttempt !== binding.reservationAttempt) throw new Error("Subtree controller identity unavailable");
+    const participant = fence.participants.find(p => p.session === tree.parentSession && p.attempt === tree.parentAttempt && p.loadoutHash);
+    const b = state.bindings!.find(x => x.reservationAttempt === binding.reservationAttempt && x.runtimeAttempt === binding.runtimeAttempt && x.incarnation === binding.incarnation);
+    if (!participant || !b || !expected.includes(b.controller) || !stillCurrent()) throw new Error("Subtree controller stale or already accepted; no replay");
+    b.controller = next;
+    stateOf(JSON.stringify(state), tree.rootSession);
+    writeAtomic(join(tree.directory, "state.json"), state);
+  });
+}
+export async function recordSubtreeCheckpointIntent(tree: DelegationTree, requestId: string, binding: Pick<SubtreeStopBinding, "reservationAttempt" | "runtimeAttempt" | "incarnation">, checkpointId: string, stillCurrent: () => boolean): Promise<void> {
+  await locked(tree.directory, () => {
+    const state = readState(tree), fence = state.fence as SubtreeStopFence | undefined;
+    checkParent(tree, state);
+    if (state.version !== 3 || !fence || fence.requestId !== requestId || tree.parentAttempt !== binding.reservationAttempt) throw new Error("Subtree checkpoint identity unavailable");
+    const participant = fence.participants.find(p => p.session === tree.parentSession && p.attempt === tree.parentAttempt && p.loadoutHash);
+    const b = state.bindings!.find(x => x.reservationAttempt === binding.reservationAttempt && x.runtimeAttempt === binding.runtimeAttempt && x.incarnation === binding.incarnation);
+    if (!participant || !b || b.checkpointId !== null || !stillCurrent() || fence.participants.some(p => p.attempt !== participant.attempt && descendsFrom(state.attempts, p, participant) && (state.attempts.some(a => a.attempt === p.attempt && a.active) || !state.bindings!.some(b => b.reservationAttempt === p.attempt && b.numericExit !== null)))) throw new Error("Subtree checkpoint blocked by descendants or stale identity");
+    b.checkpointId = checkpointId;
+    stateOf(JSON.stringify(state), tree.rootSession);
+    writeAtomic(join(tree.directory, "state.json"), state);
+  });
+}
+/** Persist only the exact current watcher's numeric exit-probe observation. */
+export async function recordSubtreeNumericExit(reservation: DelegationReservation, runtimeAttempt: string, code: number, stillOwned: () => boolean): Promise<void> {
+  if (!Number.isSafeInteger(code)) throw new Error("Invalid numeric subtree exit evidence");
+  const tree = reservation.tree;
+  await locked(tree.directory, () => {
+    const state = readState(tree);
+    if (state.version !== 3) return;
+    const fence = state.fence as SubtreeStopFence;
+    if (!fence.participants.some(p => p.attempt === reservation.attempt && p.session === reservation.session)) return;
+    checkParent(tree, state);
+    const b = state.bindings!.find(x => x.reservationAttempt === reservation.attempt);
+    // A pre-admitted unbound attempt can exit before any control binding exists.
+    // Its normal watcher must still finish; its subtree exit remains unverified.
+    if (!b) return;
+    if (b.runtimeAttempt !== runtimeAttempt || !state.attempts.some(a => a.attempt === reservation.attempt && a.session === reservation.session && a.active) || !stillOwned()) throw new Error("Subtree numeric exit ownership or binding uncertain");
+    if (b.numericExit !== null) {
+      if (b.numericExit !== code) throw new Error("Conflicting numeric subtree exit evidence");
+      return;
+    }
+    b.numericExit = code;
+    writeAtomic(join(tree.directory, "state.json"), state);
+  });
+}
+export async function markSubtreeShutdown(tree: DelegationTree, requestId: string, binding: Pick<SubtreeStopBinding, "reservationAttempt" | "runtimeAttempt" | "incarnation">, phase: "intent" | "invoked", stillCurrent: () => boolean): Promise<void> {
+  await locked(tree.directory, () => {
+    const state = readState(tree), fence = state.fence as SubtreeStopFence | undefined;
+    checkParent(tree, state);
+    if (state.version !== 3 || !fence || fence.requestId !== requestId || tree.parentAttempt !== binding.reservationAttempt) throw new Error("Subtree shutdown identity unavailable");
+    const participant = fence.participants.find(p => p.session === tree.parentSession && p.attempt === tree.parentAttempt && p.loadoutHash);
+    const b = state.bindings!.find(x => x.reservationAttempt === binding.reservationAttempt && x.runtimeAttempt === binding.runtimeAttempt && x.incarnation === binding.incarnation);
+    if (!participant || !b || b.shutdown !== (phase === "intent" ? "none" : "intent") || !stillCurrent() || fence.participants.some(p => p.attempt !== participant.attempt && descendsFrom(state.attempts, p, participant) && (state.attempts.some(a => a.attempt === p.attempt && a.active) || !state.bindings!.some(b => b.reservationAttempt === p.attempt && b.numericExit !== null)))) throw new Error("Subtree shutdown blocked by descendants or stale identity");
+    b.shutdown = phase;
+    writeAtomic(join(tree.directory, "state.json"), state);
+  });
+}
+
 /** No active managed attempts is not proof of parent, OS, or workspace settlement. */
 export async function checkpointTreeSnapshot(tree: DelegationTree, requestId: string): Promise<{ fence: CheckpointFence; activeManagedAttempts: number; drained: boolean }> {
   return locked(tree.directory, () => {
     const state = readState(tree), f = state.fence;
-    if (!f || f.requestId !== requestId || f.ownerSession !== tree.parentSession || f.ownerAttempt !== (tree.parentAttempt ?? null)) throw new Error("Checkpoint request not found for this tree owner");
+    if (state.version !== 2 || !f || f.requestId !== requestId || f.ownerSession !== tree.parentSession || f.ownerAttempt !== (tree.parentAttempt ?? null)) throw new Error("Checkpoint request not found for this tree owner");
     const activeManagedAttempts = state.attempts.filter(a => a.active).length;
     return { fence: f, activeManagedAttempts, drained: activeManagedAttempts === 0 };
   });

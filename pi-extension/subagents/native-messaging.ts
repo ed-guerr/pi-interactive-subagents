@@ -1,16 +1,19 @@
 import { randomUUID } from "node:crypto";
 import { constants, closeSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, linkSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
+import { SubtreeWorkFencedError } from "./delegation-limits.ts";
 
 const LIMIT = 128;
 const MAX_MESSAGE = 16 * 1024;
 const MAX_RECORD = 40 * 1024;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
-type Identity = { version: 1 | 2 | 3 | 4; sessionFile: string; attempt: string; incarnation: string };
-type Envelope = Identity & { id: string; message?: string; kind?: "reply" | "abort-request" | "checkpoint-request"; questionId?: string; turn?: string; rootSession?: string; reservationAttempt?: string };
+type Identity = { version: 1 | 2 | 3 | 4 | 5; sessionFile: string; attempt: string; incarnation: string };
+type Envelope = Identity & { id: string; message?: string; kind?: "reply" | "abort-request" | "checkpoint-request" | "subtree-stop-request"; questionId?: string; turn?: string; rootSession?: string; reservationAttempt?: string };
 export class NativeAbortIdleError extends Error {}
 type Question = Identity & { version: 2; questionId: string; name: string; agent: string; question: string; state: "pending" | "answered"; answerId?: string };
 export class NativeQuestionPendingError extends Error {}
+/** Callback rejected before any controller mutation or external effect. */
+export class NativeSubtreeRefusalError extends Error {}
 
 function identity(sessionFile: string, attempt: string) {
   if (!isAbsolute(sessionFile) || resolve(sessionFile) !== sessionFile || !attempt || attempt.length > 200 || /[\x00-\x1f]/.test(attempt)) throw new Error("Invalid native messaging identity");
@@ -72,7 +75,7 @@ function publish(path: string, value: unknown, replace = false) {
   } catch (e) { try { unlinkSync(temp); } catch {} throw e; }
 }
 function validIdentity(value: any, expected: { sessionFile: string; attempt: string }): value is Identity {
-  return value && (value.version === 1 || value.version === 2 || value.version === 3 || value.version === 4) && value.sessionFile === expected.sessionFile && value.attempt === expected.attempt && typeof value.incarnation === "string" && UUID.test(value.incarnation);
+  return value && (value.version === 1 || value.version === 2 || value.version === 3 || value.version === 4 || value.version === 5) && value.sessionFile === expected.sessionFile && value.attempt === expected.attempt && typeof value.incarnation === "string" && UUID.test(value.incarnation);
 }
 const controlKeys = ["version", "sessionFile", "attempt", "incarnation", "id", "kind", "turn"];
 const safeCodes = ["EACCES", "EPERM", "ENOENT", "EIO", "EROFS", "EMFILE", "ENFILE", "ELOOP"];
@@ -98,13 +101,21 @@ function checkpointRole(value: any, expected: Identity, role: "envelope" | "inte
   if (role === "conflict") return value.status === "conflict";
   return true;
 }
+function subtreeRole(value: any, expected: Identity, role: "envelope" | "intent" | "claim" | "receipt"): boolean {
+  if (!validIdentity(value, expected) || value.version !== 5 || value.incarnation !== expected.incarnation || typeof value.id !== "string" || !UUID.test(value.id) || value.kind !== "subtree-stop-request" || typeof value.rootSession !== "string" || !isAbsolute(value.rootSession) || resolve(value.rootSession) !== value.rootSession || typeof value.reservationAttempt !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/.test(value.reservationAttempt)) return false;
+  const extra = role === "envelope" ? [] : role === "receipt" ? ["status", "reason"] : ["state"];
+  if (!Object.keys(value).every(k => [...checkpointKeys, ...extra].includes(k))) return false;
+  if (role === "intent" || role === "claim") return value.state === "dispatching";
+  if (role === "receipt") return value.status === "runtime-observed" ? value.reason === undefined : value.status === "failed" && value.reason === "rejected";
+  return true;
+}
 function validEnvelope(value: any, expected: Identity): value is Envelope {
-  return value?.version === 4 ? checkpointRole(value, expected, "envelope") : value?.version === 3 ? controlRole(value, expected, "envelope") : validIdentity(value, expected) && value.incarnation === expected.incarnation && typeof value.id === "string" && UUID.test(value.id) && value.turn === undefined && typeof value.message === "string" && Buffer.byteLength(value.message) <= MAX_MESSAGE && value.message.length > 0 && (value.version === 1 ? value.kind === undefined && value.questionId === undefined : value.kind === "reply" && typeof value.questionId === "string" && UUID.test(value.questionId));
+  return value?.version === 5 ? subtreeRole(value, expected, "envelope") : value?.version === 4 ? checkpointRole(value, expected, "envelope") : value?.version === 3 ? controlRole(value, expected, "envelope") : validIdentity(value, expected) && value.incarnation === expected.incarnation && typeof value.id === "string" && UUID.test(value.id) && value.turn === undefined && typeof value.message === "string" && Buffer.byteLength(value.message) <= MAX_MESSAGE && value.message.length > 0 && (value.version === 1 ? value.kind === undefined && value.questionId === undefined : value.kind === "reply" && typeof value.questionId === "string" && UUID.test(value.questionId));
 }
 function rootPath(sessionFile: string) { return `${sessionFile}.native-messaging`; }
 function payload(e: Envelope) { return e.kind === "checkpoint-request" ? `[native-checkpoint ${e.id}]\nPlease provide a concise checkpoint as your final assistant response, including completed and remaining work, uncertainty and safe references; avoid secrets. Begin the response exactly with [checkpoint-report ${e.id} ${e.incarnation}] followed by a newline and the report. This is a request, not an abort.` : `[native-message ${e.id}]\n${e.message}`; }
-function same(a: Envelope, b: any) { return (a.version === 4 ? checkpointRole(b, a, "envelope") || checkpointRole(b, a, "intent") || checkpointRole(b, a, "claim") || checkpointRole(b, a, "receipt") || checkpointRole(b, a, "report") || checkpointRole(b, a, "conflict") : a.version === 3 ? controlCore(b, a) : validEnvelope(b, a)) && a.version === b.version && a.kind === b.kind && a.questionId === b.questionId && a.turn === b.turn && a.id === b.id && a.message === b.message && a.rootSession === b.rootSession && a.reservationAttempt === b.reservationAttempt; }
-function roleOK(envelope: Envelope, record: any, role: "intent" | "claim" | "receipt") { return envelope.version === 4 ? checkpointRole(record, envelope, role) : envelope.version !== 3 || controlRole(record, envelope, role); }
+function same(a: Envelope, b: any) { return (a.version === 5 ? subtreeRole(b, a, "envelope") || subtreeRole(b, a, "intent") || subtreeRole(b, a, "claim") || subtreeRole(b, a, "receipt") : a.version === 4 ? checkpointRole(b, a, "envelope") || checkpointRole(b, a, "intent") || checkpointRole(b, a, "claim") || checkpointRole(b, a, "receipt") || checkpointRole(b, a, "report") || checkpointRole(b, a, "conflict") : a.version === 3 ? controlCore(b, a) : validEnvelope(b, a)) && a.version === b.version && a.kind === b.kind && a.questionId === b.questionId && a.turn === b.turn && a.id === b.id && a.message === b.message && a.rootSession === b.rootSession && a.reservationAttempt === b.reservationAttempt; }
+function roleOK(envelope: Envelope, record: any, role: "intent" | "claim" | "receipt") { return envelope.version === 5 ? subtreeRole(record, envelope, role) : envelope.version === 4 ? checkpointRole(record, envelope, role) : envelope.version !== 3 || controlRole(record, envelope, role); }
 function questionPath(store: string, id: string) { return join(store, `question-${id}.json`); }
 function readQuestion(store: string, expected: Identity, id: string): Question {
   if (!UUID.test(id)) throw new Error("Invalid question ID");
@@ -124,7 +135,7 @@ function requirePending(store: string, expected: Identity, id: string) {
   return q;
 }
 
-export function startNativeReceiver(options: { sessionFile: string; attempt: string; send: (text: string, kind?: "reply") => void; abortRequest?: () => void; onAnswered?: (questionId: string) => void; onError: (error: Error) => void; intervalMs?: number; readAbortManifest?: (path: string) => unknown }) {
+export function startNativeReceiver(options: { sessionFile: string; attempt: string; send: (text: string, kind?: "reply") => void; dispatchWork?: (dispatch: () => void) => Promise<void>; subtreeStop?: (binding: NativeCheckpoint, current: () => boolean) => Promise<void>; abortRequest?: () => void; onAnswered?: (questionId: string) => void; onError: (error: Error) => void; intervalMs?: number; readAbortManifest?: (path: string) => unknown }) {
   const target = identity(options.sessionFile, options.attempt);
   const root = rootPath(target.sessionFile);
   ensureDir(root);
@@ -135,13 +146,18 @@ export function startNativeReceiver(options: { sessionFile: string; attempt: str
   const current: Identity = { version: 1, ...target, incarnation: randomUUID() };
   const store = join(root, current.incarnation);
   mkdirSync(store, { mode: 0o700 }); directory(store); syncDir(root);
-  const capabilities = ["correlated-questions-v2", "checkpoint-request-v1", ...(options.abortRequest ? ["abort-request-v1"] : [])];
+  const capabilities = ["correlated-questions-v2", "checkpoint-request-v1", ...(options.subtreeStop ? ["subtree-stop-request-v1"] : []), ...(options.abortRequest ? ["abort-request-v1"] : [])];
   let turn: string | undefined;
   const publishManifest = () => publish(join(root, "current.json"), { ...current, capabilities, ...(turn ? { abortTurn: turn } : {}) }, true);
   publishManifest();
   const pending = new Map<string, { envelope: Envelope; path: string }>();
   const checkpoints = new Map<string, { envelope: Envelope; path: string }>();
   let stopped = false, scanning = false;
+  const isCurrent = () => {
+    if (stopped) return false;
+    const manifest = readRecord(join(root, "current.json"));
+    return validIdentity(manifest, current) && manifest.version === 1 && manifest.incarnation === current.incarnation && Array.isArray(manifest.capabilities) && manifest.capabilities.includes("subtree-stop-request-v1");
+  };
   async function scan() {
     if (stopped || scanning) return;
     scanning = true;
@@ -235,6 +251,23 @@ export function startNativeReceiver(options: { sessionFile: string; attempt: str
           publish(join(path, "receipt.json"), { ...envelope, status: "abort-invoked" });
           continue;
         }
+        if (envelope.kind === "subtree-stop-request") {
+          let accepted = false;
+          try {
+            const latest = readRecord(join(root, "current.json"));
+            if (!validIdentity(latest, current) || latest.version !== 1 || latest.incarnation !== current.incarnation || !Array.isArray(latest.capabilities) || !latest.capabilities.includes("subtree-stop-request-v1") || !options.subtreeStop) throw new NativeSubtreeRefusalError("Subtree receiver stale or unsupported");
+            await options.subtreeStop({ sessionFile: envelope.sessionFile, attempt: envelope.attempt, incarnation: envelope.incarnation, id: envelope.id, rootSession: envelope.rootSession!, reservationAttempt: envelope.reservationAttempt! }, isCurrent);
+            accepted = true;
+            if (stopped) continue;
+            const after = readRecord(join(root, "current.json"));
+            if (!validIdentity(after, current) || after.version !== 1 || after.incarnation !== current.incarnation) throw new Error("Subtree receiver superseded after acceptance");
+            publish(join(path, "receipt.json"), { ...envelope, status: "runtime-observed" });
+          } catch (cause) {
+            if (!stopped && !accepted && cause instanceof NativeSubtreeRefusalError) publish(join(path, "receipt.json"), { ...envelope, status: "failed", reason: "rejected" });
+            if (!stopped) options.onError(new Error("Subtree stop receiver rejected or uncertain", { cause }));
+          }
+          continue;
+        }
         pending.set(envelope.id, { envelope, path });
         if (envelope.kind === "checkpoint-request") checkpoints.set(envelope.id, { envelope, path });
         try {
@@ -242,13 +275,15 @@ export function startNativeReceiver(options: { sessionFile: string; attempt: str
             const latest = readRecord(join(root, "current.json"));
             if (!validIdentity(latest, current) || latest.version !== 1 || latest.incarnation !== current.incarnation || !Array.isArray(latest.capabilities) || !latest.capabilities.every((capability: unknown) => typeof capability === "string") || !latest.capabilities.includes("checkpoint-request-v1")) throw new Error("Native checkpoint receiver superseded or malformed");
           }
-          options.send(payload(envelope), envelope.kind === "reply" ? "reply" : undefined);
+          const dispatch = () => options.send(payload(envelope), envelope.kind === "reply" ? "reply" : undefined);
+          if (!envelope.kind && options.dispatchWork) await options.dispatchWork(dispatch);
+          else dispatch();
         }
         catch (e) {
           pending.delete(envelope.id);
           checkpoints.delete(envelope.id);
-          publish(join(path, "receipt.json"), { ...envelope, status: "failed", reason: e instanceof NativeQuestionPendingError ? "question-pending" : "sdk-error" });
-          options.onError(new Error("Native SDK invocation failed", { cause: e }));
+          publish(join(path, "receipt.json"), { ...envelope, status: "failed", reason: e instanceof SubtreeWorkFencedError ? "subtree-fenced" : e instanceof NativeQuestionPendingError ? "question-pending" : "sdk-error" });
+          if (!(e instanceof SubtreeWorkFencedError)) options.onError(new Error("Native SDK invocation failed", { cause: e }));
         }
       }
     } finally { scanning = false; }
@@ -374,6 +409,58 @@ export async function sendNativeMessage(options: { sessionFile: string; attempt:
 }
 export type NativeCheckpoint = { sessionFile: string; attempt: string; incarnation: string; id: string; rootSession: string; reservationAttempt: string };
 
+export function preflightNativeSubtreeStop(sessionFile: string, attempt: string): { incarnation: string } {
+  const target = identity(sessionFile, attempt), root = rootPath(sessionFile);
+  directory(root);
+  const manifest = readRecord(join(root, "current.json"));
+  if (!validIdentity(manifest, target) || manifest.version !== 1 || !Array.isArray(manifest.capabilities) || !manifest.capabilities.every((v: unknown) => typeof v === "string") || !manifest.capabilities.includes("subtree-stop-request-v1")) throw new Error("Native receiver does not support subtree stop or identity mismatch");
+  const store = join(root, manifest.incarnation); directory(store);
+  if (currentQuestion(store, manifest)?.state === "pending") throw new Error("Subtree stop blocked by pending question");
+  return { incarnation: manifest.incarnation };
+}
+function subtreeEnvelope(binding: NativeCheckpoint): Envelope {
+  const e: Envelope = { version: 5, sessionFile: binding.sessionFile, attempt: binding.attempt, incarnation: binding.incarnation, id: binding.id, kind: "subtree-stop-request", rootSession: binding.rootSession, reservationAttempt: binding.reservationAttempt };
+  if (!subtreeRole(e, e, "envelope")) throw new Error("Invalid subtree stop binding");
+  return e;
+}
+export function readNativeSubtreeStop(binding: NativeCheckpoint): { request: "published" | "unavailable"; receipt: "runtime-observed" | "failed" | "unavailable" } {
+  const e = subtreeEnvelope(binding); identity(e.sessionFile, e.attempt);
+  const root = rootPath(e.sessionFile), store = join(root, e.incarnation); directory(root); directory(store);
+  let found: string | undefined;
+  for (let i = 0; i < LIMIT; i++) {
+    const path = join(store, String(i)); if (!present(path)) continue; directory(path);
+    if (!present(join(path, "envelope.json"))) continue;
+    const other = readRecord(join(path, "envelope.json")); if (other.id !== e.id) continue;
+    if (found || !same(e, other) || !subtreeRole(other, e, "envelope")) throw new Error("Conflicting subtree stop evidence");
+    found = path;
+  }
+  if (!found) return { request: "unavailable", receipt: "unavailable" };
+  if (!present(join(found, "receipt.json"))) return { request: "published", receipt: "unavailable" };
+  const receipt = readRecord(join(found, "receipt.json")), claim = readRecord(join(found, "claim.json")), intent = readRecord(join(store, `id-${e.id}.json`));
+  if (!same(e, receipt) || !subtreeRole(receipt, e, "receipt") || !same(e, claim) || !subtreeRole(claim, e, "claim") || !same(e, intent) || !subtreeRole(intent, e, "intent")) throw new Error("Malformed subtree stop receipt evidence");
+  return { request: "published", receipt: receipt.status };
+}
+export async function sendNativeSubtreeStop(binding: NativeCheckpoint, signal?: AbortSignal, timeoutMs = 2000) {
+  const e = subtreeEnvelope(binding);
+  if (signal?.aborted) throw new Error("Subtree stop cancelled before publication; fence retained");
+  if (preflightNativeSubtreeStop(e.sessionFile, e.attempt).incarnation !== e.incarnation) throw new Error("Subtree stop receiver changed; fence retained");
+  const root = rootPath(e.sessionFile), store = join(root, e.incarnation);
+  let path: string | undefined;
+  for (let i = 0; i < LIMIT; i++) { const candidate = join(store, String(i)); try { mkdirSync(candidate, { mode: 0o700 }); path = candidate; break; } catch (error: any) { if (error.code !== "EEXIST") throw error; } }
+  if (!path) throw new Error("Subtree stop capacity exhausted; fence retained");
+  try { directory(path); syncDir(store); publish(join(path, "envelope.json"), e); }
+  catch (cause) { throw new Error(`Subtree stop ${e.id} publication uncertain; fence retained`, { cause }); }
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (signal?.aborted) throw new Error(`Subtree stop ${e.id} cancelled; delivery uncertain and fence retained`);
+    const evidence = readNativeSubtreeStop(binding);
+    if (evidence.receipt === "runtime-observed") return evidence;
+    if (evidence.receipt === "failed") throw new Error(`Subtree stop ${e.id} receiver refused; fence retained`);
+    if (Date.now() >= deadline) throw new Error(`Subtree stop ${e.id} receipt timed out; delivery uncertain and fence retained`);
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+}
+
 /** Preflight does not reserve delivery; caller must revalidate after fencing. */
 export function preflightNativeCheckpoint(sessionFile: string, attempt: string): { incarnation: string } {
   const target = identity(sessionFile, attempt), root = rootPath(target.sessionFile);
@@ -494,6 +581,7 @@ async function sendNative(options: { sessionFile: string; attempt: string; messa
         if (receipt.reason === "idle-or-stale" && options.abortRequest) throw new Error(`Native abort request ${envelope.id} refused: target idle or stale`);
         if (receipt.reason === "receiver-validation" && options.abortRequest) throw new Error(`Native abort request ${envelope.id} receiver validation failed${receipt.code ? ` (${receipt.code})` : ""}; SDK not invoked; inspect retained records before retrying`);
         if (receipt.reason === "question-pending") throw new Error(`Native message ${envelope.id} refused: question pending; use an explicit correlated native reply`);
+        if (envelope.version === 1 && receipt.reason === "subtree-fenced") throw new Error(`Native message ${envelope.id} rejected before dispatch: subtree stop fence retained`);
         throw new Error(`Native message ${envelope.id} SDK dispatch failed; delivery may be uncertain`);
       }
       if (envelope.kind === "reply") {

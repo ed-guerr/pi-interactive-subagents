@@ -16,6 +16,9 @@ import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
 import { Box, Text } from "@mariozechner/pi-tui";
 import { Type } from "@sinclair/typebox";
 import { writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { assertUnmanagedNativeSession, openExistingDelegationTree, subtreeStopOwnerView, dispatchSubtreeWork, advanceSubtreeController, recordSubtreeCheckpointIntent, markSubtreeShutdown, type DelegationTree } from "./delegation-limits.ts";
+import { notifySubtreeOwner } from "./tree-stop.ts";
 import { createSubagentActivityRecorder } from "./activity.ts";
 
 export function shouldMarkUserTookOver(agentStarted: boolean): boolean {
@@ -110,7 +113,7 @@ export function parseDeniedTools(rawValue: string | undefined): string[] {
     .filter(Boolean);
 }
 
-import { NativeAbortIdleError, NativeQuestionPendingError, publishQuestionNotification, startNativeReceiver } from "./native-messaging.ts";
+import { NativeAbortIdleError, NativeQuestionPendingError, NativeSubtreeRefusalError, publishQuestionNotification, startNativeReceiver, sendNativeCheckpoint, readNativeCheckpoint, type NativeCheckpoint } from "./native-messaging.ts";
 
 export default function (pi: ExtensionAPI) {
   let toolNames: string[] = [];
@@ -188,15 +191,18 @@ export default function (pi: ExtensionAPI) {
   let correlatedWaiting = false;
   let pendingQuestionId: string | undefined;
   let nativeReceiver: ReturnType<typeof startNativeReceiver> | undefined;
+  let subtree: { binding: NativeCheckpoint; tree: DelegationTree; abort: AbortController; receiverCurrent: () => boolean; checkpointId?: string; checkpointDelivery?: Promise<unknown>; shutdownStarted?: boolean } | undefined;
+  let subtreeTurn = 0;
+  function closeSubtree() { subtree?.abort.abort(); subtree = undefined; }
   let activeAbortContext: import("@mariozechner/pi-coding-agent").ExtensionContext | undefined;
   let activeAbortSignal: AbortSignal | undefined;
   // Snapshot contexts cannot safely bind an abort to the current run.
   const liveSignalContext = (ctx: unknown) => !!ctx && typeof Object.getOwnPropertyDescriptor(ctx, "signal")?.get === "function";
   const closeNativeReceiver = () => { activeAbortContext = undefined; activeAbortSignal = undefined; nativeReceiver?.stop(); nativeReceiver = undefined; };
-  const nativeError = (error: Error) => {
+  const nativeError = (error: Error, ref?: { requestId: string; reservationAttempt: string }) => {
     // Only fixed internal diagnostics and a bounded set of OS codes are safe;
     // SDK exception text can contain arbitrary user data or credentials.
-    const known = new Set(["Could not start native messaging receiver", "Native receiver scan failed; pending delivery is uncertain", "Native observation persistence failed; delivery is uncertain", "Native SDK invocation failed", "Native receiver validation failed", "Native abort signal unavailable", "Invalid native messaging identity", "Unsafe native messaging session directory", "Unsafe native messaging session file", "Unsafe native messaging directory", "Unsafe native messaging record", "Malformed native messaging JSON record", "Malformed native receiver manifest", "Native receiver incarnation superseded", "Malformed or mismatched native envelope", "Malformed or mismatched native claim", "Conflicting native message identity", "Encoded native messaging record exceeds size limit"]);
+    const known = new Set(["Could not start native messaging receiver", "Native receiver scan failed; pending delivery is uncertain", "Native observation persistence failed; delivery is uncertain", "Native SDK invocation failed", "Native receiver validation failed", "Native abort signal unavailable", "Subtree stop controller failed or uncertain; fence retained", "Subtree controller failure persistence uncertain", "Subtree shutdown invocation failed or uncertain; fence retained", "Invalid native messaging identity", "Unsafe native messaging session directory", "Unsafe native messaging session file", "Unsafe native messaging directory", "Unsafe native messaging record", "Malformed native messaging JSON record", "Malformed native receiver manifest", "Native receiver incarnation superseded", "Malformed or mismatched native envelope", "Malformed or mismatched native claim", "Conflicting native message identity", "Encoded native messaging record exceeds size limit"]);
     const codes = new Set(["EACCES", "EPERM", "ENOENT", "EEXIST", "ENOSPC", "EIO", "EROFS", "EMFILE", "ENFILE", "ELOOP"]);
     const details: string[] = []; let cause: unknown = error;
     for (let depth = 0; cause instanceof Error && depth < 4; depth++) {
@@ -205,11 +211,13 @@ export default function (pi: ExtensionAPI) {
       if (typeof code === "string" && codes.has(code)) details.push(code);
       cause = cause.cause;
     }
-    console.error(`Native messaging receiver error: ${details.join(": ") || "unclassified error"}; inspect retained records before retrying`);
+    const identity = ref && /^[0-9a-f-]{36}$/.test(ref.requestId) && /^[a-zA-Z0-9_-]{1,128}$/.test(ref.reservationAttempt) ? ` (request ${ref.requestId}, participant ${ref.reservationAttempt})` : "";
+    console.error(`Native messaging receiver error${identity}: ${details.join(": ") || "unclassified error"}; inspect retained records before retrying`);
   };
 
   // Show widget + status bar on session start
   pi.on("session_start", (_event, ctx) => {
+    closeSubtree();
     closeNativeReceiver();
     recorder.sessionStart();
     const sessionFile = process.env.PI_SUBAGENT_SESSION;
@@ -218,7 +226,56 @@ export default function (pi: ExtensionAPI) {
       try {
         let supportsAbort = false;
         try { supportsAbort = liveSignalContext(ctx); } catch (cause) { nativeError(new Error("Native abort signal unavailable", { cause })); }
-        nativeReceiver = startNativeReceiver({ sessionFile, attempt, onError: nativeError, ...(supportsAbort ? { abortRequest() {
+        nativeReceiver = startNativeReceiver({ sessionFile, attempt, onError: nativeError, async dispatchWork(dispatch) {
+          if (!process.env.PI_SUBAGENT_TREE_GRANT) { assertUnmanagedNativeSession(sessionFile); dispatch(); return; }
+          const tree = await openExistingDelegationTree({ sessionFile, inherited: process.env.PI_SUBAGENT_TREE_GRANT });
+          await dispatchSubtreeWork(tree, dispatch);
+        }, async subtreeStop(binding, receiverCurrent) {
+          if (subtree || awaitingAnswer || binding.sessionFile !== sessionFile || binding.attempt !== attempt || ctx.sessionManager?.getSessionFile() !== sessionFile) throw new NativeSubtreeRefusalError("Subtree request blocked by question, active request, or stale session");
+          let tree: DelegationTree, view: Awaited<ReturnType<typeof subtreeStopOwnerView>>;
+          try {
+            tree = await openExistingDelegationTree({ sessionFile, inherited: process.env.PI_SUBAGENT_TREE_GRANT });
+            view = await subtreeStopOwnerView(tree, binding.id);
+            if (tree.rootSession !== binding.rootSession || tree.parentAttempt !== binding.reservationAttempt || view.binding?.runtimeAttempt !== attempt || view.binding?.incarnation !== binding.incarnation || view.binding.checkpointId !== null) throw new Error("Subtree request binding mismatch or already started");
+          } catch (cause) { throw new NativeSubtreeRefusalError("Subtree request validation refused", { cause }); }
+          const identity = { reservationAttempt: binding.reservationAttempt, runtimeAttempt: attempt, incarnation: binding.incarnation };
+          await advanceSubtreeController(tree, binding.id, identity, ["unavailable"], "accepted", () => receiverCurrent() && !subtree && !awaitingAnswer && ctx.sessionManager?.getSessionFile() === sessionFile && process.env.PI_SUBAGENT_ID === attempt && process.env.PI_SUBAGENT_SESSION === sessionFile);
+          if (!receiverCurrent()) throw new Error("Subtree receiver replaced after acceptance");
+          const job: NonNullable<typeof subtree> = { binding, tree, abort: new AbortController(), receiverCurrent };
+          subtree = job;
+          void (async () => {
+            const current = () => subtree === job && !job.abort.signal.aborted && receiverCurrent() && ctx.sessionManager?.getSessionFile() === sessionFile && process.env.PI_SUBAGENT_ID === attempt && process.env.PI_SUBAGENT_SESSION === sessionFile;
+            try {
+              await advanceSubtreeController(tree, binding.id, identity, ["accepted"], "dispatching", current);
+              if (view.activeDescendants.length) {
+                if (!current()) throw new Error("Subtree receiver replaced before dispatch");
+                if (!pi.events) throw new Error("Subtree owner bridge unavailable");
+                await notifySubtreeOwner(pi.events, { requestId: binding.id, sessionFile, attempt, current }, job.abort.signal, 10000);
+              }
+              await advanceSubtreeController(tree, binding.id, identity, ["dispatching"], "draining", current);
+              const deadline = Date.now() + 30000;
+              for (;;) {
+                if (!current() || awaitingAnswer) throw new Error("Subtree checkpoint blocked or stale");
+                const latest = await subtreeStopOwnerView(tree, binding.id);
+                if (!latest.activeDescendants.length && !latest.unverifiedDescendants.length) break;
+                if (Date.now() >= deadline) throw new Error("Subtree descendant drain deadline exceeded");
+                await new Promise<void>(resolve => setTimeout(resolve, 50));
+              }
+              await advanceSubtreeController(tree, binding.id, identity, ["draining"], "checkpointing", current);
+              const checkpointId = randomUUID();
+              await recordSubtreeCheckpointIntent(tree, binding.id, { reservationAttempt: binding.reservationAttempt, runtimeAttempt: attempt, incarnation: binding.incarnation }, checkpointId, () => current() && !awaitingAnswer);
+              if (!current()) throw new Error("Subtree receiver replaced before checkpoint");
+              job.checkpointId = checkpointId;
+              job.checkpointDelivery = sendNativeCheckpoint({ ...binding, id: checkpointId }, job.abort.signal, 10000);
+              await job.checkpointDelivery;
+              await advanceSubtreeController(tree, binding.id, identity, ["checkpointing"], "awaiting-report", current);
+            } catch (cause) {
+              try { await advanceSubtreeController(tree, binding.id, identity, ["accepted", "dispatching", "draining", "checkpointing"], "failed", current); }
+              catch (persistenceCause) { nativeError(new Error("Subtree controller failure persistence uncertain", { cause: persistenceCause }), { requestId: binding.id, reservationAttempt: binding.reservationAttempt }); }
+              nativeError(new Error("Subtree stop controller failed or uncertain; fence retained", { cause }), { requestId: binding.id, reservationAttempt: binding.reservationAttempt });
+            }
+          })();
+        }, ...(supportsAbort ? { abortRequest() {
           const current = activeAbortContext, bound = activeAbortSignal;
           try {
             if (!current || !bound || !liveSignalContext(current) || current.sessionManager.getSessionFile() !== sessionFile || process.env.PI_SUBAGENT_SESSION !== sessionFile || process.env.PI_SUBAGENT_ID !== attempt || current.isIdle() || current.signal !== bound || bound.aborted) throw new NativeAbortIdleError("Native abort target is idle or stale");
@@ -272,6 +329,15 @@ export default function (pi: ExtensionAPI) {
     recorder.agentStart();
   });
 
+  // One final synchronous guard and shutdown invocation for both ordinary and
+  // explicitly requested exits. No asynchronous gap follows the guard.
+  function guardedShutdown(ctx: { shutdown(): void }, current: () => boolean): boolean {
+    if (awaitingAnswer || runningChildrenCount() > 0 || !current()) return false;
+    recorder.agentEndDone();
+    ctx.shutdown();
+    return true;
+  }
+
   pi.on("agent_end", (event, ctx) => {
     activeAbortContext = undefined; activeAbortSignal = undefined;
     try { nativeReceiver?.setAbortActive(false); } catch (error) { closeNativeReceiver(); nativeError(new Error("Native receiver scan failed; pending delivery is uncertain", { cause: error })); }
@@ -288,6 +354,7 @@ export default function (pi: ExtensionAPI) {
       !awaitingAnswer &&
       !hasPendingChildren &&
       autoExit &&
+      !subtree &&
       shouldAutoExitOnAgentEnd(userTookOver, messages);
 
     if (shouldExit) {
@@ -314,9 +381,7 @@ export default function (pi: ExtensionAPI) {
         }
       }
 
-      recorder.agentEndDone();
-      ctx.shutdown();
-      return;
+      if (guardedShutdown(ctx, () => autoExit && !subtree && shouldAutoExitOnAgentEnd(userTookOver, messages))) return;
     }
 
     recorder.agentEndWaiting();
@@ -327,7 +392,37 @@ export default function (pi: ExtensionAPI) {
     }
   });
 
+  pi.on("agent_end", (event, ctx) => {
+    const job = subtree;
+    const messages = (event as any).messages;
+    const latestAssistant = Array.isArray(messages) ? [...messages].reverse().find((message: any) => message?.role === "assistant") : undefined;
+    if (!job?.checkpointId || job.shutdownStarted || awaitingAnswer || runningChildrenCount() > 0 || latestAssistant?.stopReason !== "stop") return;
+    const turn = subtreeTurn;
+    const current = () => subtree === job && subtreeTurn === turn && !job.abort.signal.aborted && job.receiverCurrent() && ctx.sessionManager?.getSessionFile() === job.binding.sessionFile && process.env.PI_SUBAGENT_ID === job.binding.attempt && process.env.PI_SUBAGENT_SESSION === job.binding.sessionFile && !awaitingAnswer && runningChildrenCount() === 0 && ctx.isIdle();
+    job.shutdownStarted = true;
+    // The SDK may not expose idle until after this event listener returns.
+    // Do not block agent_end while waiting for that transition.
+    void (async () => {
+      try {
+        if (!job.checkpointDelivery) throw new Error("Subtree checkpoint delivery unavailable");
+        await job.checkpointDelivery;
+        if (!readNativeCheckpoint({ ...job.binding, id: job.checkpointId! }).report) { job.shutdownStarted = false; return; }
+        const deadline = Date.now() + 10000;
+        while (!current()) {
+          if (subtree !== job || subtreeTurn !== turn || job.abort.signal.aborted || !job.receiverCurrent()) throw new Error("Subtree shutdown context changed");
+          if (Date.now() >= deadline) throw new Error("Subtree shutdown idle deadline exceeded");
+          await new Promise<void>(resolve => setTimeout(resolve, 25));
+        }
+        const identity = { reservationAttempt: job.binding.reservationAttempt, runtimeAttempt: job.binding.attempt, incarnation: job.binding.incarnation };
+        await markSubtreeShutdown(job.tree, job.binding.id, identity, "intent", current);
+        if (!guardedShutdown(ctx, current)) throw new Error("Subtree shutdown context changed after intent");
+        await markSubtreeShutdown(job.tree, job.binding.id, identity, "invoked", current);
+      } catch (cause) { nativeError(new Error("Subtree shutdown invocation failed or uncertain; fence retained", { cause }), { requestId: job.binding.id, reservationAttempt: job.binding.reservationAttempt }); }
+    })();
+  });
+
   pi.on("turn_start", (event) => {
+    subtreeTurn++;
     recorder.turnStart((event as any).turnIndex);
   });
 
@@ -373,6 +468,7 @@ export default function (pi: ExtensionAPI) {
   });
 
   const invalidateAbortTurn = () => {
+    closeSubtree();
     activeAbortContext = undefined; activeAbortSignal = undefined;
     try { nativeReceiver?.setAbortActive(false); } catch (error) { closeNativeReceiver(); nativeError(new Error("Native receiver scan failed; pending delivery is uncertain", { cause: error })); }
   };
@@ -381,6 +477,7 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_before_tree", invalidateAbortTurn);
 
   pi.on("session_shutdown", (event) => {
+    closeSubtree();
     closeNativeReceiver();
     recorder.sessionShutdown((event as any).reason);
   });

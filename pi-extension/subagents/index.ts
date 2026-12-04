@@ -2,8 +2,9 @@ import type { ExtensionAPI, ExtensionContext } from "@mariozechner/pi-coding-age
 import { keyHint } from "@mariozechner/pi-coding-agent";
 import { Type, type Static } from "@sinclair/typebox";
 import { StringEnum } from "@mariozechner/pi-ai";
-import { assertLegacyQuestionReceiver, claimQuestionNotification, readQuestionSignal, sendNativeMessage, sendNativeAbortRequest, preflightNativeCheckpoint, sendNativeCheckpoint, readNativeCheckpoint } from "./native-messaging.ts";
-import { openExistingDelegationTree, fenceDelegationTree, checkpointTreeSnapshot } from "./delegation-limits.ts";
+import { assertLegacyQuestionReceiver, claimQuestionNotification, readQuestionSignal, sendNativeMessage, sendNativeAbortRequest, preflightNativeCheckpoint, sendNativeCheckpoint, readNativeCheckpoint, preflightNativeSubtreeStop, sendNativeSubtreeStop, readNativeSubtreeStop } from "./native-messaging.ts";
+import { openExistingDelegationTree, fenceDelegationTree, checkpointTreeSnapshot, fenceSubtreeStop, subtreeStopSnapshot, subtreeStopOwnerView, bindSubtreeStopChild, dispatchSubtreeChildWork, SubtreeWorkFencedError } from "./delegation-limits.ts";
+import { registerSubtreeOwner, recordSubtreePollExit } from "./tree-stop.ts";
 import { randomUUID } from "node:crypto";
 import { Box, Text, truncateToWidth, visibleWidth } from "@mariozechner/pi-tui";
 import { dirname, join, resolve } from "node:path";
@@ -842,13 +843,20 @@ function startStatusRefresh(pi: ExtensionAPI) {
       // RECURRING state-of-play checkpoint (every warnAt compactions) and the
       // ceiling is the one-shot parent wake (steer, or kill + re-dispatch).
       if (!running.interactive) {
+        const watchdogSteer = (message: string) => {
+          const send = () => steerSubagent(running, message);
+          if (!running.delegationReservation) { send(); return; }
+          void dispatchSubtreeChildWork(running.delegationReservation, () => runningSubagents.get(running.id) === running, send).catch((cause) => {
+            if (!(cause instanceof SubtreeWorkFencedError)) console.error(`Managed watchdog steer for ${running.name} could not be dispatched; inspect retained delegation state`, cause);
+          });
+        };
         const watch = compactionWatcher.observe(running.id, running.sessionFile);
         if (watch?.event === "warn") {
           const checkpoint = Math.ceil(watch.count / statusConfig.compactionWatch.warnAt);
-          steerSubagent(running, formatCompactionWarnSteer(running.name, watch.count, checkpoint));
+          watchdogSteer(formatCompactionWarnSteer(running.name, watch.count, checkpoint));
         } else if (watch?.event === "ceiling") {
           transitionLines.push(formatCompactionCeilingLine(running.name, watch.count));
-          steerSubagent(running, formatCompactionCeilingSteer(running.name, watch.count));
+          watchdogSteer(formatCompactionCeilingSteer(running.name, watch.count));
         }
       }
     }
@@ -1002,7 +1010,8 @@ const watcherDependencies: WatcherDependencies = {
 };
 
 function watchSubagent(running: RunningSubagent, signal: AbortSignal, captureBeforeRelease?: () => void, onOwnedRemoval?: () => void): Promise<SubagentResult> {
-  return watchRuntimeSubagent(running, signal, { ...watcherDependencies, captureBeforeRelease, isCurrent: () => runningSubagents.get(running.id) === running, remove: id => { if (runningSubagents.get(id) === running && watcherDependencies.remove(id)) onOwnedRemoval?.(); }, release: id => { if (runningSubagents.get(id) === running || !runningSubagents.has(id)) watcherDependencies.release(id); } });
+  const isCurrent = () => runningSubagents.get(running.id) === running;
+  return watchRuntimeSubagent(running, signal, { ...watcherDependencies, captureBeforeRelease, pollForExit: recordSubtreePollExit(watcherDependencies.pollForExit, running, signal, isCurrent), isCurrent, remove: id => { if (isCurrent() && watcherDependencies.remove(id)) onOwnedRemoval?.(); }, release: id => { if (isCurrent() || !runningSubagents.has(id)) watcherDependencies.release(id); } });
 }
 
 export default function subagentsExtension(pi: ExtensionAPI) {
@@ -1011,6 +1020,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
     diagnose: operation => console.error(`Subagent ${operation}; validator cleanup may be uncertain.`),
   });
   let resultOwner = newResultOwner();
+  let closeSubtreeOwner: (() => void) | undefined;
   const resumeGuard = createResumeSessionGuard();
   function watchAndPublish(running: RunningSubagent, signal: AbortSignal, options: { resumed: boolean; entryCountBefore?: number; sessionId?: string }) {
     const owner = resultOwner;
@@ -1053,6 +1063,32 @@ export default function subagentsExtension(pi: ExtensionAPI) {
   latestPi = pi;
   // Capture the UI context for widget updates
   pi.on("session_start", async (_event, ctx) => {
+    closeSubtreeOwner?.(); closeSubtreeOwner = undefined;
+    const ownerSessionFile = ctx.sessionManager?.getSessionFile?.(), ownerSessionId = ctx.sessionManager?.getSessionId?.();
+    if (pi.events && ownerSessionFile && ownerSessionId) {
+      closeSubtreeOwner = registerSubtreeOwner(pi.events, async (command, ownerSignal) => {
+        const current = () => !ownerSignal.aborted && (command.current?.() ?? true) && command.sessionFile === ownerSessionFile && command.attempt === process.env.PI_SUBAGENT_ID && ctx.sessionManager.getSessionFile() === ownerSessionFile;
+        if (!current()) throw new Error("Subtree owner session changed");
+        const tree = await openExistingDelegationTree({ sessionFile: ownerSessionFile, inherited: process.env.PI_SUBAGENT_TREE_GRANT });
+        const view = await subtreeStopOwnerView(tree, command.requestId);
+        for (const participant of view.direct) {
+          if (!current()) throw new Error("Subtree owner closed; delivery may be uncertain");
+          if (!view.activeDescendants.includes(participant.attempt)) continue;
+          const matches = [...runningSubagents.values()].filter(r => r.parentSessionId === ownerSessionId && r.sessionFile === participant.session && r.delegationReservation?.attempt === participant.attempt);
+          if (matches.length !== 1) throw new Error("Subtree direct child unavailable; retained uncertainty");
+          const child = matches[0], reservation = child.delegationReservation!;
+          liveRuntime.assertControllable(child);
+          if (child.cli && child.cli !== "pi" || reservation.tree.directory !== tree.directory || reservation.tree.parentSession !== tree.parentSession || reservation.tree.parentAttempt !== tree.parentAttempt) throw new Error("Subtree direct child unsupported or stale");
+          const { incarnation } = preflightNativeSubtreeStop(child.sessionFile, child.id);
+          await bindSubtreeStopChild(tree, command.requestId, { reservationAttempt: participant.attempt, runtimeAttempt: child.id, incarnation }, () => {
+            try { liveRuntime.assertControllable(child); return current() && runningSubagents.get(child.id) === child && child.delegationReservation === reservation; } catch { return false; }
+          });
+          liveRuntime.assertControllable(child);
+          if (!current() || runningSubagents.get(child.id) !== child || child.delegationReservation !== reservation) throw new Error("Subtree child changed or owner closed after binding");
+          await sendNativeSubtreeStop({ sessionFile: child.sessionFile, attempt: child.id, incarnation, id: command.requestId, rootSession: tree.rootSession, reservationAttempt: participant.attempt }, ownerSignal, 10000);
+        }
+      });
+    }
     const previousOwner = resultOwner;
     resultOwner = newResultOwner();
     const closingOwner = previousOwner.close();
@@ -1070,6 +1106,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 
   // Clean up on session shutdown
   pi.on("session_shutdown", async (_event, _ctx) => {
+    closeSubtreeOwner?.(); closeSubtreeOwner = undefined;
     const closingOwner = resultOwner.close();
     if (widgetInterval) {
       clearInterval(widgetInterval);
@@ -1409,10 +1446,43 @@ export default function subagentsExtension(pi: ExtensionAPI) {
     name: "subagent_stop",
     label: "Request Subagent Abort",
     description: "Request native abort, or checkpoint-drain with explicit scope tree; checkpoint-status reads a request by ID. Tree drain counts managed child attempts only, not parent, workspace or unmanaged descendants. No request proves task success, exit or rollback.",
-    parameters: Type.Object({ name: Type.Optional(Type.String()), action: StringEnum(["abort-request", "checkpoint-drain", "checkpoint-status"] as const), scope: Type.Optional(StringEnum(["tree"] as const)), requestId: Type.Optional(Type.String()) }),
+    parameters: Type.Object({ name: Type.Optional(Type.String()), action: StringEnum(["abort-request", "checkpoint-drain", "checkpoint-status", "subtree-stop-request", "subtree-stop-status"] as const), scope: Type.Optional(StringEnum(["tree"] as const)), requestId: Type.Optional(Type.String()) }),
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-      const allowedKeys = params.action === "checkpoint-drain" ? ["action", "name", "scope"] : params.action === "checkpoint-status" ? ["action", "requestId"] : ["action", "name"];
+      const allowedKeys = params.action === "checkpoint-drain" || params.action === "subtree-stop-request" ? ["action", "name", "scope"] : params.action === "checkpoint-status" || params.action === "subtree-stop-status" ? ["action", "requestId"] : ["action", "name"];
       if (Object.keys(params).some(key => !allowedKeys.includes(key))) throw new Error("Unexpected stop action argument.");
+      if (params.action === "subtree-stop-request" || params.action === "subtree-stop-status") {
+        const isStatus = params.action === "subtree-stop-status";
+        if (isStatus ? (typeof params.requestId !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(params.requestId) || params.name !== undefined || params.scope !== undefined) : (params.scope !== "tree" || typeof params.name !== "string" || !params.name.trim() || params.requestId !== undefined)) throw new Error(isStatus ? "Subtree stop status requires only an exact requestId." : "Subtree stop requires name and explicit scope tree only.");
+        const parentSessionId = ctx?.sessionManager?.getSessionId(), parentFile = ctx?.sessionManager?.getSessionFile?.();
+        if (!parentSessionId || !parentFile) throw new Error("Subtree stop requires a persistent current parent identity.");
+        if (signal?.aborted) throw new Error("Subtree stop cancelled before mutation.");
+        const tree = await openExistingDelegationTree({ sessionFile: parentFile, inherited: process.env.PI_SUBAGENT_TREE_GRANT });
+        if (isStatus) {
+          const snapshot = await subtreeStopSnapshot(tree, params.requestId!);
+          const participants = snapshot.fence.participants.map(p => {
+            const b = snapshot.bindings.find(x => x.reservationAttempt === p.attempt);
+            const evidence = b ? readNativeSubtreeStop({ sessionFile: p.session, attempt: b.runtimeAttempt, incarnation: b.incarnation, id: snapshot.fence.requestId, rootSession: tree.rootSession, reservationAttempt: p.attempt }) : null;
+            const checkpoint = b?.checkpointId ? readNativeCheckpoint({ sessionFile: p.session, attempt: b.runtimeAttempt, incarnation: b.incarnation, id: b.checkpointId, rootSession: tree.rootSession, reservationAttempt: p.attempt }) : null;
+            return { reservationAttempt: p.attempt, active: snapshot.activeAttempts.includes(p.attempt), binding: b ?? null, evidence, checkpoint };
+          });
+          return { content: [{ type: "text" as const, text: `Subtree stop ${params.requestId}: fence retained; receipt, shutdown and numeric exit are independent. No workspace or unmanaged process settlement is established.` }], details: { requestId: params.requestId, fence: "persisted", participants } };
+        }
+        const matches = Array.from(runningSubagents.values()).filter(r => r.name === params.name!.trim() && r.parentSessionId === parentSessionId);
+        if (matches.length !== 1 || !(matches[0].cli === undefined || matches[0].cli === "pi") || !matches[0].delegationReservation) throw new Error("Subtree stop requires exactly one currently owned managed native Pi child; no fallback.");
+        const child = matches[0], reservation = child.delegationReservation!;
+        liveRuntime.assertControllable(child);
+        if (reservation.session !== child.sessionFile || reservation.tree.directory !== tree.directory || reservation.tree.parentSession !== tree.parentSession || reservation.tree.parentAttempt !== tree.parentAttempt) throw new Error("Subtree stop child is not owned by this tree parent.");
+        const { incarnation } = preflightNativeSubtreeStop(child.sessionFile, child.id);
+        const binding = { requestId: randomUUID(), ownerSession: tree.parentSession, ownerAttempt: tree.parentAttempt ?? null, targetSession: reservation.session, reservationAttempt: reservation.attempt, runtimeAttempt: child.id, incarnation };
+        try { await fenceSubtreeStop(tree, binding, () => { try { liveRuntime.assertControllable(child); return !signal?.aborted && runningSubagents.get(child.id) === child && child.delegationReservation === reservation; } catch { return false; } }); }
+        catch (cause) { throw new Error(`Subtree stop ${binding.requestId} fence failed or is uncertain; inspect tree before retrying.`, { cause }); }
+        try {
+          liveRuntime.assertControllable(child);
+          if (runningSubagents.get(child.id) !== child || child.delegationReservation !== reservation) throw new Error("Subtree stop target ownership changed after fencing");
+          const evidence = await sendNativeSubtreeStop({ sessionFile: binding.targetSession, attempt: child.id, incarnation, id: binding.requestId, rootSession: tree.rootSession, reservationAttempt: binding.reservationAttempt }, signal);
+          return { content: [{ type: "text" as const, text: `Subtree stop ${binding.requestId}: tree fenced, receiver observed request only; inspect status. Exit and workspace settlement are not established.` }], details: { requestId: binding.requestId, fence: "persisted", ...evidence } };
+        } catch (cause) { throw new Error(`Subtree stop ${binding.requestId} delivery failed or is uncertain; tree fence retained. Inspect status; no automatic retry.`, { cause }); }
+      }
       if (params.action === "checkpoint-drain" || params.action === "checkpoint-status") {
         const isStatus = params.action === "checkpoint-status";
         if (isStatus ? (typeof params.requestId !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(params.requestId) || params.name !== undefined || params.scope !== undefined) : (params.scope !== "tree" || typeof params.name !== "string" || !params.name.trim() || params.requestId !== undefined)) throw new Error(isStatus ? "Checkpoint status requires only an exact requestId." : "Checkpoint drain requires name and explicit scope tree only.");
@@ -1567,19 +1637,20 @@ export default function subagentsExtension(pi: ExtensionAPI) {
             throw new Error(`Native delivery to "${requestedName}" failed or is uncertain: ${reason}. No terminal fallback or automatic retry.`, { cause });
           }
         }
-        if (!isMuxAvailable()) {
-          return muxUnavailableResult();
-        }
-
         // ── Steer a running subagent ──
         // A name that matches a currently-running subagent always steers it.
         if (runningMatch) {
-          return handleSubagentSteer({ name: requestedName, message: params.message });
+          const dispatch = () => isMuxAvailable() ? handleSubagentSteer({ name: requestedName, message: params.message }) : muxUnavailableResult();
+          return runningMatch.delegationReservation ? await dispatchSubtreeChildWork(runningMatch.delegationReservation, () => runningSubagents.get(runningMatch.id) === runningMatch, dispatch) : dispatch();
         }
+
+        const muxAvailable = isMuxAvailable();
+        if (!muxAvailable && (typeof ctx?.sessionManager?.getSessionDir !== "function" || typeof ctx?.sessionManager?.getSessionId !== "function")) return muxUnavailableResult();
 
         // ── Resume a finished session by name ──
         const message = params.message;
         if (isPlaceholderMessage(message)) {
+          if (!muxAvailable) return muxUnavailableResult();
           const err =
             `Sub-agent "${requestedName}" has already finished. A placeholder message ` +
             `(${message ? `\"${message}\"` : "(empty)"}) carries no instruction — resuming with it ` +
@@ -1598,6 +1669,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         );
         const entry = resolveNameInRegistry(parentArtifactDir, requestedName);
         if (!entry) {
+          if (!muxAvailable) return muxUnavailableResult();
           const known = Object.keys(readNameRegistry(parentArtifactDir));
           const err =
             `No subagent named "${requestedName}" in this session. ` +
@@ -1609,6 +1681,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 
         const sessionPath = entry.sessionFile;
         if (!sessionPath || !existsSync(sessionPath)) {
+          if (!muxAvailable) return muxUnavailableResult();
           const err =
             `Subagent "${requestedName}" is registered but its session file is gone ` +
             `(${sessionPath}). It cannot be resumed. Spawn a fresh subagent instead.`;
@@ -1621,9 +1694,12 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         for (const r of runningSubagents.values()) {
           if (canonicalResultSessionPath(r.sessionFile) === canonicalSession) {
             const err = `Subagent "${requestedName}" is still running as "${r.name}". Your message will steer it; resending as a steer.`;
-            return handleSubagentSteer({ name: r.name, message: params.message });
+            const dispatch = () => muxAvailable ? handleSubagentSteer({ name: r.name, message: params.message }) : muxUnavailableResult();
+            return r.delegationReservation ? await dispatchSubtreeChildWork(r.delegationReservation, () => runningSubagents.get(r.id) === r, dispatch) : dispatch();
           }
         }
+
+        if (!muxAvailable) return muxUnavailableResult();
 
         // Reconstruct the sandbox from the snapshot written at spawn time.
         // Without it we cannot safely resume: relaunching bare would load every

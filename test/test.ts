@@ -571,6 +571,34 @@ describe("delegation tree limits", () => {
       } finally { rmSync(dir, { recursive: true, force: true }); }
     }
   });
+  it("linearizes subtree fencing against spawn and resume and retains unbound descendants", async () => {
+    const { openDelegationTree, reserveDelegation, bindDelegation, finishDelegation, reserveResume, fenceSubtreeStop, subtreeStopSnapshot, subtreeStopOwnerView, bindSubtreeStopChild } = await import("../pi-extension/subagents/delegation-limits.ts");
+    for (const operation of ["spawn", "resume"]) for (const winner of ["admission", "fence"]) {
+      const dir = realpathSync(createTestDir()), parent = join(dir, "parent"), target = join(dir, "target"), child = join(dir, "child");
+      try {
+        mkdirSync(join(dir, ".pi")); writeFileSync(join(dir, ".pi/subagent-limits.json"), JSON.stringify({ version: 1, maxActive: 4, maxDepth: 2, maxTotalLaunches: 8 }));
+        for (const p of [parent, target, child]) writeFileSync(p, "");
+        const tree = (await openDelegationTree({ cwd: dir, sessionFile: parent }))!, reservation = await reserveDelegation(tree, { childSession: target, attempt: "target", depth: 1 });
+        const grant = await bindDelegation(reservation, { toolAllowlist: "read" }), nested = (await openDelegationTree({ cwd: dir, sessionFile: target, inherited: grant }))!;
+        if (operation === "resume") { const prior = await reserveDelegation(nested, { childSession: child, attempt: "prior", depth: 2 }); await bindDelegation(prior, { toolAllowlist: "read" }); await finishDelegation(prior); }
+        const fence = { requestId: "39d260f8-701f-40f5-ae73-9f855e706295", ownerSession: parent, ownerAttempt: null, targetSession: target, reservationAttempt: "target", runtimeAttempt: "runtime", incarnation: "b5b493a1-05de-44ff-b103-a8dd9e7e1b53" };
+        const admit = () => operation === "spawn" ? reserveDelegation(nested, { childSession: child, attempt: "next", depth: 2 }) : reserveResume(nested, child, "next");
+        let admission: Promise<any>;
+        if (winner === "admission") { admission = admit(); await Promise.all([admission, fenceSubtreeStop(tree, fence, () => true)]); }
+        else { let begin!: () => void; const started = new Promise<void>(resolve => { begin = resolve; }); const fencing = fenceSubtreeStop(tree, fence, () => { admission = admit(); begin(); return true; }); await started; await fencing; await assert.rejects(admission!, /fenced/); }
+        const snapshot = await subtreeStopSnapshot(tree, fence.requestId), view = await subtreeStopOwnerView(nested, fence.requestId);
+        assert.deepEqual(snapshot.fence.participants.map(p => p.attempt), winner === "admission" ? ["target", "next"] : ["target"]);
+        assert.deepEqual(view.unverifiedDescendants, winner === "admission" ? ["next"] : []);
+        if (winner === "admission") {
+          const childBinding = { reservationAttempt: "next", runtimeAttempt: "child-runtime", incarnation: fence.incarnation };
+          await assert.rejects(bindSubtreeStopChild(nested, fence.requestId, childBinding, () => false), /ownership or loadout uncertain/);
+          if (operation === "spawn") await assert.rejects(bindSubtreeStopChild(nested, fence.requestId, childBinding, () => true), /loadout uncertain/);
+          else await bindSubtreeStopChild(nested, fence.requestId, childBinding, () => true); // Resume inherits the previously bound loadout.
+          assert.equal((await subtreeStopSnapshot(tree, fence.requestId)).bindings.length, operation === "spawn" ? 1 : 2);
+        }
+      } finally { rmSync(dir, { recursive: true, force: true }); }
+    }
+  });
   it("persists a tree fence and counts previously admitted managed attempts", async () => {
     const { openDelegationTree, reserveDelegation, bindDelegation, finishDelegation, reserveResume, fenceDelegationTree, checkpointTreeSnapshot } = await import("../pi-extension/subagents/delegation-limits.ts");
     const root = realpathSync(mkdtempSync(join(tmpdir(), "tree-checkpoint-")));
@@ -798,6 +826,173 @@ describe("delegation tree limits", () => {
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
+  it("fences all admissions while snapshotting only the target active subtree", async () => {
+    const { openDelegationTree, reserveDelegation, bindDelegation, fenceSubtreeStop, subtreeStopSnapshot, subtreeStopOwnerView, dispatchSubtreeWork, dispatchSubtreeChildWork, finishDelegation } = await import("../pi-extension/subagents/delegation-limits.ts");
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "subtree-fence-")));
+    try {
+      mkdirSync(join(root, ".pi")); writeFileSync(join(root, ".pi/subagent-limits.json"), JSON.stringify({ version: 1, maxActive: 4, maxDepth: 2, maxTotalLaunches: 5 }));
+      const parent = join(root, "parent.jsonl"), child = join(root, "child.jsonl"), sibling = join(root, "sibling.jsonl");
+      writeFileSync(parent, ""); writeFileSync(child, "");
+      const tree = (await openDelegationTree({ cwd: root, sessionFile: parent }))!;
+      const target = await reserveDelegation(tree, { childSession: child, attempt: "target", depth: 1 });
+      const grant = await bindDelegation(target, { toolAllowlist: "read" });
+      const nested = (await openDelegationTree({ cwd: root, sessionFile: child, inherited: grant }))!;
+      const grandchild = await reserveDelegation(nested, { childSession: join(root, "grandchild.jsonl"), attempt: "grandchild", depth: 2 });
+      const siblingReservation = await reserveDelegation(tree, { childSession: sibling, attempt: "sibling", depth: 1 });
+      const siblingGrant = await bindDelegation(siblingReservation, { toolAllowlist: "read" });
+      const siblingTree = (await openDelegationTree({ cwd: root, sessionFile: sibling, inherited: siblingGrant }))!;
+      let calls = 0; await dispatchSubtreeWork(nested, () => calls++); assert.equal(calls, 1);
+      assert.equal(await dispatchSubtreeChildWork(target, () => true, () => "sent"), "sent");
+      await assert.rejects(dispatchSubtreeChildWork(target, () => false, () => { throw new Error("must not dispatch"); }), /ownership changed/);
+      const requestId = "00000000-0000-4000-8000-000000000001", incarnation = "00000000-0000-4000-8000-000000000002";
+      const fence = await fenceSubtreeStop(tree, { requestId, incarnation, ownerSession: parent, ownerAttempt: null, targetSession: child, reservationAttempt: "target", runtimeAttempt: "runtime" }, () => true);
+      assert.deepEqual(fence.participants.map(p => p.attempt), ["target", "grandchild"]);
+      assert.equal(fence.participants[1].loadoutHash, null, "pre-admitted unbound participant stays visible");
+      await assert.rejects(reserveDelegation(tree, { childSession: join(root, "late"), attempt: "late", depth: 1 }), /fenced/);
+      await assert.rejects(dispatchSubtreeWork(nested, () => calls++), /rejected.*fence/i); assert.equal(calls, 1);
+      await dispatchSubtreeWork(siblingTree, () => calls++); assert.equal(calls, 2, "untargeted sibling remains available for ordinary work");
+      await assert.rejects(dispatchSubtreeChildWork(target, () => true, () => { throw new Error("must not dispatch"); }), /rejected.*fence/i);
+      assert.equal(await dispatchSubtreeChildWork(siblingReservation, () => true, () => "sibling sent"), "sibling sent");
+      assert.deepEqual((await subtreeStopSnapshot(tree, requestId)).activeAttempts, ["target", "grandchild"]);
+      const ownerView = await subtreeStopOwnerView(nested, requestId);
+      assert.deepEqual(ownerView.direct.map(p => p.attempt), ["grandchild"]);
+      assert.deepEqual(ownerView.activeDescendants, ["grandchild"]);
+      await assert.rejects(subtreeStopOwnerView(tree, requestId), /unavailable/);
+      await finishDelegation(grandchild);
+      assert.deepEqual((await subtreeStopSnapshot(tree, requestId)).activeAttempts, ["target"]);
+      assert.deepEqual((await subtreeStopOwnerView(nested, requestId)).unverifiedDescendants, ["grandchild"], "absence from active ledger is not numeric exit evidence");
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+  it("linearizes owner and receiver work dispatch against the subtree fence in both orders", async () => {
+    const { openDelegationTree, reserveDelegation, bindDelegation, fenceSubtreeStop, dispatchSubtreeWork, dispatchSubtreeChildWork } = await import("../pi-extension/subagents/delegation-limits.ts");
+    for (const path of ["owner", "receiver"]) for (const first of ["dispatch", "fence"]) {
+      const dir = realpathSync(createTestDir()), parent = join(dir, "parent"), child = join(dir, "child"), sibling = join(dir, "sibling");
+      try {
+        mkdirSync(join(dir, ".pi")); writeFileSync(join(dir, ".pi/subagent-limits.json"), JSON.stringify({ version: 1, maxActive: 2, maxDepth: 1, maxTotalLaunches: 3 }));
+        const tree = (await openDelegationTree({ cwd: dir, sessionFile: parent }))!, target = await reserveDelegation(tree, { childSession: child, attempt: "target", depth: 1 });
+        const grant = await bindDelegation(target, { toolAllowlist: "read" }), nested = (await openDelegationTree({ cwd: dir, sessionFile: child, inherited: grant }))!;
+        const other = await reserveDelegation(tree, { childSession: sibling, attempt: "sibling", depth: 1 });
+        const events: string[] = [];
+        const dispatch = () => path === "owner" ? dispatchSubtreeChildWork(target, () => true, () => { events.push("dispatch"); }) : dispatchSubtreeWork(nested, () => { events.push("dispatch"); });
+        const fence = () => fenceSubtreeStop(tree, { requestId: "39d260f8-701f-40f5-ae73-9f855e706295", incarnation: "b5b493a1-05de-44ff-b103-a8dd9e7e1b53", ownerSession: parent, ownerAttempt: null, targetSession: child, reservationAttempt: "target", runtimeAttempt: "runtime" }, () => true).then(() => { events.push("fence"); });
+        const operations = first === "dispatch" ? [dispatch(), fence()] : [fence(), dispatch()];
+        const results = await Promise.allSettled(operations);
+        assert.equal(results[first === "dispatch" ? 1 : 0].status, "fulfilled");
+        if (first === "dispatch") { assert.equal(results[0].status, "fulfilled"); assert.deepEqual(events, ["dispatch", "fence"]); }
+        else { assert.equal(results[1].status, "rejected"); assert.match(String((results[1] as PromiseRejectedResult).reason), /rejected.*fence/i); assert.deepEqual(events, ["fence"]); }
+        assert.equal(await dispatchSubtreeChildWork(other, () => true, () => "sibling available"), "sibling available");
+      } finally { rmSync(dir, { recursive: true, force: true }); }
+    }
+  });
+  it("rejects stale and duplicate subtree controller, checkpoint and shutdown mutations", async () => {
+    const { openDelegationTree, reserveDelegation, bindDelegation, fenceSubtreeStop, advanceSubtreeController, recordSubtreeCheckpointIntent, markSubtreeShutdown, subtreeStopSnapshot } = await import("../pi-extension/subagents/delegation-limits.ts");
+    const dir = realpathSync(createTestDir()), root = join(dir, "root"), child = join(dir, "child");
+    try {
+      mkdirSync(join(dir, ".pi")); writeFileSync(join(dir, ".pi/subagent-limits.json"), JSON.stringify({ version: 1, maxActive: 2, maxDepth: 1, maxTotalLaunches: 3 })); writeFileSync(root, ""); writeFileSync(child, "");
+      const tree = (await openDelegationTree({ cwd: dir, sessionFile: root }))!, res = await reserveDelegation(tree, { childSession: child, attempt: "res", depth: 1 });
+      const grant = await bindDelegation(res, { toolAllowlist: "read" }), nested = (await openDelegationTree({ cwd: dir, sessionFile: child, inherited: grant }))!;
+      const requestId = "39d260f8-701f-40f5-ae73-9f855e706295", incarnation = "b5b493a1-05de-44ff-b103-a8dd9e7e1b53", binding = { reservationAttempt: "res", runtimeAttempt: "runtime", incarnation };
+      await fenceSubtreeStop(tree, { requestId, ownerSession: root, ownerAttempt: null, targetSession: child, ...binding }, () => true);
+      const advance = (identity = binding, owned = () => true) => advanceSubtreeController(nested, requestId, identity, ["unavailable"], "accepted", owned);
+      await assert.rejects(advance({ ...binding, runtimeAttempt: "replacement" }), /stale|accepted/);
+      await assert.rejects(advance({ ...binding, incarnation: "c5b493a1-05de-44ff-b103-a8dd9e7e1b53" }), /stale|accepted/);
+      await assert.rejects(advance(binding, () => false), /stale|accepted/);
+      await advance(); await assert.rejects(advance(), /already accepted/);
+      const checkpoint = "55b11c6c-c547-45f0-b4e6-97c4f27ea215";
+      await assert.rejects(recordSubtreeCheckpointIntent(nested, requestId, binding, checkpoint, () => false), /stale/);
+      await recordSubtreeCheckpointIntent(nested, requestId, binding, checkpoint, () => true);
+      await assert.rejects(recordSubtreeCheckpointIntent(nested, requestId, binding, checkpoint, () => true), /stale/);
+      await assert.rejects(markSubtreeShutdown(nested, requestId, binding, "invoked", () => true), /stale/);
+      await markSubtreeShutdown(nested, requestId, binding, "intent", () => true);
+      await assert.rejects(markSubtreeShutdown(nested, requestId, binding, "intent", () => true), /stale/);
+      await assert.rejects(markSubtreeShutdown(nested, requestId, binding, "invoked", () => false), /stale/);
+      const b = (await subtreeStopSnapshot(tree, requestId)).bindings[0]; assert.equal(b.controller, "accepted"); assert.equal(b.checkpointId, checkpoint); assert.equal(b.shutdown, "intent"); assert.equal(b.numericExit, null);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("fails closed on corrupt, unsupported, unsafe and partially written subtree state", { timeout: 6000 }, async () => {
+    const { openDelegationTree, reserveDelegation, bindDelegation, fenceSubtreeStop, advanceSubtreeController, subtreeStopSnapshot } = await import("../pi-extension/subagents/delegation-limits.ts");
+    const dir = realpathSync(createTestDir()), root = join(dir, "root"), child = join(dir, "child"), originalRename = fs.renameSync;
+    try {
+      mkdirSync(join(dir, ".pi")); writeFileSync(join(dir, ".pi/subagent-limits.json"), JSON.stringify({ version: 1, maxActive: 2, maxDepth: 1, maxTotalLaunches: 3 })); writeFileSync(root, ""); writeFileSync(child, "");
+      const tree = (await openDelegationTree({ cwd: dir, sessionFile: root }))!, res = await reserveDelegation(tree, { childSession: child, attempt: "res", depth: 1 });
+      const grant = await bindDelegation(res, { toolAllowlist: "read" }), nested = (await openDelegationTree({ cwd: dir, sessionFile: child, inherited: grant }))!;
+      const requestId = "39d260f8-701f-40f5-ae73-9f855e706295", incarnation = "b5b493a1-05de-44ff-b103-a8dd9e7e1b53", binding = { reservationAttempt: "res", runtimeAttempt: "runtime", incarnation };
+      await fenceSubtreeStop(tree, { requestId, ownerSession: root, ownerAttempt: null, targetSession: child, ...binding }, () => true);
+      const file = join(tree.directory, "state.json"), saved = readFileSync(file, "utf8"), valid = JSON.parse(saved);
+      for (const invalid of ["{", JSON.stringify({ ...valid, version: 99 }), JSON.stringify({ ...valid, bindings: [...valid.bindings, valid.bindings[0]] })]) {
+        writeFileSync(file, invalid); await assert.rejects(subtreeStopSnapshot(tree, requestId), /Malformed|Invalid|duplicate|conflict/i); assert.equal(readFileSync(file, "utf8"), invalid);
+      }
+      writeFileSync(file, saved); fs.chmodSync(file, 0o644); await assert.rejects(subtreeStopSnapshot(tree, requestId), /Unsafe delegation file/); fs.chmodSync(file, 0o600);
+      fs.renameSync(file, `${file}.saved`); fs.symlinkSync(`${file}.saved`, file);
+      await assert.rejects(subtreeStopSnapshot(tree, requestId), (e: any) => e.code === "ELOOP");
+      fs.unlinkSync(file); fs.renameSync(`${file}.saved`, file);
+      mkdirSync(join(tree.directory, "lock"), { mode: 0o700 }); await assert.rejects(subtreeStopSnapshot(tree, requestId), /lock busy or abandoned/); fs.rmdirSync(join(tree.directory, "lock"));
+      fs.renameSync = ((from: any, to: any) => { if (String(to) === file) throw Object.assign(new Error("injected state rename failure"), { code: "EIO" }); return originalRename(from, to); }) as typeof fs.renameSync; syncBuiltinESMExports();
+      await assert.rejects(advanceSubtreeController(nested, requestId, binding, ["unavailable"], "accepted", () => true), (e: any) => e.code === "EIO");
+      fs.renameSync = originalRename; syncBuiltinESMExports(); assert.equal(readFileSync(file, "utf8"), saved);
+      assert.ok(fs.readdirSync(tree.directory).some(name => name.startsWith(".pending-")), "failed temporary state remains inspectable");
+      assert.equal((await subtreeStopSnapshot(tree, requestId)).bindings[0].controller, "unavailable");
+    } finally { fs.renameSync = originalRename; syncBuiltinESMExports(); rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("records only current numeric exit-probe evidence through the production watcher adapter", async () => {
+    const { openDelegationTree, reserveDelegation, bindDelegation, fenceSubtreeStop, subtreeStopSnapshot } = await import("../pi-extension/subagents/delegation-limits.ts");
+    const { recordSubtreePollExit } = await import("../pi-extension/subagents/tree-stop.ts");
+    const dir = realpathSync(createTestDir()), root = join(dir, "root"), child = join(dir, "child");
+    mkdirSync(join(dir, ".pi")); writeFileSync(join(dir, ".pi/subagent-limits.json"), JSON.stringify({ version: 1, maxActive: 2, maxDepth: 1, maxTotalLaunches: 3 }));
+    writeFileSync(root, ""); writeFileSync(child, "");
+    try {
+      const tree = (await openDelegationTree({ cwd: dir, sessionFile: root }))!, reservation = await reserveDelegation(tree, { childSession: child, attempt: "reservation", depth: 1 });
+      await bindDelegation(reservation, { toolAllowlist: "read" });
+      const controller = new AbortController(), running: any = { id: "runtime", onePhase: true, delegationReservation: reservation };
+      let result: any = { completionEvidence: "exit-probe", exitCode: 0 }, current = true;
+      const poll = recordSubtreePollExit(async () => result, running, controller.signal, () => current);
+      const invoke = () => poll("fake", controller.signal, {} as any);
+      assert.deepEqual(await invoke(), result);
+      assert.equal(JSON.parse(readFileSync(join(tree.directory, "state.json"), "utf8")).version, 1, "unfenced ordinary poll remains unchanged");
+      const requestId = "00000000-0000-4000-8000-000000000011";
+      await fenceSubtreeStop(tree, { requestId, incarnation: "00000000-0000-4000-8000-000000000012", ownerSession: root, ownerAttempt: null, targetSession: child, reservationAttempt: "reservation", runtimeAttempt: "runtime" }, () => true);
+      const numeric = async () => (await subtreeStopSnapshot(tree, requestId)).bindings[0].numericExit;
+      for (result of [{ completionEvidence: "sentinel", exitCode: 0 }, { completionEvidence: "exit-probe" }, { completionEvidence: "exit-probe", exitCode: NaN }, { completionEvidence: "exit-probe", exitCode: "0" }]) { await invoke(); assert.equal(await numeric(), null); }
+      result = { completionEvidence: "exit-probe", exitCode: 0 };
+      current = false; await assert.rejects(invoke(), /ownership|binding/i); current = true;
+      running.trackingState = "retained-uncertain"; await assert.rejects(invoke(), /ownership|binding/i); delete running.trackingState;
+      const cancelled = new AbortController(); cancelled.abort();
+      await assert.rejects(recordSubtreePollExit(async () => result, running, cancelled.signal, () => true)("fake", cancelled.signal, {} as any), /ownership|binding/i);
+      const originalRename = fs.renameSync;
+      try {
+        fs.renameSync = (() => { const error: any = new Error("injected state persistence failure"); error.code = "EIO"; throw error; }) as typeof fs.renameSync; syncBuiltinESMExports();
+        await assert.rejects(invoke(), /injected state persistence failure/);
+      } finally { fs.renameSync = originalRename; syncBuiltinESMExports(); }
+      assert.equal(await numeric(), null);
+      await invoke(); assert.equal(await numeric(), 0);
+      result = { completionEvidence: "exit-probe", exitCode: 7 }; await assert.rejects(invoke(), /conflicting/i);
+      assert.deepEqual((await subtreeStopSnapshot(tree, requestId)).activeAttempts, ["reservation"], "adapter never releases the reservation");
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("persists zero and nonzero numeric watcher exit before the existing watcher releases", async () => {
+    const { openDelegationTree, reserveDelegation, bindDelegation, fenceSubtreeStop, subtreeStopSnapshot } = await import("../pi-extension/subagents/delegation-limits.ts");
+    const { recordSubtreePollExit } = await import("../pi-extension/subagents/tree-stop.ts");
+    for (const code of [0, 7]) {
+      const dir = realpathSync(createTestDir()), root = join(dir, "root"), child = join(dir, "child");
+      try {
+        mkdirSync(join(dir, ".pi")); writeFileSync(join(dir, ".pi/subagent-limits.json"), JSON.stringify({ version: 1, maxActive: 2, maxDepth: 1, maxTotalLaunches: 3 })); writeFileSync(root, ""); writeFileSync(child, "");
+        const tree = (await openDelegationTree({ cwd: dir, sessionFile: root }))!, reservation = await reserveDelegation(tree, { childSession: child, attempt: "reservation", depth: 1 });
+        await bindDelegation(reservation, { toolAllowlist: "read" });
+        const requestId = "00000000-0000-4000-8000-000000000021";
+        await fenceSubtreeStop(tree, { requestId, incarnation: "00000000-0000-4000-8000-000000000022", ownerSession: root, ownerAttempt: null, targetSession: child, reservationAttempt: "reservation", runtimeAttempt: "runtime" }, () => true);
+        const signal = new AbortController(), running: any = { id: "runtime", name: "leaf", task: "test", surface: "fake", startTime: Date.now(), onePhase: true, sessionFile: child, delegationReservation: reservation };
+        const map = new Map([[running.id, running]]), current = () => map.get(running.id) === running;
+        let observedBeforeRemoval: any;
+        const poll = recordSubtreePollExit(async () => ({ completionEvidence: "exit-probe", exitCode: code }), running, signal.signal, current);
+        const result = await watchSubagent(running, signal.signal, { getExitProbe: () => () => code, getModuleAbortSignal: () => signal.signal, pollForExit: poll, observeRunningSubagent() {}, deliverPendingQuestion() {}, readScreen: () => "", copyClaudeSession: () => ({ state: "missing" }), closeSurface() {}, isCurrent: current, remove(id: string) { observedBeforeRemoval = JSON.parse(readFileSync(join(tree.directory, "state.json"), "utf8")); map.delete(id); }, release() {} });
+        assert.equal(result.reportedExitCode, code);
+        assert.equal(observedBeforeRemoval.bindings[0].numericExit, code);
+        assert.equal(observedBeforeRemoval.attempts.find((a: any) => a.attempt === "reservation").active, false);
+        const snapshot = await subtreeStopSnapshot(tree, requestId);
+        assert.equal(snapshot.bindings[0].numericExit, code); assert.deepEqual(snapshot.activeAttempts, []); assert.equal(map.size, 0);
+      } finally { rmSync(dir, { recursive: true, force: true }); }
+    }
+  });
   it("binds descendant identity and enforces inherited limits across cwd", async () => {
     const { openDelegationTree, reserveDelegation, bindDelegation, finishDelegation } = await import("../pi-extension/subagents/delegation-limits.ts");
     const root = mkdtempSync(join(tmpdir(), "tree-child-"));
@@ -3706,6 +3901,58 @@ describe("resume session inflight guard", () => {
 });
 
 describe("resumeSubagent actual tool path", () => {
+  it("registered watchdog steers an unfenced sibling but not a fenced managed target", () => {
+    const dir = createTestDir();
+    try {
+      const bin = join(dir, "bin"), config = join(dir, "config"), agents = join(config, "agents");
+      mkdirSync(bin); mkdirSync(agents, { recursive: true }); mkdirSync(join(dir, ".pi"));
+      writeFileSync(join(dir, ".pi", "subagent-limits.json"), JSON.stringify({ version: 1, maxActive: 5, maxDepth: 2, maxTotalLaunches: 10 }));
+      writeFileSync(join(agents, "worker.md"), '---\nname: worker\ntools: read\ninteractive: false\n---\nWorker\n');
+      writeFileSync(join(bin, "tmux"), '#!/bin/sh\ncase "$1" in split-window) if [ -e "$FIXTURE_DIR/split" ]; then echo "%sibling"; else : > "$FIXTURE_DIR/split"; echo "%target"; fi;; send-keys) printf "%s\\n" "$*" >> "$FIXTURE_DIR/ops";; capture-pane|select-layout|kill-pane) :;; *) exit 1;; esac\n', { mode: 0o755 });
+      const extensionUrl = new URL("../pi-extension/subagents/index.ts", import.meta.url).href;
+      const limitsUrl = new URL("../pi-extension/subagents/delegation-limits.ts", import.meta.url).href;
+      const script = `
+        import assert from 'node:assert/strict'; import fs from 'node:fs'; import {mkdirSync,writeFileSync,appendFileSync,readFileSync,realpathSync} from 'node:fs'; import {join} from 'node:path'; import {syncBuiltinESMExports} from 'node:module';
+        const originalRead=fs.readFileSync; fs.readFileSync=(p,...args)=>String(p).endsWith('/config.json') ? JSON.stringify({status:{enabled:true},compactionWatch:{enabled:true,warnAt:6,ceilingAt:20}}) : originalRead(p,...args); syncBuiltinESMExports();
+        const {default:extension,__test__}=await import(${JSON.stringify(extensionUrl)}); fs.readFileSync=originalRead; syncBuiltinESMExports();
+        const {fenceSubtreeStop,reserveDelegation,bindDelegation,finishDelegation}=await import(${JSON.stringify(limitsUrl)}); const {registerName,readNameRegistry}=await import(${JSON.stringify(new URL('../pi-extension/subagents/session.ts', import.meta.url).href)});
+        const intervals=new Set(); globalThis.setInterval=(fn)=>{const h={fn};intervals.add(h);return h}; globalThis.clearInterval=h=>intervals.delete(h);
+        const dir=realpathSync(process.env.FIXTURE_DIR), sd=join(dir,'sessions'), parent=join(sd,'parent.jsonl'); mkdirSync(sd,{recursive:true}); writeFileSync(parent,JSON.stringify({type:'session',id:'parent'})+'\\n');
+        const tools=[],handlers=new Map(),pi={on(n,f){handlers.set(n,f)},registerTool(t){tools.push(t)},registerCommand(){},registerMessageRenderer(){},sendUserMessage(){},sendMessage(){}};
+        extension(pi); const ctx={cwd:dir,sessionManager:{getSessionDir:()=>sd,getSessionId:()=> 'parent',getSessionFile:()=>parent},ui:{setWidget(){}}}; await handlers.get('session_start')({},ctx);
+        const spawn=tools.find(t=>t.name==='subagent'), launch=async name=>await spawn.execute('id',{agent:'worker',name,task:'task',cwd:dir},undefined,undefined,ctx);
+        const a=await launch('target'), b=await launch('sibling'); assert.equal(a.details.status,'started'); assert.equal(b.details.status,'started');
+        const target=__test__.runningSubagents.get(a.details.id), sibling=__test__.runningSubagents.get(b.details.id); assert.equal(target.surface,'%target'); assert.equal(sibling.surface,'%sibling'); assert.ok(target.delegationReservation && sibling.delegationReservation);
+        for(const r of [target,sibling]) writeFileSync(r.sessionFile,JSON.stringify({type:'session',id:r.id})+'\\n');
+        const tick=()=>{assert.ok(intervals.size); for(const h of [...intervals]) h.fn()}; const marks=()=>Array.from({length:6},()=>'{"type":"compaction"}').join('\\n')+'\\n';
+        const ops=()=>readFileSync(join(dir,'ops'),'utf8'); const count=(s,p)=>s.split('\\n').filter(x=>x.includes('send-keys') && x.includes(p) && x.includes('Harness compaction-watch checkpoint')).length;
+        const wait=async pred=>{const deadline=Date.now()+3000; while(!pred()){if(Date.now()>deadline)throw Error('watchdog dispatch deadline; ops='+ops()); await new Promise(r=>setImmediate(r))}};
+        tick(); for(const r of [target,sibling]) appendFileSync(r.sessionFile,marks()); const baseline=ops(); tick(); await wait(()=>count(ops(),'%target')>count(baseline,'%target') && count(ops(),'%sibling')>count(baseline,'%sibling'));
+        const registry=join(sd,'artifacts','parent'); registerName(registry,'alias',readNameRegistry(registry).target);
+        const message=tools.find(t=>t.name==='subagent_message'), send=async(name,text)=>message.execute('id',{name,message:text,delivery:'terminal'},undefined,undefined,ctx);
+        let prior=ops(); assert.equal((await send('target','direct-positive')).details.status,'steered'); assert.match(ops().slice(prior.length),/send-keys -t %target.*direct-positive/);
+        prior=ops(); assert.equal((await send('alias','alias-positive')).details.status,'steered'); assert.match(ops().slice(prior.length),/send-keys -t %target.*alias-positive/);
+        // Seed prior completed attempts as ledger fixtures; this is not evidence of process exit.
+        const reservation=target.delegationReservation, template=readNameRegistry(registry).target, loadout=JSON.parse(readFileSync(target.sessionFile+'.loadout.json','utf8'));
+        for(const name of ['past-positive','past-fenced']) { const file=join(sd,name+'.jsonl'); writeFileSync(file,JSON.stringify({type:'session',id:name})+'\\n'); const previous=await reserveDelegation(reservation.tree,{childSession:file,attempt:name,depth:1}); await bindDelegation(previous,loadout); await finishDelegation(previous); registerName(registry,name,{...template,sessionFile:file,sessionId:name}); }
+        prior=ops(); const resumed=await send('past-positive','resume-positive'); assert.equal(resumed.details.status,'started'); assert.ok(ops().length>prior.length,'registered resume must dispatch fake backend');
+        const {StructuredOutputValidator}=await import(${JSON.stringify(new URL('../pi-extension/subagents/structured-output.ts', import.meta.url).href)}); const {persistStructuredContract}=await import(${JSON.stringify(new URL('../pi-extension/subagents/structured-output-contract.ts', import.meta.url).href)});
+        const validator=new StructuredOutputValidator(), prepared=await validator.prepare('{"type":"object"}'); await validator.dispose(); assert.equal(prepared.status,'valid');
+        const structuredFile=join(sd,'past-structured.jsonl'); writeFileSync(structuredFile,JSON.stringify({type:'session',id:'past-structured'})+'\\n'); const marker=persistStructuredContract(structuredFile,prepared.descriptor);
+        const oldStructured=await reserveDelegation(reservation.tree,{childSession:structuredFile,attempt:'past-structured',depth:1}); await bindDelegation(oldStructured,{...loadout,structuredOutput:marker}); await finishDelegation(oldStructured); registerName(registry,'past-structured',{...template,sessionFile:structuredFile,sessionId:'past-structured',structuredOutput:marker});
+        const originalPrepare=StructuredOutputValidator.prototype.prepare; let entered,release; const reached=new Promise(r=>entered=r), gate=new Promise(r=>release=r); StructuredOutputValidator.prototype.prepare=async function(...args){entered(); await gate; return originalPrepare.apply(this,args)};
+        const racing=send('past-structured','structured-racing'); await reached; const raceBefore=ops();
+        await fenceSubtreeStop(reservation.tree,{requestId:'00000000-0000-4000-8000-000000000001',incarnation:'00000000-0000-4000-8000-000000000002',ownerSession:reservation.tree.parentSession,ownerAttempt:null,targetSession:reservation.session,reservationAttempt:reservation.attempt,runtimeAttempt:target.id},()=>true);
+        release(); await assert.rejects(racing,/fence/i); StructuredOutputValidator.prototype.prepare=originalPrepare; assert.equal(ops(),raceBefore,'fence during schema preflight must block backend dispatch');
+        const before=ops(); for(const r of [target,sibling]) appendFileSync(r.sessionFile,marks()); tick(); await wait(()=>count(ops(),'%sibling')>count(before,'%sibling')); assert.equal(count(ops(),'%target'),count(before,'%target'),'fenced target must not receive watchdog steer');
+        prior=ops(); await assert.rejects(send('target','direct-rejected'),/fence/i); await assert.rejects(send('alias','alias-rejected'),/fence/i); assert.equal(ops(),prior);
+        assert.equal((await send('sibling','sibling-positive')).details.status,'steered'); assert.match(ops().slice(prior.length),/send-keys -t %sibling.*sibling-positive/);
+        prior=ops(); await assert.rejects(launch('late'),/fence/i); await assert.rejects(send('past-fenced','resume-rejected'),/fence/i); assert.equal(ops(),prior);
+        await handlers.get('session_shutdown')({},ctx); assert.equal(intervals.size,0);
+      `;
+      execFileSync(process.execPath, ["--input-type=module", "-e", script], { timeout: 20000, encoding: "utf8", env: { PATH: `${bin}:/usr/bin:/bin`, FIXTURE_DIR: dir, HOME: dir, PI_CODING_AGENT_DIR: config, PI_SUBAGENT_MUX: "tmux", PI_SUBAGENT_SHELL_READY_DELAY_MS: "0", TMUX: "fixture", TMUX_PANE: "%parent", REX_BLOCK: "" } });
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
   it("retains abandoned watcher ownership across shutdown and blocks public controls", () => {
     const dir = createTestDir();
     try {
@@ -6440,6 +6687,36 @@ describe("subagent-done.ts", () => {
     });
   });
 
+  it("characterizes the production auto-exit guard for enabled, disabled, children and questions", async () => {
+    const dir = createTestDir(), file = join(dir, "session.jsonl");
+    const saved = { auto: process.env.PI_SUBAGENT_AUTO_EXIT, session: process.env.PI_SUBAGENT_SESSION, id: process.env.PI_SUBAGENT_ID };
+    const key = Symbol.for("pi-subagents/running-children-count"), previousCount = (globalThis as any)[key];
+    let children = 0;
+    (globalThis as any)[key] = () => children;
+    process.env.PI_SUBAGENT_SESSION = file; delete process.env.PI_SUBAGENT_ID;
+    try {
+      for (const enabled of [false, true]) {
+        process.env.PI_SUBAGENT_AUTO_EXIT = enabled ? "1" : "0";
+        const events = new Map<string, Function[]>(), mock = createMockExtensionApi();
+        mock.api.on = (name: string, fn: Function) => { events.set(name, [...(events.get(name) ?? []), fn]); };
+        subagentDoneExtension(mock.api);
+        let exits = 0; const ctx = { sessionManager: { getSessionFile: () => file }, ui: { setWidget() {} }, shutdown() { exits++; } };
+        const emit = async (name: string, event: any = {}) => { for (const fn of events.get(name) ?? []) await fn(event, ctx); };
+        await emit("session_start");
+        children = 1; await emit("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] }); assert.equal(exits, 0);
+        children = 0; await emit("agent_end", { messages: [{ role: "assistant", stopReason: "aborted" }] }); assert.equal(exits, 0);
+        await emit("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] }); assert.equal(exits, enabled ? 1 : 0);
+        const tool = mock.registeredTools.find(t => t.name === "ask_question");
+        await tool.execute("id", { question: "Question?" }, undefined, undefined, ctx);
+        await emit("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] }); assert.equal(exits, enabled ? 1 : 0);
+        await emit("session_shutdown", { reason: "test" });
+      }
+    } finally {
+      if (previousCount === undefined) delete (globalThis as any)[key]; else (globalThis as any)[key] = previousCount;
+      restoreEnvVar("PI_SUBAGENT_AUTO_EXIT", saved.auto); restoreEnvVar("PI_SUBAGENT_SESSION", saved.session); restoreEnvVar("PI_SUBAGENT_ID", saved.id);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
   describe("runningChildrenCount", () => {
     const KEY = Symbol.for("pi-subagents/running-children-count");
     function withGlobal(value: unknown, run: () => void) {
@@ -8296,7 +8573,7 @@ describe("durable result publication", () => {
     try {
       const prepared = await validator.prepare('{"type":"object"}');
       if (prepared.status !== "valid") throw new Error("schema preparation failed");
-      for (const output of ['{"ok":true}', '{invalid', '']) {
+      for (const output of ['{"ok":true}', '{invalid', '', '[checkpoint-report 6eed3a64-611c-4c65-a5fd-16bb09f9b11e b5b493a1-05de-44ff-b103-a8dd9e7e1b53]\ncheckpoint assertion']) {
         const f = fixture();
         try {
           writeFileSync(f.running.sessionFile, JSON.stringify({ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: output }] } }) + "\n");
@@ -8313,6 +8590,7 @@ describe("durable result publication", () => {
           assert.equal(envelope.output.sha256, createHash("sha256").update(output).digest("hex"));
           assert.ok(!readFileSync(p.resultRef, "utf8").includes(prepared.descriptor.schema));
           assert.equal(envelope.output.bytes, Buffer.byteLength(output));
+          if (output.startsWith("[checkpoint-report ")) { assert.equal(envelope.verification.status, "invalid"); assert.equal(envelope.process.osExit, "unavailable"); assert.equal(envelope.workspace, "unavailable"); assert.equal(envelope.checks, "unavailable"); }
           assert.equal(publishAttemptResult(f.running, f.result, { resumed: false, structured: proof }, () => { throw new Error("duplicate notification"); }).notified, false);
           if (output === "") {
             const original = readFileSync(p.resultRef, "utf8"), forged = JSON.parse(original);
@@ -9280,20 +9558,24 @@ describe("native messaging production protocol", () => {
 
 describe("native messaging registered routing", () => {
   it("does not assert conflict absence after report-conflict persistence fails and receiver restarts", async () => {
-    const { openDelegationTree, reserveDelegation, fenceDelegationTree } = await import("../pi-extension/subagents/delegation-limits.ts");
+    const { openDelegationTree, reserveDelegation, bindDelegation, fenceDelegationTree, fenceSubtreeStop, recordSubtreeCheckpointIntent } = await import("../pi-extension/subagents/delegation-limits.ts");
     const { startNativeReceiver, preflightNativeCheckpoint, sendNativeCheckpoint, readNativeCheckpoint } = await import("../pi-extension/subagents/native-messaging.ts");
+    for (const mode of ["checkpoint", "subtree"]) {
     const dir = realpathSync(createTestDir()), rootSession = join(dir, "root"), sessionFile = join(dir, "child");
     mkdirSync(join(dir, ".pi")); writeFileSync(join(dir, ".pi/subagent-limits.json"), JSON.stringify({ version: 1, maxActive: 2, maxDepth: 1, maxTotalLaunches: 4 })); writeFileSync(rootSession, ""); writeFileSync(sessionFile, "");
     const tree = (await openDelegationTree({ cwd: dir, sessionFile: rootSession }))!;
-    await reserveDelegation(tree, { childSession: sessionFile, attempt: "reservation", depth: 1 });
+    const reservation = await reserveDelegation(tree, { childSession: sessionFile, attempt: "reservation", depth: 1 }), grant = await bindDelegation(reservation, { toolAllowlist: "read" });
+    const childTree = (await openDelegationTree({ cwd: dir, sessionFile, inherited: grant }))!;
     let notify!: () => void; const sent = new Promise<void>(resolve => { notify = resolve; });
     const receiver = startNativeReceiver({ sessionFile, attempt: "runtime", send() { notify(); }, onError(error: Error) { throw error; }, intervalMs: 5 });
     const savedGrant = process.env.PI_SUBAGENT_TREE_GRANT, originalLink = fs.linkSync; delete process.env.PI_SUBAGENT_TREE_GRANT;
     const parent = createMockExtensionApi(), controller = new AbortController(); let replacement: ReturnType<typeof startNativeReceiver> | undefined;
     try {
-      const incarnation = preflightNativeCheckpoint(sessionFile, "runtime").incarnation, id = "6eed3a64-611c-4c65-a5fd-16bb09f9b11e";
+      const incarnation = preflightNativeCheckpoint(sessionFile, "runtime").incarnation, id = "6eed3a64-611c-4c65-a5fd-16bb09f9b11e", requestId = mode === "checkpoint" ? id : "39d260f8-701f-40f5-ae73-9f855e706295";
       const binding = { sessionFile, rootSession, attempt: "runtime", reservationAttempt: "reservation", incarnation, id };
-      await fenceDelegationTree(tree, { requestId: id, ownerSession: rootSession, ownerAttempt: null, targetSession: sessionFile, reservationAttempt: "reservation", runtimeAttempt: "runtime", incarnation }, () => true);
+      const fence = { requestId, ownerSession: rootSession, ownerAttempt: null, targetSession: sessionFile, reservationAttempt: "reservation", runtimeAttempt: "runtime", incarnation };
+      if (mode === "checkpoint") await fenceDelegationTree(tree, fence, () => true);
+      else { await fenceSubtreeStop(tree, fence, () => true); await recordSubtreeCheckpointIntent(childTree, requestId, { reservationAttempt: "reservation", runtimeAttempt: "runtime", incarnation }, id, () => true); }
       const pending = sendNativeCheckpoint(binding, controller.signal).then(() => null, (e: Error) => e); await sent;
       const message = (body: string) => ({ role: "assistant", stopReason: "stop", content: [{ type: "text", text: `[checkpoint-report ${id} ${incarnation}]\n${body}` }] });
       await receiver.observe(message("first"));
@@ -9302,13 +9584,16 @@ describe("native messaging registered routing", () => {
         await assert.rejects(receiver.observe(message("second")), /injected conflict failure/);
       } finally { fs.linkSync = originalLink; syncBuiltinESMExports(); }
       subagentsModule.default(parent.api); const stop = parent.registeredTools.find((t: any) => t.name === "subagent_stop"), ctx = { sessionManager: { getSessionId: () => "root", getSessionFile: () => rootSession } };
-      const status = () => stop.execute("id", { action: "checkpoint-status", requestId: id }, undefined, undefined, ctx);
-      assert.equal(readNativeCheckpoint(binding).report, "first"); const before = await status(); assert.equal(before.details.reportConflict, "unknown"); assert.match(before.content[0].text, /report conflict=unknown/);
+      const status = () => stop.execute("id", { action: mode === "checkpoint" ? "checkpoint-status" : "subtree-stop-status", requestId }, undefined, undefined, ctx);
+      const evidence = (result: any) => mode === "checkpoint" ? result.details : result.details.participants[0].checkpoint;
+      assert.equal(readNativeCheckpoint(binding).report, "first"); const before = await status(); assert.equal(evidence(before).reportConflict, "unknown"); if (mode === "checkpoint") assert.match(before.content[0].text, /report conflict=unknown/);
       receiver.stop(); controller.abort(); await pending;
       replacement = startNativeReceiver({ sessionFile, attempt: "runtime", send() { throw new Error("unexpected replay"); }, onError(error: Error) { throw error; }, intervalMs: 5 });
       await replacement.scan(); const after = await status();
-      assert.equal(after.details.report, "first"); assert.equal(after.details.reportConflict, "unknown"); assert.match(after.content[0].text, /report conflict=unknown/); assert.equal(readNativeCheckpoint(binding).reportConflict, "unknown");
+      assert.equal(evidence(after).report, "first"); assert.equal(evidence(after).reportConflict, "unknown"); if (mode === "checkpoint") assert.match(after.content[0].text, /report conflict=unknown/); assert.equal(readNativeCheckpoint(binding).reportConflict, "unknown");
+      if (mode === "subtree") assert.equal(after.details.participants[0].active, true);
     } finally { fs.linkSync = originalLink; syncBuiltinESMExports(); controller.abort(); receiver.stop(); replacement?.stop(); restoreEnvVar("PI_SUBAGENT_TREE_GRANT", savedGrant); rmSync(dir, { recursive: true, force: true }); }
+    }
   });
   it("keeps the question pending when it appears after checkpoint preflight and before dispatch", async () => {
     const { openDelegationTree, reserveDelegation } = await import("../pi-extension/subagents/delegation-limits.ts");
@@ -9469,6 +9754,618 @@ describe("native messaging registered routing", () => {
       } finally { replacement.stop(); }
     } finally { receiver.stop(); rmSync(dir, { recursive: true, force: true }); }
   });
+  it("registered native work loses to a fence while receiver admission is delayed", { timeout: 5000 }, async () => {
+    const { openDelegationTree, reserveDelegation, bindDelegation, fenceSubtreeStop, dispatchSubtreeWork } = await import("../pi-extension/subagents/delegation-limits.ts");
+    const { startNativeReceiver, preflightNativeSubtreeStop } = await import("../pi-extension/subagents/native-messaging.ts");
+    const dir = realpathSync(createTestDir()), root = join(dir, "root"), child = join(dir, "child"), sent: string[] = [];
+    mkdirSync(join(dir, ".pi")); writeFileSync(join(dir, ".pi/subagent-limits.json"), JSON.stringify({ version: 1, maxActive: 2, maxDepth: 1, maxTotalLaunches: 3 })); writeFileSync(root, ""); writeFileSync(child, "");
+    const tree = (await openDelegationTree({ cwd: dir, sessionFile: root }))!, reservation = await reserveDelegation(tree, { childSession: child, attempt: "reservation", depth: 1 });
+    const grant = await bindDelegation(reservation, { toolAllowlist: "read" }), nested = (await openDelegationTree({ cwd: dir, sessionFile: child, inherited: grant }))!;
+    let delay = false, entered!: () => void, release!: () => void; const reached = new Promise<void>(r => { entered = r; }), gate = new Promise<void>(r => { release = r; });
+    const receiver = startNativeReceiver({ sessionFile: child, attempt: "runtime", send(text: string) { sent.push(text); }, dispatchWork: async fn => { if (delay) { entered(); await gate; } await dispatchSubtreeWork(nested, fn); }, subtreeStop: async () => {}, onError(error: Error) { throw error; }, intervalMs: 10000 });
+    const map = (subagentsModule.__test__ as any).runningSubagents as Map<string, any>, parent = createMockExtensionApi(), abort = new AbortController();
+    let pending: Promise<any> | undefined, scan: Promise<void> | undefined;
+    try {
+      subagentsModule.default(parent.api); map.set("runtime", { id: "runtime", parentSessionId: "parent-id", name: "worker", sessionFile: child, delegationReservation: reservation });
+      const tool = parent.registeredTools.find(t => t.name === "subagent_message"), ctx = { sessionManager: { getSessionId: () => "parent-id", getSessionFile: () => root } };
+      const send = (message: string) => tool.execute("id", { name: "worker", message, delivery: "native" }, abort.signal, undefined, ctx);
+      pending = send("positive"); await receiver.scan(); assert.equal(sent.length, 1); await receiver.observe({ role: "user", content: [{ type: "text", text: sent[0] }] }); assert.equal((await pending).details.status, "runtime-observed");
+      delay = true; pending = send("late work"); scan = receiver.scan(); await reached;
+      const incarnation = preflightNativeSubtreeStop(child, "runtime").incarnation;
+      await fenceSubtreeStop(tree, { requestId: "00000000-0000-4000-8000-000000000001", incarnation, ownerSession: root, ownerAttempt: null, targetSession: child, reservationAttempt: "reservation", runtimeAttempt: "runtime" }, () => true);
+      release(); await scan; await assert.rejects(pending!, /rejected before dispatch.*fence/i); assert.equal(sent.length, 1);
+    } finally { release(); abort.abort(); await scan?.catch(() => {}); await pending?.catch(() => {}); receiver.stop(); map.delete("runtime"); rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("rejects subtree preflight for a pending question but permits its correlated reply after fencing", async () => {
+    const { openDelegationTree, reserveDelegation, bindDelegation, fenceSubtreeStop, dispatchSubtreeWork } = await import("../pi-extension/subagents/delegation-limits.ts");
+    const { startNativeReceiver, preflightNativeSubtreeStop, sendNativeMessage } = await import("../pi-extension/subagents/native-messaging.ts");
+    const dir = realpathSync(createTestDir()), root = join(dir, "root"), child = join(dir, "child"), sent: string[] = [];
+    mkdirSync(join(dir, ".pi")); writeFileSync(join(dir, ".pi/subagent-limits.json"), JSON.stringify({ version: 1, maxActive: 2, maxDepth: 1, maxTotalLaunches: 3 }));
+    writeFileSync(root, ""); writeFileSync(child, "");
+    const tree = (await openDelegationTree({ cwd: dir, sessionFile: root }))!, res = await reserveDelegation(tree, { childSession: child, attempt: "reservation", depth: 1 });
+    const grant = await bindDelegation(res, { toolAllowlist: "read" }), nested = (await openDelegationTree({ cwd: dir, sessionFile: child, inherited: grant }))!;
+    const receiver = startNativeReceiver({ sessionFile: child, attempt: "runtime", send(text: string) { sent.push(text); }, dispatchWork: fn => dispatchSubtreeWork(nested, fn), subtreeStop: async () => {}, onError(error: Error) { throw error; }, intervalMs: 10000 });
+    const abort = new AbortController(); let reply: Promise<any> | undefined;
+    try {
+      const incarnation = preflightNativeSubtreeStop(child, "runtime").incarnation;
+      const q = receiver.askQuestion({ name: "child", agent: "fixture", question: "Which?" });
+      assert.throws(() => preflightNativeSubtreeStop(child, "runtime"), /pending question/i);
+      assert.equal(JSON.parse(readFileSync(join(tree.directory, "state.json"), "utf8")).version, 1);
+      await fenceSubtreeStop(tree, { requestId: "00000000-0000-4000-8000-000000000001", ownerSession: root, ownerAttempt: null, targetSession: child, reservationAttempt: "reservation", runtimeAttempt: "runtime", incarnation }, () => true);
+      reply = sendNativeMessage({ sessionFile: child, attempt: "runtime", message: "answer", questionId: q.questionId, signal: abort.signal, timeoutMs: 1000 });
+      await receiver.scan(); assert.equal(sent.length, 1);
+      await receiver.observe({ role: "user", content: [{ type: "text", text: sent[0] }] });
+      assert.equal((await reply).status, "runtime-observed");
+      const ordinary = sendNativeMessage({ sessionFile: child, attempt: "runtime", message: "new work", signal: abort.signal, timeoutMs: 1000 });
+      await receiver.scan(); await assert.rejects(ordinary, /rejected before dispatch.*fence/i); assert.equal(sent.length, 1);
+    } finally { abort.abort(); await reply?.catch(() => {}); receiver.stop(); rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("retains the fence and pending question when a subtree question races publication", async () => {
+    const { openDelegationTree, reserveDelegation, bindDelegation } = await import("../pi-extension/subagents/delegation-limits.ts");
+    const { preflightNativeSubtreeStop } = await import("../pi-extension/subagents/native-messaging.ts");
+    const dir = realpathSync(createTestDir()), root = join(dir, "root"), child = join(dir, "child");
+    mkdirSync(join(dir, ".pi")); writeFileSync(join(dir, ".pi/subagent-limits.json"), JSON.stringify({ version: 1, maxActive: 2, maxDepth: 1, maxTotalLaunches: 3 }));
+    writeFileSync(root, ""); writeFileSync(child, "");
+    const tree = (await openDelegationTree({ cwd: dir, sessionFile: root }))!, res = await reserveDelegation(tree, { childSession: child, attempt: "reservation", depth: 1 });
+    const grant = await bindDelegation(res, { toolAllowlist: "read" });
+    const saved = { session: process.env.PI_SUBAGENT_SESSION, id: process.env.PI_SUBAGENT_ID, grant: process.env.PI_SUBAGENT_TREE_GRANT, auto: process.env.PI_SUBAGENT_AUTO_EXIT };
+    process.env.PI_SUBAGENT_SESSION = child; process.env.PI_SUBAGENT_ID = "runtime"; process.env.PI_SUBAGENT_TREE_GRANT = grant; process.env.PI_SUBAGENT_AUTO_EXIT = "0";
+    const handlers = new Map<string, Function[]>(), tools: any[] = [], parent = createMockExtensionApi(), map = (subagentsModule.__test__ as any).runningSubagents as Map<string, any>;
+    let sends = 0, question: Promise<any> | undefined; const errors: string[] = [], originalLink = fs.linkSync, originalError = console.error;
+    const api = { on(name: string, fn: Function) { handlers.set(name, [...(handlers.get(name) ?? []), fn]); }, registerTool(t: any) { tools.push(t); }, registerShortcut() {}, getAllTools() { return []; }, sendUserMessage() { sends++; } } as any;
+    const ctx = { sessionManager: { getSessionFile: () => child }, ui: { setWidget() {} } }, emit = async (name: string, event: any = {}) => { for (const fn of handlers.get(name) ?? []) await fn(event, ctx); };
+    try {
+      console.error = (...args: any[]) => { errors.push(args.join(" ")); };
+      subagentDoneExtension(api); await emit("session_start"); subagentsModule.default(parent.api);
+      map.set("runtime", { id: "runtime", parentSessionId: "parent-id", name: "worker", sessionFile: child, delegationReservation: res });
+      const ask = tools.find(t => t.name === "ask_question"), stop = parent.registeredTools.find(t => t.name === "subagent_stop"), parentCtx = { sessionManager: { getSessionId: () => "parent-id", getSessionFile: () => root } };
+      fs.linkSync = ((from: any, to: any) => { const result = originalLink(from, to); if (String(to).endsWith("/envelope.json") && !question) { process.env.PI_SUBAGENT_TREE_GRANT = grant; question = ask.execute("ask", { question: "Which?" }, undefined, undefined, ctx); } return result; }) as typeof fs.linkSync; syncBuiltinESMExports();
+      delete process.env.PI_SUBAGENT_TREE_GRANT;
+      await assert.rejects(stop.execute("id", { action: "subtree-stop-request", scope: "tree", name: "worker" }, undefined, undefined, parentCtx), /fence retained|fenced/i);
+      await question; assert.equal(sends, 0); assert.throws(() => preflightNativeSubtreeStop(child, "runtime"), /pending question/i);
+      const state = JSON.parse(readFileSync(join(tree.directory, "state.json"), "utf8")); assert.equal(state.version, 3); assert.equal(state.bindings[0].controller, "unavailable");
+      delete process.env.PI_SUBAGENT_TREE_GRANT;
+      const status = await stop.execute("id", { action: "subtree-stop-status", requestId: state.fence.requestId }, undefined, undefined, parentCtx);
+      assert.equal(status.details.participants[0].evidence.request, "published"); assert.equal(status.details.participants[0].evidence.receipt, "failed");
+      assert.ok(errors.length > 0);
+    } finally {
+      fs.linkSync = originalLink; syncBuiltinESMExports(); process.env.PI_SUBAGENT_TREE_GRANT = grant;
+      await emit("session_shutdown", { reason: "test" }); map.delete("runtime"); console.error = originalError;
+      restoreEnvVar("PI_SUBAGENT_SESSION", saved.session); restoreEnvVar("PI_SUBAGENT_ID", saved.id); restoreEnvVar("PI_SUBAGENT_TREE_GRANT", saved.grant); restoreEnvVar("PI_SUBAGENT_AUTO_EXIT", saved.auto); rmSync(dir, { recursive: true, force: true });
+    }
+  });
+  it("refuses unmanaged, mixed-backend, unsupported and unbound subtree targets without fencing", async () => {
+    const { openDelegationTree, reserveDelegation, bindDelegation } = await import("../pi-extension/subagents/delegation-limits.ts");
+    const { startNativeReceiver } = await import("../pi-extension/subagents/native-messaging.ts");
+    const dir = realpathSync(createTestDir()), root = join(dir, "root"), child = join(dir, "child");
+    mkdirSync(join(dir, ".pi")); writeFileSync(join(dir, ".pi/subagent-limits.json"), JSON.stringify({ version: 1, maxActive: 2, maxDepth: 1, maxTotalLaunches: 3 })); writeFileSync(root, ""); writeFileSync(child, "");
+    const tree = (await openDelegationTree({ cwd: dir, sessionFile: root }))!, res = await reserveDelegation(tree, { childSession: child, attempt: "reservation", depth: 1 });
+    const savedGrant = process.env.PI_SUBAGENT_TREE_GRANT; delete process.env.PI_SUBAGENT_TREE_GRANT;
+    const map = (subagentsModule.__test__ as any).runningSubagents as Map<string, any>, parent = createMockExtensionApi(), item: any = { id: "runtime", parentSessionId: "parent-id", name: "worker", sessionFile: child, delegationReservation: res };
+    let receiver = startNativeReceiver({ sessionFile: child, attempt: "runtime", send() {}, subtreeStop: async () => {}, onError(error: Error) { throw error; } });
+    try {
+      map.set("runtime", item); subagentsModule.default(parent.api);
+      const stop = parent.registeredTools.find(t => t.name === "subagent_stop"), ctx = { sessionManager: { getSessionId: () => "parent-id", getSessionFile: () => root } };
+      const request = () => stop.execute("id", { name: "worker", action: "subtree-stop-request", scope: "tree" }, undefined, undefined, ctx);
+      await assert.rejects(request(), /fence failed or is uncertain/i);
+      assert.equal(JSON.parse(readFileSync(join(tree.directory, "state.json"), "utf8")).version, 1);
+      await bindDelegation(res, { toolAllowlist: "read" });
+      item.cli = "claude"; await assert.rejects(request(), /managed native Pi child/i); delete item.cli;
+      delete item.delegationReservation; await assert.rejects(request(), /managed native Pi child/i); item.delegationReservation = res;
+      receiver.stop(); receiver = startNativeReceiver({ sessionFile: child, attempt: "runtime", send() {}, onError(error: Error) { throw error; } });
+      await assert.rejects(request(), /support|capabilit/i);
+      assert.equal(JSON.parse(readFileSync(join(tree.directory, "state.json"), "utf8")).version, 1);
+    } finally { map.delete("runtime"); receiver.stop(); restoreEnvVar("PI_SUBAGENT_TREE_GRANT", savedGrant); rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("leaves subtree acceptance uncertain without replay after receiver stop or replacement", async () => {
+    const { startNativeReceiver, preflightNativeSubtreeStop, sendNativeSubtreeStop, readNativeSubtreeStop } = await import("../pi-extension/subagents/native-messaging.ts");
+    for (const mode of ["stop", "replacement"]) {
+      const dir = realpathSync(createTestDir()), sessionFile = join(dir, "child"), rootSession = join(dir, "root"); writeFileSync(sessionFile, ""); writeFileSync(rootSession, "");
+      let release!: () => void, entered!: () => void, calls = 0; const gate = new Promise<void>(r => { release = r; }), started = new Promise<void>(r => { entered = r; }), errors: Error[] = [];
+      const receiver = startNativeReceiver({ sessionFile, attempt: "runtime", send() {}, subtreeStop: async () => { calls++; entered(); await gate; }, onError(e: Error) { errors.push(e); }, intervalMs: 10000 });
+      let replacement: ReturnType<typeof startNativeReceiver> | undefined;
+      try {
+        const binding = { sessionFile, attempt: "runtime", incarnation: preflightNativeSubtreeStop(sessionFile, "runtime").incarnation, id: "39d260f8-701f-40f5-ae73-9f855e706295", rootSession, reservationAttempt: "reservation" };
+        const result = sendNativeSubtreeStop(binding, undefined, 150).then(() => null, (e: Error) => e);
+        const scanning = receiver.scan(); await started;
+        if (mode === "stop") receiver.stop();
+        else replacement = startNativeReceiver({ sessionFile, attempt: "runtime", send() {}, subtreeStop: async () => { calls++; }, onError(e: Error) { errors.push(e); }, intervalMs: 10000 });
+        release(); await scanning; const error = await result; assert.ok(error); assert.match(error.message, /timed out|uncertain/i);
+        assert.deepEqual(readNativeSubtreeStop(binding), { request: "published", receipt: "unavailable" });
+        await replacement?.scan(); assert.equal(calls, 1);
+        if (mode === "replacement") assert.ok(errors.some(e => e.message.includes("uncertain")));
+      } finally { release(); receiver.stop(); replacement?.stop(); rmSync(dir, { recursive: true, force: true }); }
+    }
+  });
+  it("retains public subtree uncertainty across cancellation, deadline and restart without replay", { timeout: 12000 }, async () => {
+    const { openDelegationTree, reserveDelegation, bindDelegation } = await import("../pi-extension/subagents/delegation-limits.ts");
+    const { startNativeReceiver } = await import("../pi-extension/subagents/native-messaging.ts");
+    for (const mode of ["cancel", "deadline", "replacement"]) {
+      const dir = realpathSync(createTestDir()), root = join(dir, "root"), child = join(dir, "child");
+      mkdirSync(join(dir, ".pi")); writeFileSync(join(dir, ".pi/subagent-limits.json"), JSON.stringify({ version: 1, maxActive: 2, maxDepth: 1, maxTotalLaunches: 3 })); writeFileSync(root, ""); writeFileSync(child, "");
+      const tree = (await openDelegationTree({ cwd: dir, sessionFile: root }))!, reservation = await reserveDelegation(tree, { childSession: child, attempt: "reservation", depth: 1 }); await bindDelegation(reservation, { toolAllowlist: "read" });
+      let entered!: () => void, release!: () => void, calls = 0; const started = new Promise<void>(r => { entered = r; }), gate = new Promise<void>(r => { release = r; });
+      const errors: Error[] = [], receiver = startNativeReceiver({ sessionFile: child, attempt: "runtime", send() {}, subtreeStop: async () => { calls++; entered(); await gate; }, onError(error: Error) { errors.push(error); }, intervalMs: 5 });
+      let replacement: ReturnType<typeof startNativeReceiver> | undefined;
+      const savedGrant = process.env.PI_SUBAGENT_TREE_GRANT; delete process.env.PI_SUBAGENT_TREE_GRANT;
+      const map = (subagentsModule.__test__ as any).runningSubagents as Map<string, any>, parent = createMockExtensionApi(), abort = new AbortController();
+      try {
+        map.set("runtime", { id: "runtime", parentSessionId: "parent-id", name: "worker", sessionFile: child, delegationReservation: reservation, task: "fixture prompt secret-token" }); subagentsModule.default(parent.api);
+        const stop = parent.registeredTools.find(t => t.name === "subagent_stop"), ctx = { sessionManager: { getSessionId: () => "parent-id", getSessionFile: () => root } };
+        const outcome = stop.execute("id", { name: "worker", action: "subtree-stop-request", scope: "tree" }, abort.signal, undefined, ctx).then(() => null, (error: Error) => error);
+        await started;
+        if (mode === "cancel") abort.abort();
+        if (mode === "replacement") replacement = startNativeReceiver({ sessionFile: child, attempt: "runtime", send() {}, subtreeStop: async () => { calls++; }, onError(error: Error) { errors.push(error); }, intervalMs: 5 });
+        const error = await outcome; assert.ok(error); assert.match(error.message, /fence retained/); assert.ok(error.cause instanceof Error);
+        receiver.stop(); release();
+        if (!replacement) replacement = startNativeReceiver({ sessionFile: child, attempt: "runtime", send() {}, subtreeStop: async () => { calls++; }, onError(error: Error) { errors.push(error); }, intervalMs: 5 });
+        await replacement.scan();
+        const state = JSON.parse(readFileSync(join(tree.directory, "state.json"), "utf8")), restarted = createMockExtensionApi(); subagentsModule.default(restarted.api);
+        assert.ok(error.message.includes(state.fence.requestId)); assert.match(error.message, /inspect status|no automatic retry/i); assert.doesNotMatch(error.message, /fixture prompt|secret-token/);
+        const status = await restarted.registeredTools.find(t => t.name === "subagent_stop").execute("id", { action: "subtree-stop-status", requestId: state.fence.requestId }, undefined, undefined, ctx);
+        assert.equal(status.details.fence, "persisted"); assert.equal(status.details.participants[0].active, true);
+        assert.deepEqual(status.details.participants[0].evidence, { request: "published", receipt: "unavailable" });
+        assert.equal(status.details.participants[0].binding.numericExit, null); assert.equal(calls, 1);
+        await assert.rejects(stop.execute("id", { name: "worker", action: "subtree-stop-request", scope: "tree" }, undefined, undefined, ctx), /fence failed or is uncertain/);
+        await assert.rejects(reserveDelegation(tree, { childSession: join(dir, "late"), attempt: "late", depth: 1 }), /fenced/);
+      } finally { abort.abort(); receiver.stop(); release(); replacement?.stop(); map.delete("runtime"); restoreEnvVar("PI_SUBAGENT_TREE_GRANT", savedGrant); rmSync(dir, { recursive: true, force: true }); }
+    }
+  });
+  it("retains published subtree uncertainty and cause after accepted receipt persistence failure", async () => {
+    const { startNativeReceiver, preflightNativeSubtreeStop, sendNativeSubtreeStop, readNativeSubtreeStop } = await import("../pi-extension/subagents/native-messaging.ts");
+    const dir = realpathSync(createTestDir()), child = join(dir, "child"), root = join(dir, "root"); writeFileSync(child, ""); writeFileSync(root, "");
+    let calls = 0; const errors: Error[] = [], receiver = startNativeReceiver({ sessionFile: child, attempt: "runtime", send() {}, subtreeStop: async () => { calls++; }, onError(e: Error) { errors.push(e); }, intervalMs: 10000 });
+    const originalLink = fs.linkSync; let replacement: ReturnType<typeof startNativeReceiver> | undefined;
+    try {
+      const binding = { sessionFile: child, attempt: "runtime", incarnation: preflightNativeSubtreeStop(child, "runtime").incarnation, id: "39d260f8-701f-40f5-ae73-9f855e706295", rootSession: root, reservationAttempt: "reservation" };
+      fs.linkSync = ((from: any, to: any) => { if (String(to).endsWith("/receipt.json")) throw Object.assign(new Error("injected receipt failure"), { code: "EIO" }); return originalLink(from, to); }) as typeof fs.linkSync; syncBuiltinESMExports();
+      const result = sendNativeSubtreeStop(binding, undefined, 150).then(() => null, (e: Error) => e); await receiver.scan();
+      const failure = await result; assert.ok(failure); assert.match(failure.message, /timed out|uncertain/); assert.equal(calls, 1);
+      assert.ok(errors.some(e => e.cause instanceof Error && (e.cause as NodeJS.ErrnoException).code === "EIO"));
+      assert.deepEqual(readNativeSubtreeStop(binding), { request: "published", receipt: "unavailable" });
+      fs.linkSync = originalLink; syncBuiltinESMExports(); receiver.stop();
+      replacement = startNativeReceiver({ sessionFile: child, attempt: "runtime", send() {}, subtreeStop: async () => { calls++; }, onError(e: Error) { errors.push(e); }, intervalMs: 10000 });
+      await replacement.scan(); assert.equal(calls, 1); assert.deepEqual(readNativeSubtreeStop(binding), { request: "published", receipt: "unavailable" });
+    } finally { fs.linkSync = originalLink; syncBuiltinESMExports(); receiver.stop(); replacement?.stop(); rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("requires a unique ready subtree owner and cleans up bus listeners", async () => {
+    const { registerSubtreeOwner, notifySubtreeOwner } = await import("../pi-extension/subagents/tree-stop.ts");
+    const channels = new Map<string, Set<Function>>();
+    const bus = { on(channel: string, fn: Function) { const set = channels.get(channel) ?? new Set(); set.add(fn); channels.set(channel, set); return () => set.delete(fn); }, emit(channel: string, event: any) { for (const fn of channels.get(channel) ?? []) void fn(event); } };
+    const input = { requestId: "request", sessionFile: "/tmp/session", attempt: "attempt" };
+    await assert.rejects(notifySubtreeOwner(bus, input, undefined, 100), /missing or ambiguous/);
+    assert.equal(channels.get("subagents.subtree-stop.response.v1")?.size, 0);
+    let calls = 0;
+    const first = registerSubtreeOwner(bus, async () => { calls++; });
+    const second = registerSubtreeOwner(bus, async () => { calls++; });
+    await assert.rejects(notifySubtreeOwner(bus, input, undefined, 100), /missing or ambiguous/);
+    assert.equal(calls, 0);
+    second(); second();
+    await notifySubtreeOwner(bus, input, undefined, 100); assert.equal(calls, 1);
+    first(); first();
+    assert.equal(channels.get("subagents.subtree-stop.command.v1")?.size, 0);
+    assert.equal(channels.get("subagents.subtree-stop.response.v1")?.size, 0);
+    const failed = registerSubtreeOwner(bus, async () => { throw new Error("private cause"); });
+    try { await assert.rejects(notifySubtreeOwner(bus, input, undefined, 100), /failed or uncertain/); }
+    finally { failed(); }
+    const duplicateBus = { ...bus, emit(channel: string, event: any) { bus.emit(channel, event); if (event?.kind === "dispatch") bus.emit(channel, event); } };
+    let duplicateCalls = 0;
+    const unique = registerSubtreeOwner(duplicateBus, async () => { duplicateCalls++; });
+    try { await notifySubtreeOwner(duplicateBus, input, undefined, 100); assert.equal(duplicateCalls, 1, "duplicate bus delivery must not start a second owner job"); }
+    finally { unique(); }
+    let started!: (signal: AbortSignal) => void;
+    const active = new Promise<AbortSignal>(resolve => { started = resolve; });
+    const close = registerSubtreeOwner(bus, async (_command, signal) => {
+      started(signal);
+      await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
+    });
+    const pending = notifySubtreeOwner(bus, input, undefined, 100).then(() => null, (e: Error) => e);
+    const signal = await active; close(); assert.equal(signal.aborted, true);
+    assert.match((await pending)!.message, /failed or uncertain/);
+    assert.equal(channels.get("subagents.subtree-stop.response.v1")?.size, 0);
+  });
+  it("runs public subtree control through real owner, receivers and numeric descendant watchers", async () => {
+    const { AsyncLocalStorage } = await import("node:async_hooks");
+    const { openDelegationTree, reserveDelegation, bindDelegation } = await import("../pi-extension/subagents/delegation-limits.ts");
+    const { recordSubtreePollExit } = await import("../pi-extension/subagents/tree-stop.ts");
+    const { sendNativeMessage } = await import("../pi-extension/subagents/native-messaging.ts");
+    const { registerName } = await import("../pi-extension/subagents/session.ts");
+    const dir = realpathSync(createTestDir()), root = join(dir, "root"), child = join(dir, "child"), grand = join(dir, "grand"), sibling = join(dir, "sibling");
+    mkdirSync(join(dir, ".pi")); writeFileSync(join(dir, ".pi/subagent-limits.json"), JSON.stringify({ version: 1, maxActive: 4, maxDepth: 2, maxTotalLaunches: 6 }));
+    for (const p of [root, child, grand, sibling]) writeFileSync(p, "");
+    const tree = (await openDelegationTree({ cwd: dir, sessionFile: root }))!;
+    const target = await reserveDelegation(tree, { childSession: child, attempt: "child-res", depth: 1 });
+    const childGrant = await bindDelegation(target, { toolAllowlist: "read,subagent_stop" });
+    const childTree = (await openDelegationTree({ cwd: dir, sessionFile: child, inherited: childGrant }))!;
+    const grandRes = await reserveDelegation(childTree, { childSession: grand, attempt: "grand-res", depth: 2 });
+    const grandGrant = await bindDelegation(grandRes, { toolAllowlist: "read" });
+    const siblingRes = await reserveDelegation(tree, { childSession: sibling, attempt: "sibling-res", depth: 1 });
+    const local = new AsyncLocalStorage<any>(), originalEnv = process.env, key = Symbol.for("pi-subagents/running-children-count"), previousCount = (globalThis as any)[key];
+    process.env = new Proxy(originalEnv, { get(target, prop, receiver) { const state = local.getStore(); if (state && typeof prop === "string" && prop in state.env) return state.env[prop]; return Reflect.get(target, prop, receiver); } });
+    const busHandlers = new Map<string, Set<Function>>();
+    const bus = { on(channel: string, fn: Function) { const scope = local.getStore(), wrapped = (value: any) => local.run(scope, () => fn(value)); const handlers = busHandlers.get(channel) ?? new Set(); handlers.add(wrapped); busHandlers.set(channel, handlers); return () => handlers.delete(wrapped); }, emit(channel: string, value: any) { for (const fn of busHandlers.get(channel) ?? []) void fn(value); } };
+    const map = (subagentsModule.__test__ as any).runningSubagents as Map<string, any>;
+    const scopes = { root: { env: { PI_SUBAGENT_TREE_GRANT: undefined, PI_SUBAGENT_SESSION: root, PI_SUBAGENT_ID: "root-runtime", PI_SUBAGENT_AUTO_EXIT: "0", PI_SUBAGENT_ACTIVITY_FILE: undefined }, id: "root-id" }, child: { env: { PI_SUBAGENT_TREE_GRANT: childGrant, PI_SUBAGENT_SESSION: child, PI_SUBAGENT_ID: "child-runtime", PI_SUBAGENT_AUTO_EXIT: "0", PI_SUBAGENT_ACTIVITY_FILE: undefined }, id: "child-id" }, grand: { env: { PI_SUBAGENT_TREE_GRANT: grandGrant, PI_SUBAGENT_SESSION: grand, PI_SUBAGENT_ID: "grand-runtime", PI_SUBAGENT_AUTO_EXIT: "0", PI_SUBAGENT_ACTIVITY_FILE: undefined }, id: "grand-id" } };
+    const deferred = () => { let resolve!: (v?: any) => void; const promise = new Promise<any>(r => { resolve = r; }); return { promise, resolve }; };
+    const wait = async (p: Promise<any>, label: string) => { let timer: ReturnType<typeof setTimeout>; try { return await Promise.race([p, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`${label} timed out`)), 5000); })]); } finally { clearTimeout(timer!); } };
+    const makeAgent = (scope: any, sessionFile: string, owner: boolean) => {
+      const handlers = new Map<string, Function[]>(), mock = createMockExtensionApi(), guidance = deferred(), exit = deferred(), messages: string[] = [];
+      const ctx = { sessionManager: { getSessionFile: () => sessionFile, getSessionId: () => scope.id }, ui: { setWidget() {} }, isIdle: () => true, shutdown: () => exit.resolve() };
+      mock.api.on = (name: string, fn: Function) => { handlers.set(name, [...(handlers.get(name) ?? []), fn]); };
+      mock.api.sendUserMessage = (text: string) => { messages.push(text); guidance.resolve(text); }; if (owner) mock.api.events = bus;
+      const emit = (name: string, event: any = {}) => local.run(scope, async () => { for (const fn of handlers.get(name) ?? []) await fn(event, ctx); });
+      local.run(scope, () => { if (owner) subagentsModule.default(mock.api); subagentDoneExtension(mock.api); });
+      return { mock, ctx, emit, guidance, exit, messages };
+    };
+    const parent = createMockExtensionApi(); local.run(scopes.root, () => subagentsModule.default(parent.api));
+    const a = makeAgent(scopes.child, child, true), b = makeAgent(scopes.grand, grand, false);
+    const ctrl = new AbortController();
+    const running = (id: string, parentSessionId: string, name: string, sessionFile: string, reservation: any) => ({ id, parentSessionId, name, sessionFile, delegationReservation: reservation, onePhase: true, task: "fixture", surface: "fake", startTime: Date.now(), abortController: ctrl });
+    const childRunning = running("child-runtime", "root-id", "target", child, target), grandRunning = running("grand-runtime", "child-id", "grand", grand, grandRes), siblingRunning = running("sibling-runtime", "root-id", "sibling", sibling, siblingRes);
+    const watch = (item: any, exit: Promise<any>) => {
+      const current = () => map.get(item.id) === item;
+      const poll = recordSubtreePollExit(async () => {
+        await new Promise<void>((resolve, reject) => {
+          const aborted = () => { ctrl.signal.removeEventListener("abort", aborted); reject(new Error("test watcher cancelled")); };
+          if (ctrl.signal.aborted) { aborted(); return; }
+          ctrl.signal.addEventListener("abort", aborted, { once: true });
+          void exit.then(() => { ctrl.signal.removeEventListener("abort", aborted); resolve(); });
+        });
+        return { completionEvidence: "exit-probe", exitCode: 0 };
+      }, item, ctrl.signal, current);
+      return watchSubagent(item, ctrl.signal, { getExitProbe: () => () => 0, getModuleAbortSignal: () => ctrl.signal, pollForExit: poll, observeRunningSubagent() {}, deliverPendingQuestion() {}, readScreen: () => "", copyClaudeSession: () => ({ state: "missing" }), closeSurface() {}, isCurrent: current, remove(id: string) { assert.equal(map.get(id), item); map.delete(id); }, release() {} });
+    };
+    let childWatch: Promise<any> | undefined, grandWatch: Promise<any> | undefined;
+    try {
+      await a.emit("session_start"); await b.emit("session_start");
+      map.set(childRunning.id, childRunning); map.set(grandRunning.id, grandRunning); map.set(siblingRunning.id, siblingRunning);
+      // Each fake process sees the count of its own actual map entries, not the parent's entries.
+      (globalThis as any)[key] = () => [...map.values()].filter(r => r.parentSessionId === local.getStore()?.id).length;
+      childWatch = watch(childRunning, a.exit.promise); grandWatch = watch(grandRunning, b.exit.promise);
+      registerName(join(dir, "artifacts", "root-id"), "target-alias", { sessionFile: child });
+      const stop = parent.registeredTools.find(t => t.name === "subagent_stop"), parentCtx = { sessionManager: { getSessionId: () => "root-id", getSessionFile: () => root, getSessionDir: () => dir } };
+      const call = (params: any) => local.run(scopes.root, () => stop.execute("id", params, undefined, undefined, parentCtx));
+      const accepted = await wait(call({ name: "target", action: "subtree-stop-request", scope: "tree" }), "public request");
+      const requestId = accepted.details.requestId;
+      const guidanceGrand = await wait(b.guidance.promise, "grandchild checkpoint");
+      await assert.rejects(sendNativeMessage({ sessionFile: child, attempt: "child-runtime", message: "new work", timeoutMs: 2000 }), /rejected before dispatch.*fence/i);
+      assert.equal(a.messages.length, 0, "fenced ordinary work was not sent to the SDK");
+      const messageTool = parent.registeredTools.find(t => t.name === "subagent_message");
+      await assert.rejects(local.run(scopes.root, () => messageTool.execute("id", { name: "target", message: "terminal work", delivery: "terminal" }, undefined, undefined, parentCtx)), /rejected.*fence/i);
+      await assert.rejects(local.run(scopes.root, () => messageTool.execute("id", { name: "target-alias", message: "follow up", delivery: "terminal" }, undefined, undefined, parentCtx)), /rejected.*fence/i);
+      const completeCheckpoint = async (agent: any, file: string, text: string) => {
+        const id = /^\[native-checkpoint (.+?)\]/.exec(text)![1], incarnation = JSON.parse(readFileSync(join(`${file}.native-messaging`, "current.json"), "utf8")).incarnation;
+        await agent.emit("message_end", { message: { role: "user", content: [{ type: "text", text }] } });
+        await agent.emit("message_end", { message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: `[checkpoint-report ${id} ${incarnation}]\ncheckpoint` }] } });
+        await agent.emit("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] });
+      };
+      let status = await call({ action: "subtree-stop-status", requestId });
+      assert.equal(status.details.participants.find((p: any) => p.reservationAttempt === "grand-res").binding.numericExit, null);
+      assert.equal(map.has("child-runtime"), true); assert.equal(map.has("sibling-runtime"), true);
+      await completeCheckpoint(b, grand, guidanceGrand);
+      const grandResult = await wait(grandWatch, "grandchild numeric watcher"); assert.equal(grandResult.reportedExitCode, 0);
+      const guidanceChild = await wait(a.guidance.promise, "child checkpoint after descendant exit");
+      status = await call({ action: "subtree-stop-status", requestId });
+      assert.equal(status.details.participants.find((p: any) => p.reservationAttempt === "grand-res").binding.numericExit, 0);
+      assert.equal(status.details.participants.find((p: any) => p.reservationAttempt === "child-res").binding.numericExit, null);
+      assert.equal(map.has("sibling-runtime"), true);
+      await completeCheckpoint(a, child, guidanceChild);
+      assert.equal((await wait(childWatch, "child numeric watcher")).reportedExitCode, 0);
+      status = await call({ action: "subtree-stop-status", requestId });
+      assert.deepEqual(status.details.participants.map((p: any) => p.binding.numericExit), [0, 0]);
+      assert.equal(map.has("sibling-runtime"), true); assert.equal(map.has("child-runtime"), false);
+      await assert.rejects(reserveDelegation(tree, { childSession: join(dir, "late"), attempt: "late", depth: 1 }), /fenced/);
+    } finally {
+      ctrl.abort(); map.delete(childRunning.id); map.delete(grandRunning.id); map.delete(siblingRunning.id);
+      await Promise.allSettled([childWatch, grandWatch].filter(Boolean) as Promise<any>[]);
+      await b.emit("session_shutdown", { reason: "test" }); await a.emit("session_shutdown", { reason: "test" });
+      if (previousCount === undefined) delete (globalThis as any)[key]; else (globalThis as any)[key] = previousCount;
+      process.env = originalEnv; rmSync(dir, { recursive: true, force: true });
+    }
+  });
+  it("retains uncertainty when a registered owner encounters a mixed-backend descendant", async () => {
+    const { openDelegationTree, reserveDelegation, bindDelegation, fenceSubtreeStop, subtreeStopSnapshot } = await import("../pi-extension/subagents/delegation-limits.ts");
+    const { notifySubtreeOwner } = await import("../pi-extension/subagents/tree-stop.ts");
+    const { startNativeReceiver, preflightNativeSubtreeStop } = await import("../pi-extension/subagents/native-messaging.ts");
+    const dir = realpathSync(createTestDir()), root = join(dir, "root"), child = join(dir, "child"), grand = join(dir, "grand"), other = join(dir, "other");
+    mkdirSync(join(dir, ".pi")); writeFileSync(join(dir, ".pi/subagent-limits.json"), JSON.stringify({ version: 1, maxActive: 4, maxDepth: 2, maxTotalLaunches: 4 })); for (const p of [root, child, grand, other]) writeFileSync(p, "");
+    const tree = (await openDelegationTree({ cwd: dir, sessionFile: root }))!, res = await reserveDelegation(tree, { childSession: child, attempt: "child-res", depth: 1 });
+    const grant = await bindDelegation(res, { toolAllowlist: "read" }), nested = (await openDelegationTree({ cwd: dir, sessionFile: child, inherited: grant }))!;
+    const grandRes = await reserveDelegation(nested, { childSession: grand, attempt: "grand-res", depth: 2 }); await bindDelegation(grandRes, { toolAllowlist: "read" });
+    const otherRes = await reserveDelegation(nested, { childSession: other, attempt: "other-res", depth: 2 }); await bindDelegation(otherRes, { toolAllowlist: "read" });
+    let accepts = 0; const childReceiver = startNativeReceiver({ sessionFile: child, attempt: "child-runtime", send() {}, subtreeStop: async () => {}, onError(e: Error) { throw e; }, intervalMs: 10000 });
+    const grandReceiver = startNativeReceiver({ sessionFile: grand, attempt: "grand-runtime", send() {}, subtreeStop: async () => { accepts++; }, onError(e: Error) { throw e; }, intervalMs: 5 });
+    const requestId = "39d260f8-701f-40f5-ae73-9f855e706295", incarnation = preflightNativeSubtreeStop(child, "child-runtime").incarnation;
+    await fenceSubtreeStop(tree, { requestId, ownerSession: root, ownerAttempt: null, targetSession: child, reservationAttempt: "child-res", runtimeAttempt: "child-runtime", incarnation }, () => true);
+    const saved = { grant: process.env.PI_SUBAGENT_TREE_GRANT, id: process.env.PI_SUBAGENT_ID }, map = (subagentsModule.__test__ as any).runningSubagents as Map<string, any>, mock = createMockExtensionApi(), handlers = new Map<string, Function[]>(), channels = new Map<string, Set<Function>>();
+    const bus = { on(channel: string, fn: Function) { const set = channels.get(channel) ?? new Set(); set.add(fn); channels.set(channel, set); return () => set.delete(fn); }, emit(channel: string, value: any) { for (const fn of channels.get(channel) ?? []) void fn(value); } };
+    process.env.PI_SUBAGENT_TREE_GRANT = grant; process.env.PI_SUBAGENT_ID = "child-runtime"; mock.api.events = bus; mock.api.on = (name: string, fn: Function) => handlers.set(name, [...(handlers.get(name) ?? []), fn]);
+    const ctx = { sessionManager: { getSessionFile: () => child, getSessionId: () => "child-id" }, ui: { setWidget() {} } };
+    const emit = async (name: string) => { for (const fn of handlers.get(name) ?? []) await fn({}, ctx); };
+    try {
+      subagentsModule.default(mock.api); await emit("session_start");
+      map.set("grand-runtime", { id: "grand-runtime", parentSessionId: "child-id", name: "grand", sessionFile: grand, delegationReservation: grandRes });
+      map.set("other-runtime", { id: "other-runtime", parentSessionId: "child-id", name: "other", sessionFile: other, cli: "claude", delegationReservation: otherRes });
+      await assert.rejects(notifySubtreeOwner(bus, { requestId, sessionFile: child, attempt: "child-runtime" }, undefined, 1000), /failed or uncertain/);
+      const snapshot = await subtreeStopSnapshot(tree, requestId); assert.deepEqual(snapshot.activeAttempts, ["child-res", "grand-res", "other-res"]); assert.equal(snapshot.bindings.length, 2); assert.ok(snapshot.bindings.every(b => b.numericExit === null)); assert.equal(accepts, 1);
+      const parent = createMockExtensionApi(); subagentsModule.default(parent.api); const stop = parent.registeredTools.find(t => t.name === "subagent_stop"), rootCtx = { sessionManager: { getSessionFile: () => root, getSessionId: () => "root-id" } };
+      delete process.env.PI_SUBAGENT_TREE_GRANT;
+      const status = await stop.execute("id", { action: "subtree-stop-status", requestId }, undefined, undefined, rootCtx); process.env.PI_SUBAGENT_TREE_GRANT = grant;
+      assert.equal(status.details.participants.find((p: any) => p.reservationAttempt === "grand-res").evidence.receipt, "runtime-observed"); assert.equal(status.details.participants.find((p: any) => p.reservationAttempt === "other-res").binding, null); assert.equal(status.details.participants.find((p: any) => p.reservationAttempt === "child-res").binding.shutdown, "none");
+      await emit("session_shutdown"); await emit("session_start"); assert.equal(accepts, 1, "owner restart must not replay accepted work");
+    } finally { grandReceiver.stop(); childReceiver.stop(); map.delete("grand-runtime"); map.delete("other-runtime"); await emit("session_shutdown"); restoreEnvVar("PI_SUBAGENT_TREE_GRANT", saved.grant); restoreEnvVar("PI_SUBAGENT_ID", saved.id); rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("closes a pending registered owner without dispatching a later descendant", { timeout: 5000 }, async () => {
+    const { openDelegationTree, reserveDelegation, bindDelegation, fenceSubtreeStop, subtreeStopSnapshot } = await import("../pi-extension/subagents/delegation-limits.ts");
+    const { notifySubtreeOwner } = await import("../pi-extension/subagents/tree-stop.ts");
+    const { startNativeReceiver, preflightNativeSubtreeStop, readNativeSubtreeStop } = await import("../pi-extension/subagents/native-messaging.ts");
+    const dir = realpathSync(createTestDir()), root = join(dir, "root"), child = join(dir, "child"), first = join(dir, "first"), second = join(dir, "second");
+    mkdirSync(join(dir, ".pi")); writeFileSync(join(dir, ".pi/subagent-limits.json"), JSON.stringify({ version: 1, maxActive: 4, maxDepth: 2, maxTotalLaunches: 4 })); for (const p of [root, child, first, second]) writeFileSync(p, "");
+    const tree = (await openDelegationTree({ cwd: dir, sessionFile: root }))!, target = await reserveDelegation(tree, { childSession: child, attempt: "target", depth: 1 }), grant = await bindDelegation(target, { toolAllowlist: "read" });
+    const nested = (await openDelegationTree({ cwd: dir, sessionFile: child, inherited: grant }))!, a = await reserveDelegation(nested, { childSession: first, attempt: "first", depth: 2 }), b = await reserveDelegation(nested, { childSession: second, attempt: "second", depth: 2 }); await bindDelegation(a, { toolAllowlist: "read" }); await bindDelegation(b, { toolAllowlist: "read" });
+    let entered!: () => void, release!: () => void, finished!: () => void, calls = 0, replacementCalls = 0, shutdownCalls = 0; const started = new Promise<void>(r => { entered = r; }), gate = new Promise<void>(r => { release = r; }), completed = new Promise<void>(r => { finished = r; });
+    const receiver = startNativeReceiver({ sessionFile: first, attempt: "first-runtime", send() {}, subtreeStop: async () => { calls++; entered(); await gate; finished(); }, onError() {}, intervalMs: 5 });
+    let replacement: ReturnType<typeof startNativeReceiver> | undefined, later: ReturnType<typeof startNativeReceiver> | undefined;
+    const requestId = "39d260f8-701f-40f5-ae73-9f855e706295", incarnation = preflightNativeSubtreeStop(first, "first-runtime").incarnation;
+    await fenceSubtreeStop(tree, { requestId, ownerSession: root, ownerAttempt: null, targetSession: child, reservationAttempt: "target", runtimeAttempt: "child-runtime", incarnation: "b5b493a1-05de-44ff-b103-a8dd9e7e1b53" }, () => true);
+    const saved = { grant: process.env.PI_SUBAGENT_TREE_GRANT, id: process.env.PI_SUBAGENT_ID }, map = (subagentsModule.__test__ as any).runningSubagents as Map<string, any>, mock = createMockExtensionApi(), handlers = new Map<string, Function[]>(), channels = new Map<string, Set<Function>>();
+    const events: { channel: string; value: any }[] = [];
+    const bus = { on(channel: string, fn: Function) { const set = channels.get(channel) ?? new Set(); set.add(fn); channels.set(channel, set); return () => set.delete(fn); }, emit(channel: string, value: any) { events.push({ channel, value }); for (const fn of channels.get(channel) ?? []) void fn(value); } };
+    process.env.PI_SUBAGENT_TREE_GRANT = grant; process.env.PI_SUBAGENT_ID = "child-runtime"; mock.api.events = bus; mock.api.on = (n: string, fn: Function) => handlers.set(n, [...(handlers.get(n) ?? []), fn]);
+    const ctx = { sessionManager: { getSessionFile: () => child, getSessionId: () => "child-id" }, ui: { setWidget() {} }, shutdown() { shutdownCalls++; } }, emit = async (n: string) => { for (const fn of handlers.get(n) ?? []) await fn({}, ctx); };
+    try {
+      subagentsModule.default(mock.api); await emit("session_start"); map.set("first-runtime", { id: "first-runtime", parentSessionId: "child-id", name: "first", sessionFile: first, delegationReservation: a }); map.set("second-runtime", { id: "second-runtime", parentSessionId: "child-id", name: "second", sessionFile: second, delegationReservation: b });
+      const pending = notifySubtreeOwner(bus, { requestId, sessionFile: child, attempt: "child-runtime" }, undefined, 500).then(() => null, (e: Error) => e); await started;
+      const command = events.find(e => e.value.kind === "dispatch")!.value, before = await subtreeStopSnapshot(tree, requestId);
+      receiver.stop(); replacement = startNativeReceiver({ sessionFile: first, attempt: "first-runtime", send() {}, subtreeStop: async () => { replacementCalls++; }, onError() {}, intervalMs: 10000 }); later = startNativeReceiver({ sessionFile: second, attempt: "second-runtime", send() {}, subtreeStop: async () => { replacementCalls++; }, onError() {}, intervalMs: 10000 });
+      const oldFirst = map.get("first-runtime"), oldSecond = map.get("second-runtime"); map.set("first-runtime", { ...oldFirst }); map.set("second-runtime", { ...oldSecond }); assert.notEqual(map.get("first-runtime"), oldFirst); assert.notEqual(map.get("second-runtime"), oldSecond);
+      await emit("session_start"); bus.emit("subagents.subtree-stop.command.v1", command); bus.emit("subagents.subtree-stop.command.v1", command);
+      release(); await completed; const failure = await pending; assert.ok(failure); assert.match(failure.message, /uncertain/); await replacement.scan(); await later.scan();
+      const state = await subtreeStopSnapshot(tree, requestId); assert.deepEqual(state, before); assert.deepEqual(state.activeAttempts, ["target", "first", "second"]); assert.equal(state.bindings.length, 2); assert.equal(state.bindings.find(x => x.reservationAttempt === "target")!.shutdown, "none"); assert.ok(state.bindings.every(x => x.numericExit === null));
+      assert.deepEqual(readNativeSubtreeStop({ sessionFile: first, attempt: "first-runtime", incarnation, id: requestId, rootSession: root, reservationAttempt: "first" }), { request: "published", receipt: "unavailable" }); assert.equal(calls, 1); assert.equal(replacementCalls, 0); assert.equal(shutdownCalls, 0);
+      assert.equal(events.filter(e => e.value.id === command.id && e.value.status === "accepted").length, 0); assert.equal(channels.get("subagents.subtree-stop.response.v1")?.size, 0);
+    } finally { release(); receiver.stop(); replacement?.stop(); later?.stop(); map.delete("first-runtime"); map.delete("second-runtime"); await emit("session_shutdown"); assert.equal(channels.get("subagents.subtree-stop.command.v1")?.size, 0); restoreEnvVar("PI_SUBAGENT_TREE_GRANT", saved.grant); restoreEnvVar("PI_SUBAGENT_ID", saved.id); rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("correction1 stops registered owner dispatch after its receiver incarnation changes", { timeout: 5000 }, async () => {
+    const { openDelegationTree, reserveDelegation, bindDelegation, fenceSubtreeStop, subtreeStopSnapshot } = await import("../pi-extension/subagents/delegation-limits.ts"); const { notifySubtreeOwner } = await import("../pi-extension/subagents/tree-stop.ts"); const { startNativeReceiver, preflightNativeSubtreeStop } = await import("../pi-extension/subagents/native-messaging.ts");
+    const dir = realpathSync(createTestDir()), root = join(dir, "root"), child = join(dir, "child"), first = join(dir, "first"), second = join(dir, "second"); mkdirSync(join(dir, ".pi")); writeFileSync(join(dir, ".pi/subagent-limits.json"), JSON.stringify({ version: 1, maxActive: 4, maxDepth: 2, maxTotalLaunches: 4 })); for (const p of [root, child, first, second]) writeFileSync(p, "");
+    const tree = (await openDelegationTree({ cwd: dir, sessionFile: root }))!, target = await reserveDelegation(tree, { childSession: child, attempt: "target", depth: 1 }), grant = await bindDelegation(target, { toolAllowlist: "read" }), nested = (await openDelegationTree({ cwd: dir, sessionFile: child, inherited: grant }))!, a = await reserveDelegation(nested, { childSession: first, attempt: "first", depth: 2 }), b = await reserveDelegation(nested, { childSession: second, attempt: "second", depth: 2 }); await bindDelegation(a, { toolAllowlist: "read" }); await bindDelegation(b, { toolAllowlist: "read" });
+    let entered!: () => void, release!: () => void, secondCalls = 0; const started = new Promise<void>(r => { entered = r; }), gate = new Promise<void>(r => { release = r; });
+    const ownerReceiver = startNativeReceiver({ sessionFile: child, attempt: "child-runtime", send() {}, subtreeStop: async () => {}, onError() {} }), firstReceiver = startNativeReceiver({ sessionFile: first, attempt: "first-runtime", send() {}, subtreeStop: async () => { entered(); await gate; }, onError() {}, intervalMs: 5 }), secondReceiver = startNativeReceiver({ sessionFile: second, attempt: "second-runtime", send() {}, subtreeStop: async () => { secondCalls++; }, onError() {}, intervalMs: 5 }); let replacement: ReturnType<typeof startNativeReceiver> | undefined;
+    const requestId = "39d260f8-701f-40f5-ae73-9f855e706295", incarnation = preflightNativeSubtreeStop(child, "child-runtime").incarnation; await fenceSubtreeStop(tree, { requestId, ownerSession: root, ownerAttempt: null, targetSession: child, reservationAttempt: "target", runtimeAttempt: "child-runtime", incarnation }, () => true);
+    const saved = { grant: process.env.PI_SUBAGENT_TREE_GRANT, id: process.env.PI_SUBAGENT_ID }, map = (subagentsModule.__test__ as any).runningSubagents as Map<string, any>, mock = createMockExtensionApi(), handlers = new Map<string, Function[]>(), channels = new Map<string, Set<Function>>(); const bus = { on(n: string, fn: Function) { const s = channels.get(n) ?? new Set(); s.add(fn); channels.set(n, s); return () => s.delete(fn); }, emit(n: string, v: any) { for (const fn of channels.get(n) ?? []) void fn(v); } };
+    process.env.PI_SUBAGENT_TREE_GRANT = grant; process.env.PI_SUBAGENT_ID = "child-runtime"; mock.api.events = bus; mock.api.on = (n: string, fn: Function) => handlers.set(n, [...(handlers.get(n) ?? []), fn]); const ctx = { sessionManager: { getSessionFile: () => child, getSessionId: () => "child-id" }, ui: { setWidget() {} } }, emit = async (n: string) => { for (const fn of handlers.get(n) ?? []) await fn({}, ctx); };
+    try { subagentsModule.default(mock.api); await emit("session_start"); map.set("first-runtime", { id: "first-runtime", parentSessionId: "child-id", sessionFile: first, delegationReservation: a }); map.set("second-runtime", { id: "second-runtime", parentSessionId: "child-id", sessionFile: second, delegationReservation: b });
+      const pending = notifySubtreeOwner(bus, { requestId, sessionFile: child, attempt: "child-runtime", current: () => preflightNativeSubtreeStop(child, "child-runtime").incarnation === incarnation }, undefined, 1500).then(() => null, (e: Error) => e); await started;
+      replacement = startNativeReceiver({ sessionFile: child, attempt: "child-runtime", send() {}, subtreeStop: async () => {}, onError() {} }); release(); const failure = await pending; assert.ok(failure); assert.match(failure.message, /uncertain/); const state = await subtreeStopSnapshot(tree, requestId); assert.equal(state.bindings.some(x => x.reservationAttempt === "second"), false); assert.equal(secondCalls, 0);
+    } finally { release(); ownerReceiver.stop(); firstReceiver.stop(); secondReceiver.stop(); replacement?.stop(); map.delete("first-runtime"); map.delete("second-runtime"); await emit("session_shutdown"); restoreEnvVar("PI_SUBAGENT_TREE_GRANT", saved.grant); restoreEnvVar("PI_SUBAGENT_ID", saved.id); rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("persists owner bridge failure without dispatching or replaying subtree work", async () => {
+    const { openDelegationTree, reserveDelegation, bindDelegation, subtreeStopSnapshot } = await import("../pi-extension/subagents/delegation-limits.ts");
+    const dir = realpathSync(createTestDir()), root = join(dir, "root"), child = join(dir, "child"), grand = join(dir, "grand");
+    mkdirSync(join(dir, ".pi")); writeFileSync(join(dir, ".pi/subagent-limits.json"), JSON.stringify({ version: 1, maxActive: 3, maxDepth: 2, maxTotalLaunches: 5 }));
+    for (const p of [root, child, grand]) writeFileSync(p, "");
+    const tree = (await openDelegationTree({ cwd: dir, sessionFile: root }))!, reservation = await reserveDelegation(tree, { childSession: child, attempt: "child-res", depth: 1 });
+    const grant = await bindDelegation(reservation, { toolAllowlist: "read" });
+    const nested = (await openDelegationTree({ cwd: dir, sessionFile: child, inherited: grant }))!;
+    await reserveDelegation(nested, { childSession: grand, attempt: "grand-res", depth: 2 });
+    const saved = { session: process.env.PI_SUBAGENT_SESSION, id: process.env.PI_SUBAGENT_ID, grant: process.env.PI_SUBAGENT_TREE_GRANT, auto: process.env.PI_SUBAGENT_AUTO_EXIT };
+    process.env.PI_SUBAGENT_SESSION = child; process.env.PI_SUBAGENT_ID = "child-runtime"; process.env.PI_SUBAGENT_TREE_GRANT = grant; process.env.PI_SUBAGENT_AUTO_EXIT = "0";
+    const handlers = new Map<string, Function[]>(), parent = createMockExtensionApi(), messages: string[] = [];
+    const ctx = { sessionManager: { getSessionFile: () => child }, ui: { setWidget() {} }, isIdle: () => true, shutdown() { throw new Error("unexpected shutdown"); } };
+    const api = { on(name: string, fn: Function) { handlers.set(name, [...(handlers.get(name) ?? []), fn]); }, registerTool() {}, registerShortcut() {}, getAllTools() { return []; }, sendUserMessage(text: string) { messages.push(text); } } as any;
+    const emit = async (name: string, event: any = {}) => { for (const fn of handlers.get(name) ?? []) await fn(event, ctx); };
+    const map = (subagentsModule.__test__ as any).runningSubagents as Map<string, any>, errors: string[] = [], originalError = console.error;
+    try {
+      console.error = (...args: any[]) => { errors.push(args.join(" ")); };
+      subagentDoneExtension(api); await emit("session_start"); subagentsModule.default(parent.api);
+      map.set("child-runtime", { id: "child-runtime", name: "target", parentSessionId: "parent-id", sessionFile: child, delegationReservation: reservation, surface: "fake", task: "fixture", startTime: Date.now() });
+      const tool = parent.registeredTools.find(t => t.name === "subagent_stop"), parentCtx = { sessionManager: { getSessionFile: () => root, getSessionId: () => "parent-id" } };
+      delete process.env.PI_SUBAGENT_TREE_GRANT;
+      const request = tool.execute("id", { name: "target", action: "subtree-stop-request", scope: "tree" }, undefined, undefined, parentCtx);
+      process.env.PI_SUBAGENT_TREE_GRANT = grant;
+      const result = await request, id = result.details.requestId, deadline = Date.now() + 3000;
+      let snapshot = await subtreeStopSnapshot(tree, id);
+      while (snapshot.bindings[0].controller !== "failed") {
+        if (Date.now() >= deadline) throw new Error("owner failure not durably recorded");
+        await new Promise(resolve => setTimeout(resolve, 10)); snapshot = await subtreeStopSnapshot(tree, id);
+      }
+      assert.deepEqual(snapshot.activeAttempts, ["child-res", "grand-res"]);
+      assert.equal(snapshot.bindings[0].checkpointId, null); assert.equal(snapshot.bindings[0].shutdown, "none"); assert.deepEqual(messages, []);
+      assert.ok(errors.some(line => line.includes("Subtree stop controller failed")));
+      delete process.env.PI_SUBAGENT_TREE_GRANT;
+      await assert.rejects(tool.execute("id", { name: "target", action: "subtree-stop-request", scope: "tree" }, undefined, undefined, parentCtx), /fence failed or is uncertain/i);
+      process.env.PI_SUBAGENT_TREE_GRANT = grant;
+      assert.deepEqual(messages, []);
+    } finally {
+      await emit("session_shutdown", { reason: "test" }); map.delete("child-runtime"); console.error = originalError;
+      restoreEnvVar("PI_SUBAGENT_SESSION", saved.session); restoreEnvVar("PI_SUBAGENT_ID", saved.id); restoreEnvVar("PI_SUBAGENT_TREE_GRANT", saved.grant); restoreEnvVar("PI_SUBAGENT_AUTO_EXIT", saved.auto); rmSync(dir, { recursive: true, force: true });
+    }
+  });
+  it("reports safe request and participant context for a real owner bridge storage failure", { timeout: 6000 }, async () => {
+    const { openDelegationTree, reserveDelegation, bindDelegation, subtreeStopSnapshot } = await import("../pi-extension/subagents/delegation-limits.ts");
+    const { startNativeReceiver } = await import("../pi-extension/subagents/native-messaging.ts");
+    for (const code of ["EIO", "SDK-secret-code"]) {
+    const dir = realpathSync(createTestDir()), root = join(dir, "root"), child = join(dir, "child"), grand = join(dir, "grand");
+    mkdirSync(join(dir, ".pi")); writeFileSync(join(dir, ".pi/subagent-limits.json"), JSON.stringify({ version: 1, maxActive: 3, maxDepth: 2, maxTotalLaunches: 4 })); for (const p of [root, child, grand]) writeFileSync(p, "");
+    const tree = (await openDelegationTree({ cwd: dir, sessionFile: root }))!, reservation = await reserveDelegation(tree, { childSession: child, attempt: "child-res", depth: 1 }), grant = await bindDelegation(reservation, { toolAllowlist: "read" });
+    const nested = (await openDelegationTree({ cwd: dir, sessionFile: child, inherited: grant }))!, grandRes = await reserveDelegation(nested, { childSession: grand, attempt: "grand-res", depth: 2 }); await bindDelegation(grandRes, { toolAllowlist: "read" });
+    const saved = { session: process.env.PI_SUBAGENT_SESSION, id: process.env.PI_SUBAGENT_ID, grant: process.env.PI_SUBAGENT_TREE_GRANT, auto: process.env.PI_SUBAGENT_AUTO_EXIT }, originalRename = fs.renameSync, originalError = console.error;
+    process.env.PI_SUBAGENT_SESSION = child; process.env.PI_SUBAGENT_ID = "child-runtime"; process.env.PI_SUBAGENT_TREE_GRANT = grant; process.env.PI_SUBAGENT_AUTO_EXIT = "0";
+    const handlers = new Map<string, Function[]>(), ownerHandlers = new Map<string, Function[]>(), channels = new Map<string, Set<Function>>(), errors: string[] = [], messages: string[] = []; let injected = 0, received = 0, shutdown = 0;
+    const bus = { on(channel: string, fn: Function) { const set = channels.get(channel) ?? new Set(); set.add(fn); channels.set(channel, set); return () => set.delete(fn); }, emit(channel: string, value: any) {
+      if (value.kind === "dispatch") { fs.renameSync = ((from: any, to: any) => { if (String(to) === join(tree.directory, "state.json")) { injected++; fs.renameSync = originalRename; syncBuiltinESMExports(); throw Object.assign(new Error("fixture prompt credential SDK-secret"), { code }); } return originalRename(from, to); }) as typeof fs.renameSync; syncBuiltinESMExports(); }
+      for (const fn of channels.get(channel) ?? []) void fn(value);
+    } };
+    const ctx = { sessionManager: { getSessionFile: () => child, getSessionId: () => "child-id" }, ui: { setWidget() {} }, isIdle: () => true, shutdown() { shutdown++; } };
+    const api = { events: bus, on(n: string, fn: Function) { handlers.set(n, [...(handlers.get(n) ?? []), fn]); }, registerTool() {}, registerShortcut() {}, getAllTools() { return []; }, sendUserMessage(text: string) { messages.push(text); } } as any;
+    const owner = createMockExtensionApi(), parent = createMockExtensionApi(), map = (subagentsModule.__test__ as any).runningSubagents as Map<string, any>;
+    owner.api.events = bus; owner.api.on = (n: string, fn: Function) => ownerHandlers.set(n, [...(ownerHandlers.get(n) ?? []), fn]);
+    const emit = async (set: Map<string, Function[]>, name: string) => { for (const fn of set.get(name) ?? []) await fn({}, ctx); };
+    const receiver = startNativeReceiver({ sessionFile: grand, attempt: "grand-runtime", send() {}, subtreeStop: async () => { received++; }, onError() {}, intervalMs: 5 });
+    try {
+      console.error = (...args: any[]) => { errors.push(args.join(" ")); };
+      subagentDoneExtension(api); subagentsModule.default(owner.api); subagentsModule.default(parent.api); await emit(ownerHandlers, "session_start"); await emit(handlers, "session_start");
+      map.set("child-runtime", { id: "child-runtime", name: "target", parentSessionId: "parent-id", sessionFile: child, delegationReservation: reservation, task: "fixture prompt credential SDK-secret" });
+      map.set("grand-runtime", { id: "grand-runtime", name: "grand", parentSessionId: "child-id", sessionFile: grand, delegationReservation: grandRes });
+      const stop = parent.registeredTools.find(t => t.name === "subagent_stop"), parentCtx = { sessionManager: { getSessionFile: () => root, getSessionId: () => "parent-id" } };
+      delete process.env.PI_SUBAGENT_TREE_GRANT; const pending = stop.execute("id", { action: "subtree-stop-request", name: "target", scope: "tree" }, undefined, undefined, parentCtx); process.env.PI_SUBAGENT_TREE_GRANT = grant;
+      const result = await pending, id = result.details.requestId, deadline = Date.now() + 3000; let snapshot = await subtreeStopSnapshot(tree, id);
+      while (snapshot.bindings[0].controller !== "failed" || !errors.length) { if (Date.now() >= deadline) throw new Error("bridge failure not reported"); await new Promise(r => setTimeout(r, 10)); snapshot = await subtreeStopSnapshot(tree, id); }
+      const diagnostic = errors.join("\n"); assert.equal(injected, 1); assert.match(diagnostic, /Subtree stop controller failed or uncertain; fence retained/); assert.ok(diagnostic.includes(`request ${id}, participant child-res`)); if (code === "EIO") assert.match(diagnostic, /EIO/); else assert.doesNotMatch(diagnostic, /EIO/); assert.doesNotMatch(diagnostic, /fixture prompt|credential|SDK-secret/);
+      assert.deepEqual(snapshot.activeAttempts, ["child-res", "grand-res"]); assert.equal(snapshot.bindings.length, 1); assert.equal(snapshot.bindings[0].shutdown, "none"); assert.equal(received, 0); assert.equal(shutdown, 0); assert.deepEqual(messages, []);
+    } finally {
+      fs.renameSync = originalRename; syncBuiltinESMExports(); receiver.stop(); await emit(handlers, "session_shutdown"); await emit(ownerHandlers, "session_shutdown"); map.delete("child-runtime"); map.delete("grand-runtime"); console.error = originalError;
+      restoreEnvVar("PI_SUBAGENT_SESSION", saved.session); restoreEnvVar("PI_SUBAGENT_ID", saved.id); restoreEnvVar("PI_SUBAGENT_TREE_GRANT", saved.grant); restoreEnvVar("PI_SUBAGENT_AUTO_EXIT", saved.auto); rmSync(dir, { recursive: true, force: true });
+    }
+    }
+  });
+  it("requests a fenced leaf checkpoint and guarded shutdown through the registered public action", async () => {
+    const { openDelegationTree, reserveDelegation, bindDelegation } = await import("../pi-extension/subagents/delegation-limits.ts");
+    for (const mode of ["shutdown", "shutdown-enabled", "replaced-context"]) {
+    const dir = realpathSync(createTestDir()), parentFile = join(dir, "parent"), sessionFile = join(dir, "child");
+    mkdirSync(join(dir, ".pi")); writeFileSync(join(dir, ".pi/subagent-limits.json"), JSON.stringify({ version: 1, maxActive: 2, maxDepth: 2, maxTotalLaunches: 4 }));
+    writeFileSync(parentFile, ""); writeFileSync(sessionFile, "");
+    const tree = (await openDelegationTree({ cwd: dir, sessionFile: parentFile }))!;
+    const reservation = await reserveDelegation(tree, { childSession: sessionFile, attempt: "leaf-reservation", depth: 1 });
+    const grant = await bindDelegation(reservation, { toolAllowlist: "read" });
+    const old = { session: process.env.PI_SUBAGENT_SESSION, id: process.env.PI_SUBAGENT_ID, grant: process.env.PI_SUBAGENT_TREE_GRANT, auto: process.env.PI_SUBAGENT_AUTO_EXIT };
+    process.env.PI_SUBAGENT_SESSION = sessionFile; process.env.PI_SUBAGENT_ID = "leaf-runtime"; process.env.PI_SUBAGENT_TREE_GRANT = grant; process.env.PI_SUBAGENT_AUTO_EXIT = mode === "shutdown-enabled" ? "1" : "0";
+    const handlers = new Map<string, Function[]>(), tools: any[] = [], emit = async (name: string, ...args: any[]) => { for (const fn of handlers.get(name) ?? []) await fn(...args); };
+    let guidance = "", delivered!: () => void, stopped!: () => void, idleObserved!: () => void, staleObserved!: () => void, shutdownCalls = 0, idle = true;
+    const idleCheck = new Promise<void>(r => { idleObserved = r; }), staleError = new Promise<void>(r => { staleObserved = r; }), originalError = console.error;
+    const sent = new Promise<void>(r => { delivered = r; }), shutdown = new Promise<void>(r => { stopped = r; });
+    const childCtx = { sessionManager: { getSessionFile: () => sessionFile }, ui: { setWidget() {} }, isIdle: () => { if (!idle) idleObserved(); return idle; }, shutdown: () => { shutdownCalls++; stopped(); } };
+    const childApi = { on(name: string, fn: Function) { handlers.set(name, [...(handlers.get(name) ?? []), fn]); }, registerTool(tool: any) { tools.push(tool); }, registerShortcut() {}, getAllTools() { return []; }, sendUserMessage(text: string, _options: any) { if (text.startsWith("[native-checkpoint ")) { guidance = text; delivered(); } else void emit("message_end", { message: { role: "user", content: [{ type: "text", text }] } }); } } as any;
+    const map = (subagentsModule.__test__ as any).runningSubagents as Map<string, any>, parent = createMockExtensionApi();
+    const countKey = Symbol.for("pi-subagents/running-children-count"), previousCount = (globalThis as any)[countKey];
+    try {
+      console.error = (...args: any[]) => { if (args.join(" ").includes("Subtree shutdown invocation failed or uncertain")) staleObserved(); };
+      subagentDoneExtension(childApi); await emit("session_start", {}, childCtx); assert.deepEqual(tools.map(t => t.name), ["ask_question"]); subagentsModule.default(parent.api);
+      // Parent and leaf are faked in one process; the leaf has its own empty child map in production.
+      (globalThis as any)[countKey] = () => 0;
+      map.set("leaf-runtime", { id: "leaf-runtime", parentSessionId: "parent-id", name: "leaf", task: "fixture", surface: "fake", startTime: Date.now(), onePhase: true, sessionFile, delegationReservation: reservation, abortController: new AbortController() });
+      const tool = parent.registeredTools.find((t: any) => t.name === "subagent_stop"), ctx = { sessionManager: { getSessionId: () => "parent-id", getSessionFile: () => parentFile } };
+      delete process.env.PI_SUBAGENT_TREE_GRANT;
+      const request = tool.execute("id", { name: "leaf", action: "subtree-stop-request", scope: "tree" }, undefined, undefined, ctx);
+      process.env.PI_SUBAGENT_TREE_GRANT = grant;
+      const accepted = await request; assert.equal(accepted.details.receipt, "runtime-observed");
+      await Promise.race([sent, new Promise((_, reject) => setTimeout(() => reject(new Error("checkpoint not delivered")), 3000))]);
+      const checkpointId = /^\[native-checkpoint (.+?)\]/.exec(guidance)![1];
+      const incarnation = JSON.parse(readFileSync(join(`${sessionFile}.native-messaging`, "current.json"), "utf8")).incarnation;
+      await emit("message_end", { message: { role: "user", content: [{ type: "text", text: guidance }] } });
+      await emit("message_end", { message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: `[checkpoint-report ${checkpointId} ${incarnation}]\nleaf checkpoint` }] } });
+      const status = async () => { delete process.env.PI_SUBAGENT_TREE_GRANT; try { return await tool.execute("id", { action: "subtree-stop-status", requestId: accepted.details.requestId }, undefined, undefined, ctx); } finally { process.env.PI_SUBAGENT_TREE_GRANT = grant; } };
+      let checkpoint = (await status()).details.participants[0].checkpoint; assert.equal(checkpoint.report, "leaf checkpoint"); assert.equal(checkpoint.reportConflict, "unknown");
+      const originalLink = fs.linkSync;
+      try {
+        fs.linkSync = ((from: any, to: any) => { if (String(to).endsWith("/report-conflict.json")) throw new Error("fixture conflict failure"); return originalLink(from, to); }) as typeof fs.linkSync; syncBuiltinESMExports();
+        await emit("message_end", { message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: `[checkpoint-report ${checkpointId} ${incarnation}]\nconflict` }] } });
+      } finally { fs.linkSync = originalLink; syncBuiltinESMExports(); }
+      checkpoint = (await status()).details.participants[0].checkpoint; assert.equal(checkpoint.report, "leaf checkpoint"); assert.equal(checkpoint.reportConflict, "unknown");
+      await emit("message_end", { message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: `[checkpoint-report ${checkpointId} ${incarnation}]\nconflict` }] } });
+      checkpoint = (await status()).details.participants[0].checkpoint; assert.equal(checkpoint.report, "leaf checkpoint"); assert.equal(checkpoint.reportConflict, "confirmed");
+      const store = join(`${sessionFile}.native-messaging`, incarnation), slot = readdirSync(store).map(n => join(store, n)).find(p => existsSync(join(p, "envelope.json")) && JSON.parse(readFileSync(join(p, "envelope.json"), "utf8")).id === checkpointId)!;
+      const conflictPath = join(slot, "report-conflict.json"), conflictBytes = readFileSync(conflictPath), reportPath = join(slot, "report.json"), reportBytes = readFileSync(reportPath);
+      try {
+        writeFileSync(conflictPath, "{"); await assert.rejects(status(), /Malformed/); writeFileSync(conflictPath, conflictBytes); chmodSync(conflictPath, 0o644); await assert.rejects(status(), /unsafe|permission|private/i); chmodSync(conflictPath, 0o600);
+        writeFileSync(reportPath, JSON.stringify({ ...JSON.parse(reportBytes.toString()), attempt: "wrong-attempt" })); await assert.rejects(status(), /Malformed/);
+        writeFileSync(reportPath, reportBytes); chmodSync(reportPath, 0o644); await assert.rejects(status(), /unsafe|permission|private/i);
+      } finally { writeFileSync(conflictPath, conflictBytes); chmodSync(conflictPath, 0o600); writeFileSync(reportPath, reportBytes); chmodSync(reportPath, 0o600); }
+      await emit("agent_end", { messages: [{ role: "assistant", stopReason: "aborted" }] }, childCtx);
+      assert.equal(shutdownCalls, 0, "an aborted agent end must not request explicit shutdown");
+      (globalThis as any)[countKey] = () => 1; await emit("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] }, childCtx); assert.equal(shutdownCalls, 0, "active children block shutdown"); (globalThis as any)[countKey] = () => 0;
+      const question = await tools.find(t => t.name === "ask_question").execute("q", { question: "Continue?" }); await emit("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] }, childCtx); assert.equal(shutdownCalls, 0, "pending question blocks shutdown");
+      const { sendNativeMessage } = await import("../pi-extension/subagents/native-messaging.ts"); await sendNativeMessage({ sessionFile, attempt: "leaf-runtime", message: "yes", questionId: question.details.questionId, timeoutMs: 1000 });
+      idle = false; await emit("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] }, childCtx); await Promise.race([idleCheck, new Promise((_, reject) => setTimeout(() => reject(new Error("idle guard not checked")), 1000))]); assert.equal(shutdownCalls, 0, "non-idle session blocks shutdown");
+      if (mode === "replaced-context") {
+        await emit("session_before_switch", {}, childCtx); idle = true; await Promise.race([staleError, new Promise((_, reject) => setTimeout(() => reject(new Error("stale shutdown not resolved")), 1000))]);
+        assert.equal(shutdownCalls, 0); assert.equal((await status()).details.participants[0].binding.shutdown, "none");
+      } else {
+        idle = true; await Promise.race([shutdown, new Promise((_, reject) => setTimeout(() => reject(new Error("guarded shutdown not invoked")), 3000))]);
+        const deadline = Date.now() + 3000;
+        while (JSON.parse(readFileSync(join(tree.directory, "state.json"), "utf8")).bindings[0].shutdown !== "invoked") {
+          if (Date.now() >= deadline) throw new Error("shutdown invocation not durably recorded");
+          await new Promise(resolve => setTimeout(resolve, 5));
+        }
+      }
+      await emit("session_shutdown", { reason: "test" }); await emit("session_start", {}, childCtx);
+      checkpoint = (await status()).details.participants[0].checkpoint; assert.equal(checkpoint.report, "leaf checkpoint"); assert.equal(checkpoint.reportConflict, "confirmed");
+      assert.equal((await status()).details.participants[0].binding.numericExit, null);
+    } finally {
+      await emit("session_shutdown", { reason: "test" }); map.delete("leaf-runtime"); console.error = originalError;
+      if (previousCount === undefined) delete (globalThis as any)[countKey]; else (globalThis as any)[countKey] = previousCount;
+      restoreEnvVar("PI_SUBAGENT_SESSION", old.session); restoreEnvVar("PI_SUBAGENT_ID", old.id); restoreEnvVar("PI_SUBAGENT_TREE_GRANT", old.grant); restoreEnvVar("PI_SUBAGENT_AUTO_EXIT", old.auto); rmSync(dir, { recursive: true, force: true });
+    }
+    }
+  });
+  it("correction1 rejects old helper callback after same-identity receiver replacement while tree lock is held", { timeout: 6000 }, async () => {
+    const { openDelegationTree, reserveDelegation, bindDelegation, fenceSubtreeStop } = await import("../pi-extension/subagents/delegation-limits.ts");
+    const { startNativeReceiver, preflightNativeSubtreeStop, sendNativeSubtreeStop, readNativeSubtreeStop } = await import("../pi-extension/subagents/native-messaging.ts");
+    const dir = realpathSync(createTestDir()), root = join(dir, "root"), child = join(dir, "child"), grand = join(dir, "grand"); mkdirSync(join(dir, ".pi")); writeFileSync(join(dir, ".pi/subagent-limits.json"), JSON.stringify({ version: 1, maxActive: 3, maxDepth: 2, maxTotalLaunches: 3 })); writeFileSync(root, ""); writeFileSync(child, ""); writeFileSync(grand, "");
+    const tree = (await openDelegationTree({ cwd: dir, sessionFile: root }))!, res = await reserveDelegation(tree, { childSession: child, attempt: "reservation", depth: 1 }), grant = await bindDelegation(res, { toolAllowlist: "read" });
+    const nested = (await openDelegationTree({ cwd: dir, sessionFile: child, inherited: grant }))!, grandRes = await reserveDelegation(nested, { childSession: grand, attempt: "grand", depth: 2 }); await bindDelegation(grandRes, { toolAllowlist: "read" });
+    const saved = { session: process.env.PI_SUBAGENT_SESSION, id: process.env.PI_SUBAGENT_ID, grant: process.env.PI_SUBAGENT_TREE_GRANT }, handlers = new Map<string, Function[]>(); process.env.PI_SUBAGENT_SESSION = child; process.env.PI_SUBAGENT_ID = "runtime"; process.env.PI_SUBAGENT_TREE_GRANT = grant;
+    let sends = 0, dispatches = 0; const ctx = { sessionManager: { getSessionFile: () => child }, ui: { setWidget() {} }, isIdle: () => true, shutdown() {} }, api = { on(n: string, fn: Function) { handlers.set(n, [...(handlers.get(n) ?? []), fn]); }, registerTool() {}, registerShortcut() {}, getAllTools() { return []; }, sendUserMessage() { sends++; }, events: { on() { return () => {}; }, emit() { dispatches++; } } } as any;
+    const emit = async (n: string) => { for (const fn of handlers.get(n) ?? []) await fn({}, ctx); }, errors: Error[] = []; let replacement: ReturnType<typeof startNativeReceiver> | undefined, pending: Promise<any> | undefined;
+    const lock = join(tree.directory, "lock"); let held = false;
+    try {
+      subagentDoneExtension(api); await emit("session_start"); const incarnation = preflightNativeSubtreeStop(child, "runtime").incarnation, binding = { sessionFile: child, attempt: "runtime", incarnation, id: "39d260f8-701f-40f5-ae73-9f855e706295", rootSession: root, reservationAttempt: "reservation" };
+      await fenceSubtreeStop(tree, { requestId: binding.id, ownerSession: root, ownerAttempt: null, targetSession: child, reservationAttempt: "reservation", runtimeAttempt: "runtime", incarnation }, () => true); mkdirSync(lock); held = true;
+      pending = sendNativeSubtreeStop(binding, undefined, 900).then(() => null, (e: Error) => e);
+      const claim = join(`${child}.native-messaging`, incarnation, "0", "claim.json"), deadline = Date.now() + 1000; while (!existsSync(claim)) { if (Date.now() > deadline) throw new Error("helper did not claim request"); await new Promise(r => setTimeout(r, 5)); }
+      replacement = startNativeReceiver({ sessionFile: child, attempt: "runtime", send() {}, subtreeStop: async () => {}, onError(e) { errors.push(e); } }); fs.rmdirSync(lock); held = false;
+      const error = await pending; assert.ok(error); assert.match(error.message, /uncertain|timed out/i); const state = JSON.parse(readFileSync(join(tree.directory, "state.json"), "utf8")); assert.equal(state.bindings[0].controller, "unavailable"); assert.equal(state.bindings[0].checkpointId, null); assert.equal(sends, 0); assert.equal(dispatches, 0); assert.equal(readNativeSubtreeStop(binding).receipt, "unavailable");
+    } finally { if (held) fs.rmdirSync(lock); replacement?.stop(); await emit("session_shutdown"); await pending?.catch(() => {}); restoreEnvVar("PI_SUBAGENT_SESSION", saved.session); restoreEnvVar("PI_SUBAGENT_ID", saved.id); restoreEnvVar("PI_SUBAGENT_TREE_GRANT", saved.grant); rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("correction1 rejects ordinary native work for fenced managed receiver without grant but permits unmanaged", { timeout: 6000 }, async () => {
+    const { openDelegationTree, reserveDelegation, bindDelegation, fenceSubtreeStop } = await import("../pi-extension/subagents/delegation-limits.ts"); const { preflightNativeSubtreeStop, sendNativeMessage } = await import("../pi-extension/subagents/native-messaging.ts");
+    for (const mode of ["managed", "managed-loadout", "unsafe", "unmanaged"]) {
+      const managed = mode === "managed" || mode === "managed-loadout";
+      const dir = realpathSync(createTestDir()), root = join(dir, "root"), child = join(dir, "child"); mkdirSync(join(dir, ".pi")); writeFileSync(join(dir, ".pi/subagent-limits.json"), JSON.stringify({ version: 1, maxActive: 2, maxDepth: 1, maxTotalLaunches: 2 })); writeFileSync(root, ""); writeFileSync(child, "");
+      const tree = (await openDelegationTree({ cwd: dir, sessionFile: root }))!; if (managed) { const res = await reserveDelegation(tree, { childSession: child, attempt: "reservation", depth: 1 }); await bindDelegation(res, { toolAllowlist: "read" }); }
+      if (mode === "managed-loadout") unlinkSync(`${child}.delegation-grant.json`);
+      if (mode === "unsafe") symlinkSync(root, `${child}.loadout.json`);
+      const saved = { session: process.env.PI_SUBAGENT_SESSION, id: process.env.PI_SUBAGENT_ID, grant: process.env.PI_SUBAGENT_TREE_GRANT }, handlers = new Map<string, Function[]>(); process.env.PI_SUBAGENT_SESSION = child; process.env.PI_SUBAGENT_ID = "runtime"; delete process.env.PI_SUBAGENT_TREE_GRANT;
+      let sends = 0; const errors: string[] = [], orig = console.error, ctx = { sessionManager: { getSessionFile: () => child }, ui: { setWidget() {} } }, emit = async (n: string, event: any = {}) => { for (const fn of handlers.get(n) ?? []) await fn(event, ctx); }, api = { on(n: string, fn: Function) { handlers.set(n, [...(handlers.get(n) ?? []), fn]); }, registerTool() {}, registerShortcut() {}, getAllTools() { return []; }, sendUserMessage(text: string) { sends++; void emit("message_end", { message: { role: "user", content: [{ type: "text", text }] } }); } } as any;
+      try { console.error = (...a: any[]) => errors.push(a.join(" ")); subagentDoneExtension(api); await emit("session_start"); if (managed) { const incarnation = preflightNativeSubtreeStop(child, "runtime").incarnation; await fenceSubtreeStop(tree, { requestId: "39d260f8-701f-40f5-ae73-9f855e706295", ownerSession: root, ownerAttempt: null, targetSession: child, reservationAttempt: "reservation", runtimeAttempt: "runtime", incarnation }, () => true); }
+        const result = await sendNativeMessage({ sessionFile: child, attempt: "runtime", message: "ordinary", timeoutMs: 700 }).then(x => x, (e: Error) => e); if (mode !== "unmanaged") { assert.equal(sends, 0, "missing or unsafe identity must not dispatch work"); assert.ok(result instanceof Error); } else { assert.equal(sends, 1); assert.equal((result as any).status, "runtime-observed"); }
+      } finally { await emit("session_shutdown"); console.error = orig; restoreEnvVar("PI_SUBAGENT_SESSION", saved.session); restoreEnvVar("PI_SUBAGENT_ID", saved.id); restoreEnvVar("PI_SUBAGENT_TREE_GRANT", saved.grant); rmSync(dir, { recursive: true, force: true }); }
+    }
+  });
+  it("correction1 leaves receipt uncertain when accepted controller replacement is followed by fsync failure", { timeout: 6000 }, async () => {
+    const { openDelegationTree, reserveDelegation, bindDelegation, fenceSubtreeStop } = await import("../pi-extension/subagents/delegation-limits.ts"); const { preflightNativeSubtreeStop, sendNativeSubtreeStop, readNativeSubtreeStop } = await import("../pi-extension/subagents/native-messaging.ts");
+    const dir = realpathSync(createTestDir()), root = join(dir, "root"), child = join(dir, "child"); mkdirSync(join(dir, ".pi")); writeFileSync(join(dir, ".pi/subagent-limits.json"), JSON.stringify({ version: 1, maxActive: 2, maxDepth: 1, maxTotalLaunches: 2 })); writeFileSync(root, ""); writeFileSync(child, ""); const tree = (await openDelegationTree({ cwd: dir, sessionFile: root }))!, res = await reserveDelegation(tree, { childSession: child, attempt: "reservation", depth: 1 }), grant = await bindDelegation(res, { toolAllowlist: "read" });
+    const saved = { session: process.env.PI_SUBAGENT_SESSION, id: process.env.PI_SUBAGENT_ID, grant: process.env.PI_SUBAGENT_TREE_GRANT }, handlers = new Map<string, Function[]>(); process.env.PI_SUBAGENT_SESSION = child; process.env.PI_SUBAGENT_ID = "runtime"; process.env.PI_SUBAGENT_TREE_GRANT = grant;
+    let sends = 0, armed = false, injected = 0; const originalRename = fs.renameSync, originalFsync = fs.fsyncSync, originalError = console.error, ctx = { sessionManager: { getSessionFile: () => child }, ui: { setWidget() {} } }, emit = async (n: string) => { for (const fn of handlers.get(n) ?? []) await fn({}, ctx); }, api = { on(n: string, fn: Function) { handlers.set(n, [...(handlers.get(n) ?? []), fn]); }, registerTool() {}, registerShortcut() {}, getAllTools() { return []; }, sendUserMessage() { sends++; } } as any;
+    try { console.error = () => {}; subagentDoneExtension(api); await emit("session_start"); const incarnation = preflightNativeSubtreeStop(child, "runtime").incarnation, binding = { sessionFile: child, attempt: "runtime", incarnation, id: "39d260f8-701f-40f5-ae73-9f855e706295", rootSession: root, reservationAttempt: "reservation" }; await fenceSubtreeStop(tree, { requestId: binding.id, ownerSession: root, ownerAttempt: null, targetSession: child, reservationAttempt: "reservation", runtimeAttempt: "runtime", incarnation }, () => true);
+      fs.renameSync = ((from: any, to: any) => { const r = originalRename(from, to); if (String(to) === join(tree.directory, "state.json") && JSON.parse(readFileSync(to, "utf8")).bindings[0].controller === "accepted") armed = true; return r; }) as typeof fs.renameSync;
+      fs.fsyncSync = ((fd: number) => { if (armed && fstatSync(fd).isDirectory()) { armed = false; injected++; throw Object.assign(new Error("injected post-replacement failure"), { code: "EIO" }); } return originalFsync(fd); }) as typeof fs.fsyncSync; syncBuiltinESMExports();
+      const failure = await sendNativeSubtreeStop(binding, undefined, 700).then(() => null, (e: Error) => e); assert.equal(injected, 1); assert.equal(JSON.parse(readFileSync(join(tree.directory, "state.json"), "utf8")).bindings[0].controller, "accepted"); assert.ok(failure); assert.match(failure.message, /timed out|uncertain/i); assert.equal(readNativeSubtreeStop(binding).receipt, "unavailable"); assert.equal(sends, 0);
+      fs.renameSync = originalRename; fs.fsyncSync = originalFsync; syncBuiltinESMExports(); const parent = createMockExtensionApi(); subagentsModule.default(parent.api); delete process.env.PI_SUBAGENT_TREE_GRANT;
+      const status = await parent.registeredTools.find(t => t.name === "subagent_stop").execute("status", { action: "subtree-stop-status", requestId: binding.id }, undefined, undefined, { sessionManager: { getSessionFile: () => root, getSessionId: () => "root-id" } });
+      assert.equal(status.details.participants[0].binding.controller, "accepted"); assert.equal(status.details.participants[0].evidence.receipt, "unavailable"); process.env.PI_SUBAGENT_TREE_GRANT = grant; await emit("session_start"); assert.equal(readNativeSubtreeStop(binding).receipt, "unavailable"); assert.equal(injected, 1); assert.equal(sends, 0);
+    } finally { fs.renameSync = originalRename; fs.fsyncSync = originalFsync; syncBuiltinESMExports(); await emit("session_shutdown"); console.error = originalError; restoreEnvVar("PI_SUBAGENT_SESSION", saved.session); restoreEnvVar("PI_SUBAGENT_ID", saved.id); restoreEnvVar("PI_SUBAGENT_TREE_GRANT", saved.grant); rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("refuses leaf checkpoint and shutdown when its inherited grant is missing or malformed", { timeout: 6000 }, async () => {
+    const { openDelegationTree, reserveDelegation, bindDelegation, fenceSubtreeStop, subtreeStopSnapshot } = await import("../pi-extension/subagents/delegation-limits.ts");
+    const { preflightNativeSubtreeStop, sendNativeSubtreeStop } = await import("../pi-extension/subagents/native-messaging.ts");
+    for (const mode of ["missing", "malformed"]) {
+      const dir = realpathSync(createTestDir()), root = join(dir, "root"), child = join(dir, "child"); mkdirSync(join(dir, ".pi")); writeFileSync(join(dir, ".pi/subagent-limits.json"), JSON.stringify({ version: 1, maxActive: 2, maxDepth: 1, maxTotalLaunches: 2 })); writeFileSync(root, ""); writeFileSync(child, "");
+      const tree = (await openDelegationTree({ cwd: dir, sessionFile: root }))!, reservation = await reserveDelegation(tree, { childSession: child, attempt: "leaf-res", depth: 1 }), grant = await bindDelegation(reservation, { toolAllowlist: "read" });
+      const saved = { session: process.env.PI_SUBAGENT_SESSION, id: process.env.PI_SUBAGENT_ID, grant: process.env.PI_SUBAGENT_TREE_GRANT, auto: process.env.PI_SUBAGENT_AUTO_EXIT }; process.env.PI_SUBAGENT_SESSION = child; process.env.PI_SUBAGENT_ID = "leaf-runtime"; process.env.PI_SUBAGENT_TREE_GRANT = grant; process.env.PI_SUBAGENT_AUTO_EXIT = "0";
+      const handlers = new Map<string, Function[]>(), errors: string[] = [], originalError = console.error; let guidance = 0, shutdown = 0;
+      const ctx = { sessionManager: { getSessionFile: () => child }, ui: { setWidget() {} }, isIdle: () => true, shutdown() { shutdown++; } }, api = { on(n: string, fn: Function) { handlers.set(n, [...(handlers.get(n) ?? []), fn]); }, registerTool() {}, registerShortcut() {}, getAllTools() { return []; }, sendUserMessage() { guidance++; } } as any;
+      const emit = async (n: string, event: any = {}) => { for (const fn of handlers.get(n) ?? []) await fn(event, ctx); };
+      try {
+        console.error = (...args: any[]) => errors.push(args.join(" ")); subagentDoneExtension(api); await emit("session_start"); const incarnation = preflightNativeSubtreeStop(child, "leaf-runtime").incarnation, id = "39d260f8-701f-40f5-ae73-9f855e706295";
+        await fenceSubtreeStop(tree, { requestId: id, ownerSession: root, ownerAttempt: null, targetSession: child, reservationAttempt: "leaf-res", runtimeAttempt: "leaf-runtime", incarnation }, () => true);
+        if (mode === "missing") delete process.env.PI_SUBAGENT_TREE_GRANT; else process.env.PI_SUBAGENT_TREE_GRANT = "invalid-grant";
+        await assert.rejects(sendNativeSubtreeStop({ sessionFile: child, attempt: "leaf-runtime", incarnation, id, rootSession: root, reservationAttempt: "leaf-res" }, undefined, 1000), /receiver refused; fence retained/i);
+        const snapshot = await subtreeStopSnapshot(tree, id); assert.deepEqual(snapshot.activeAttempts, ["leaf-res"]); assert.equal(snapshot.bindings[0].controller, "unavailable"); assert.equal(snapshot.bindings[0].checkpointId, null); assert.equal(snapshot.bindings[0].shutdown, "none"); assert.equal(snapshot.bindings[0].numericExit, null); assert.equal(guidance, 0); assert.equal(shutdown, 0);
+      } finally { await emit("session_shutdown", { reason: "test" }); console.error = originalError; restoreEnvVar("PI_SUBAGENT_SESSION", saved.session); restoreEnvVar("PI_SUBAGENT_ID", saved.id); restoreEnvVar("PI_SUBAGENT_TREE_GRANT", saved.grant); restoreEnvVar("PI_SUBAGENT_AUTO_EXIT", saved.auto); rmSync(dir, { recursive: true, force: true }); }
+    }
+  });
   it("runs composed public checkpoint/status with a production watcher confirming target exit", async () => {
     const { openDelegationTree, reserveDelegation, finishDelegation, reserveResume } = await import("../pi-extension/subagents/delegation-limits.ts");
     const dir = realpathSync(createTestDir()), parentFile = join(dir, "parent"), sessionFile = join(dir, "child");
@@ -9571,6 +10468,30 @@ describe("native messaging registered routing", () => {
       assert.equal(status.details.drained, true); assert.equal(status.details.activeManagedAttempts, 0);
       await assert.rejects(reserveResume(tree, sessionFile, "resume"), /fenced/);
     } finally { map.delete("runtime-attempt"); await emit("session_shutdown", {}, childCtx); restoreEnvVar("PI_SUBAGENT_SESSION", savedSession); restoreEnvVar("PI_SUBAGENT_ID", savedId); restoreEnvVar("PI_SUBAGENT_TREE_GRANT", savedGrant); rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("delivers subtree control through the native receiver once with a durable receipt", async () => {
+    const { startNativeReceiver, preflightNativeSubtreeStop, sendNativeSubtreeStop, readNativeSubtreeStop } = await import("../pi-extension/subagents/native-messaging.ts");
+    const dir = realpathSync(createTestDir()), sessionFile = join(dir, "child.jsonl");
+    let calls = 0;
+    const receiver = startNativeReceiver({ sessionFile, attempt: "run", send() { throw new Error("unexpected guidance"); }, async subtreeStop() { calls++; }, onError(e) { throw e; }, intervalMs: 10000 });
+    try {
+      const { incarnation } = preflightNativeSubtreeStop(sessionFile, "run");
+      const binding = { sessionFile, attempt: "run", incarnation, id: "00000000-0000-4000-8000-000000000003", rootSession: join(dir, "root.jsonl"), reservationAttempt: "reservation" };
+      const sent = sendNativeSubtreeStop(binding, undefined, 1000);
+      await receiver.scan();
+      assert.equal((await sent).receipt, "runtime-observed");
+      await receiver.scan();
+      assert.equal(calls, 1);
+      assert.equal(readNativeSubtreeStop(binding).receipt, "runtime-observed");
+    } finally { receiver.stop(); rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("registers managed subtree stop request and status as explicit actions", () => {
+    const parent = createMockExtensionApi();
+    subagentsModule.default(parent.api);
+    const tool = parent.registeredTools.find((t: any) => t.name === "subagent_stop");
+    const actions = tool.parameters.properties.action.anyOf?.map((v: any) => v.const) ?? tool.parameters.properties.action.enum;
+    assert.ok(actions.includes("subtree-stop-request"), "subtree-stop-request must be registered");
+    assert.ok(actions.includes("subtree-stop-status"), "subtree-stop-status must be registered");
   });
   it("registers explicit tree checkpoint drain without weakening abort", async () => {
     const parent = createMockExtensionApi();

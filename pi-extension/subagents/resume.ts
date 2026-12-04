@@ -201,6 +201,7 @@ export async function resumeSubagent(
     parentSessionId: sessionId,
     id,
     name,
+    agent: loadout.agent ?? undefined,
     task: message,
     surface: surface!,
     startTime,

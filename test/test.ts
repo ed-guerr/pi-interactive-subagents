@@ -4254,6 +4254,24 @@ describe("resumeSubagent characterization", () => {
     } finally { fs.readFileSync = original; syncBuiltinESMExports(); f.cleanup(); }
   });
 
+  it("preserves retained agent identity when claiming a resumed correlated question", async () => {
+    const f = fixture();
+    const { startNativeReceiver, publishQuestionNotification, claimQuestionNotification } = await import("../pi-extension/subagents/native-messaging.ts");
+    let receiver: ReturnType<typeof startNativeReceiver> | undefined;
+    let verified = false;
+    try {
+      const { running } = await resume(f.request, f.ctx, f.deps);
+      receiver = startNativeReceiver({ sessionFile: running.sessionFile, attempt: running.id, send: () => assert.fail("No reply was sent"), onError: error => { throw error; } });
+      const question = receiver.askQuestion({ name: running.name, agent: f.request.loadout.agent!, question: "Which marker should I return?" });
+      publishQuestionNotification(question);
+      const notification = claimQuestionNotification(running.sessionFile, running.id, running.name, running.agent);
+      assert.equal(notification?.questionId, question.questionId);
+      assert.equal(running.agent, f.request.loadout.agent);
+      assert.strictEqual(f.registered(), running);
+      verified = true;
+    } finally { receiver?.stop(); if (verified) f.cleanup(); }
+  });
+
   it("replays restricted snapshot and captures boundary before dispatch append", async () => {
     const f = fixture();
     try {

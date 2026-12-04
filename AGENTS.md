@@ -25,11 +25,17 @@ Error handling is part of the feature contract, not an afterthought.
 
 ## Testing and verification
 
+- Define a short acceptance checklist in terms of observable product behavior and high-consequence failures before expanding tests. Test depth should follow user risk, not the number of internal branches or conceivable interleavings.
+- Prefer representative end-to-end workflows plus focused regressions for data loss, wrong-target actions, permission widening, misleading completion, and cancellation failures. Do not exhaustively enumerate minor timing permutations without a concrete reason.
+- For integration changes, seek an early, explicitly authorized real-product smoke test in a disposable environment. Synthetic SDK/backend fixtures complement that evidence; they do not replace it or justify indefinitely postponing it. If live testing is not authorized, report that limitation rather than building an increasingly elaborate substitute.
+- If verification needs substantial new infrastructure, compare its cost with a smaller supervised product test and ask before expanding scope. Defects introduced in a new harness do not automatically make completing that harness a product release prerequisite.
+- Keep experimental harness preservation separate from release acceptance. A clearly labeled WIP snapshot may retain incomplete work and known gaps with explicit approval; it must not enable live entrypoints or imply integration success.
+- Reuse evidence for unchanged relevant code. Rerun checks invalidated by relevant changes or concrete findings, not merely to refresh administrative records. Documentation-only changes do not invalidate runtime evidence.
 - For bug fixes, add a failing regression test before the fix where practical. Confirm it fails for the intended reason. For features, define observable behavior and tests before implementation.
 - Tests must not depend on personal agent profiles, installed optional extensions, credentials, home-directory contents, or live services unless explicitly designated integration tests. Isolate configuration and use temporary fixtures.
 - Prefer explicit events/conditions and bounded deadlines over arbitrary sleeps. Use controlled clocks or narrow dependency injection where appropriate.
-- Cover applicable races: early replies, duplicate delivery, cancellation during tools, partial persistence, unexpected exits, missing artifacts, and restart reconciliation.
-- Run checks proportionate to the change: focused tests, then the full unit suite, then affected backend integration and interactive smoke tests when runtime behavior warrants them. Documentation-only changes do not require real-model tests.
+- Prioritize consequential races such as early replies, duplicate delivery, cancellation during tools, partial persistence, unexpected exits, missing artifacts, and restart reconciliation. Cover representative failure boundaries; expand only when a defect, supported guarantee, or material user risk warrants it.
+- Run checks proportionate to the change. Use focused tests for local changes and the full unit suite when shared behavior is affected; agree on affected backend integration and interactive smoke checks early rather than treating them as the final step after exhaustive simulation. Preserve all execution permissions and isolation requirements. Documentation-only changes do not require runtime tests.
 - `npm test`: unit suite (`test/test.ts`). This is not every test file or backend integration coverage.
 - `npm run test:integration`: real-agent lifecycle/backend tests; requires an available model and Rex/tmux environment. Use a disposable environment without unrelated active orchestration.
 - `git diff --check`: whitespace/error check before committing.

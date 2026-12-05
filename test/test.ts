@@ -10742,6 +10742,57 @@ describe("native messaging registered routing", () => {
       restoreEnvVar("PI_SUBAGENT_SESSION", saved[0]); restoreEnvVar("PI_SUBAGENT_ID", saved[1]); restoreEnvVar("PI_SUBAGENT_AUTO_EXIT", saved[2]); rmSync(dir, { recursive: true, force: true });
     }
   });
+  it("keeps question-pending refusal receipts without reporting an SDK failure", async () => {
+    const { startNativeReceiver, sendNativeMessage, NativeQuestionPendingError } = await import("../pi-extension/subagents/native-messaging.ts");
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "pi-native-diagnostics-"))), sessionFile = join(dir, "child.jsonl");
+    const errors: Error[] = []; let sends = 0, verified = false;
+    const receiver = startNativeReceiver({ sessionFile, attempt: "diagnostic-attempt", send() { sends++; throw new NativeQuestionPendingError("Use a correlated reply"); }, onError(error) { errors.push(error); } });
+    try {
+      const question = receiver.askQuestion({ name: "child", agent: "worker", question: "Which marker?" });
+      await assert.rejects(sendNativeMessage({ sessionFile, attempt: "diagnostic-attempt", message: "unrelated guidance", timeoutMs: 1000 }), /question pending/i);
+      const store = join(`${sessionFile}.native-messaging`, question.incarnation);
+      const receipt = JSON.parse(readFileSync(join(store, "0", "receipt.json"), "utf8"));
+      assert.equal(receipt.status, "failed"); assert.equal(receipt.reason, "question-pending");
+      assert.equal(sends, 1);
+      assert.equal(JSON.parse(readFileSync(join(store, `question-${question.questionId}.json`), "utf8")).state, "pending");
+      assert.equal(errors.length, 0, "expected question refusal must not be reported as an SDK failure");
+      verified = true;
+    } finally { receiver.stop(); if (verified) rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("routes native diagnostics through the UI without changing the editor draft", async () => {
+    for (const hasUI of [true, false]) {
+      const handlers = new Map<string, Function[]>(), notifications: any[] = [], errors: string[] = [];
+      let draft = "unfinished user input"; const originalError = console.error;
+      const ctx = { hasUI, sessionManager: { getSessionFile() {} }, ui: { setWidget() {}, notify(message: string, type: string) { notifications.push({ message, type }); }, getEditorText() { return draft; }, setEditorText(text: string) { draft = text; } }, get signal(): AbortSignal { throw new Error("secret prompt credential"); } };
+      const child = { on(name: string, fn: Function) { handlers.set(name, [...(handlers.get(name) ?? []), fn]); }, registerTool() {}, registerShortcut() {}, getAllTools() { return []; } } as any;
+      const emit = async (name: string) => { for (const fn of handlers.get(name) ?? []) await fn({}, ctx); };
+      console.error = (...args: any[]) => { errors.push(args.join(" ")); };
+      try {
+        subagentDoneExtension(child); await emit("session_start"); await emit("agent_start");
+        assert.equal(notifications.length, hasUI ? 1 : 0, "native diagnostics must use the declared UI mode");
+        assert.equal(errors.length, hasUI ? 0 : 1, "only headless diagnostics may use stderr");
+        if (hasUI) assert.equal(notifications[0].type, "error");
+        const message = hasUI ? notifications[0].message : errors[0];
+        assert.match(message, /Native abort signal unavailable/); assert.match(message, /inspect retained records/);
+        assert.doesNotMatch(message, /secret|prompt|credential/);
+        assert.equal(draft, "unfinished user input");
+      } finally { await emit("session_shutdown"); console.error = originalError; }
+    }
+  });
+  it("still reports unexpected native SDK dispatch failures", async () => {
+    const { startNativeReceiver, sendNativeMessage } = await import("../pi-extension/subagents/native-messaging.ts");
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "pi-native-sdk-error-"))), sessionFile = join(dir, "child.jsonl");
+    const cause = new Error("private SDK exception"), errors: Error[] = []; let verified = false;
+    const receiver = startNativeReceiver({ sessionFile, attempt: "sdk-attempt", send() { throw cause; }, onError(error) { errors.push(error); } });
+    try {
+      await assert.rejects(sendNativeMessage({ sessionFile, attempt: "sdk-attempt", message: "guidance", timeoutMs: 1000 }), /SDK dispatch failed/);
+      assert.equal(errors.length, 1); assert.equal(errors[0].message, "Native SDK invocation failed"); assert.equal(errors[0].cause, cause);
+      const manifest = JSON.parse(readFileSync(join(`${sessionFile}.native-messaging`, "current.json"), "utf8"));
+      const receipt = JSON.parse(readFileSync(join(`${sessionFile}.native-messaging`, manifest.incarnation, "0", "receipt.json"), "utf8"));
+      assert.equal(receipt.status, "failed"); assert.equal(receipt.reason, "sdk-error");
+      verified = true;
+    } finally { receiver.stop(); if (verified) rmSync(dir, { recursive: true, force: true }); }
+  });
   it("reports safe nested native validation causes", async () => {
     const { sendNativeMessage } = await import("../pi-extension/subagents/native-messaging.ts");
     const dir = realpathSync(createTestDir()), sessionFile = join(dir, "child.jsonl");

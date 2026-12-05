@@ -283,7 +283,8 @@ export function startNativeReceiver(options: { sessionFile: string; attempt: str
           pending.delete(envelope.id);
           checkpoints.delete(envelope.id);
           publish(join(path, "receipt.json"), { ...envelope, status: "failed", reason: e instanceof SubtreeWorkFencedError ? "subtree-fenced" : e instanceof NativeQuestionPendingError ? "question-pending" : "sdk-error" });
-          if (!(e instanceof SubtreeWorkFencedError)) options.onError(new Error("Native SDK invocation failed", { cause: e }));
+          // Expected refusals are already reported through their failed receipt.
+          if (!(e instanceof SubtreeWorkFencedError) && !(e instanceof NativeQuestionPendingError)) options.onError(new Error("Native SDK invocation failed", { cause: e }));
         }
       }
     } finally { scanning = false; }

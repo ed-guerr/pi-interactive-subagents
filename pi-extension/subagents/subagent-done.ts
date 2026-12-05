@@ -12,7 +12,7 @@
  * (auto-exit is suppressed for that turn via `awaitingAnswer`), and the parent
  * replies with subagent_message — which lands as the subagent's next turn.
  */
-import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@mariozechner/pi-coding-agent";
 import { Box, Text } from "@mariozechner/pi-tui";
 import { Type } from "@sinclair/typebox";
 import { writeFileSync } from "node:fs";
@@ -191,6 +191,7 @@ export default function (pi: ExtensionAPI) {
   let correlatedWaiting = false;
   let pendingQuestionId: string | undefined;
   let nativeReceiver: ReturnType<typeof startNativeReceiver> | undefined;
+  let nativeUI: ExtensionContext["ui"] | undefined;
   let subtree: { binding: NativeCheckpoint; tree: DelegationTree; abort: AbortController; receiverCurrent: () => boolean; checkpointId?: string; checkpointDelivery?: Promise<unknown>; shutdownStarted?: boolean } | undefined;
   let subtreeTurn = 0;
   function closeSubtree() { subtree?.abort.abort(); subtree = undefined; }
@@ -212,11 +213,15 @@ export default function (pi: ExtensionAPI) {
       cause = cause.cause;
     }
     const identity = ref && /^[0-9a-f-]{36}$/.test(ref.requestId) && /^[a-zA-Z0-9_-]{1,128}$/.test(ref.reservationAttempt) ? ` (request ${ref.requestId}, participant ${ref.reservationAttempt})` : "";
-    console.error(`Native messaging receiver error${identity}: ${details.join(": ") || "unclassified error"}; inspect retained records before retrying`);
+    const message = `Native messaging receiver error${identity}: ${details.join(": ") || "unclassified error"}; inspect retained records before retrying`;
+    // Let Pi render diagnostics without writing over the interactive editor.
+    if (nativeUI) nativeUI.notify(message, "error");
+    else console.error(message);
   };
 
   // Show widget + status bar on session start
   pi.on("session_start", (_event, ctx) => {
+    nativeUI = ctx.hasUI ? ctx.ui : undefined;
     closeSubtree();
     closeNativeReceiver();
     recorder.sessionStart();

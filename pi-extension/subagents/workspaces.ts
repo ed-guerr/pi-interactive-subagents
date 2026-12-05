@@ -44,6 +44,17 @@ function workspaceLocatorPath(session: string): string {
 /** Refuse a managed session even when mutable registry/loadout markers vanished. */
 export function refuseWorkspaceResume(session: string): void {
   const path = workspaceLocatorPath(session);
+  const lifecycle = `${join(realpathSync(dirname(session)), basename(session))}.workspace-lifecycle.json`;
+  try { lstatSync(lifecycle); }
+  catch (cause: any) {
+    if (cause?.code !== "ENOENT") throw new Error(`Managed workspace resume refused: cannot inspect ${lifecycle}`, { cause });
+    // Absence of this marker is not proof of unmanaged status; check the B1 locator too.
+    return refuseWithoutLifecycle(path);
+  }
+  throw new Error(`Managed workspace resume refused: retained lifecycle marker ${lifecycle}; inspect original loadout and records`);
+}
+
+function refuseWithoutLifecycle(path: string): void {
   let record: unknown;
   try { record = readPrivateRecord(path); }
   catch (cause: any) {
@@ -65,7 +76,8 @@ export function refuseWorkspaceResume(session: string): void {
 export function validateWorkspaceSession(binding: WorkspaceSessionBinding): void {
   if (!binding || binding.version !== 1 || typeof binding.childSession !== "string" || !binding.childSession.trim() || !binding.workspace || binding.workspace.version !== 1) throw new Error("Invalid workspace session binding");
   const workspace = binding.workspace;
-  if (JSON.stringify(readPrivateRecord(workspace.recordPath)) !== JSON.stringify(workspace) || JSON.stringify(readPrivateRecord(`${workspace.recordPath}.binding`)) !== JSON.stringify(binding) || JSON.stringify(readPrivateRecord(workspaceLocatorPath(binding.childSession))) !== JSON.stringify(binding)) throw new Error(`Workspace binding mismatch; inspect ${workspace.recordPath}`);
+  const original = readPrivateRecord(`${workspace.recordPath}.binding`) as WorkspaceSessionBinding;
+  if (JSON.stringify(readPrivateRecord(workspace.recordPath)) !== JSON.stringify(workspace) || !original || original.version !== 1 || JSON.stringify(original.workspace) !== JSON.stringify(workspace) || typeof original.childSession !== "string" || JSON.stringify(readPrivateRecord(workspaceLocatorPath(original.childSession))) !== JSON.stringify(original) || JSON.stringify(readPrivateRecord(workspaceLocatorPath(binding.childSession))) !== JSON.stringify(binding)) throw new Error(`Workspace binding mismatch; inspect ${workspace.recordPath}`);
 }
 
 /** Persist and verify the exact session association before any backend dispatch. */
@@ -76,6 +88,17 @@ export function bindWorkspaceSession(workspace: WorkspaceBinding, childSession: 
   const binding: WorkspaceSessionBinding = { version: 1, workspace, childSession };
   const path = `${workspace.recordPath}.binding`;
   writePrivateGuidance(path, JSON.stringify(binding) + "\n");
+  writePrivateGuidance(workspaceLocatorPath(childSession), JSON.stringify(binding) + "\n");
+  validateWorkspaceSession(binding);
+  return binding;
+}
+
+/** Add a session locator without replacing the immutable original association. */
+export function bindWorkspaceReuseSession(workspace: WorkspaceBinding, childSession: string): WorkspaceSessionBinding {
+  const original = readPrivateRecord(`${workspace.recordPath}.binding`) as WorkspaceSessionBinding;
+  validateWorkspaceSession(original);
+  if (JSON.stringify(original.workspace) !== JSON.stringify(workspace)) throw new Error("Workspace original binding mismatch");
+  const binding: WorkspaceSessionBinding = { version: 1, workspace, childSession };
   writePrivateGuidance(workspaceLocatorPath(childSession), JSON.stringify(binding) + "\n");
   validateWorkspaceSession(binding);
   return binding;

@@ -118,7 +118,10 @@ const SubagentParams = Type.Object({
     }),
   ),
   outputSchema: Type.Optional(Type.String({ description: "Draft 7 JSON schema document as JSON text for the final response" })),
-  workspace: Type.Optional(Type.Object({ mode: Type.Literal("new") }, { description: "Create a new isolated Git worktree; retained and not automatically integrated" })),
+  workspace: Type.Optional(Type.Union([
+    Type.Object({ mode: Type.Literal("new"), name: Type.Optional(Type.String()) }, { additionalProperties: false }),
+    Type.Object({ mode: Type.Literal("reuse"), name: Type.String(), access: Type.Optional(StringEnum(["write", "review"] as const)) }, { additionalProperties: false }),
+  ], { description: "Create or reuse a retained managed Git worktree; never automatically integrated" })),
   model: Type.Optional(Type.String({ description: "Model override (overrides agent default)" })),
   cwd: Type.Optional(
     Type.String({
@@ -1314,7 +1317,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
                 `Do NOT generate or assume any results — you have no idea what the sub-agent will do or produce. ` +
                 `The results will be delivered to you automatically as a steer message when the sub-agent finishes. ` +
                 `Until then, move on to other work or tell the user you're waiting.` +
-                (running.workspace ? ` Workspace: ${running.workspace.path}; branch: ${running.workspace.branch}. Original checkout not integrated.` : ""),
+                (running.workspace ? ` Workspace ${JSON.stringify(running.workspaceClaim?.name)} (${running.workspaceClaim?.access}): ${running.workspace.path}; branch: ${running.workspace.branch}. Original checkout not integrated.` : ""),
             },
           ],
           details: {
@@ -1324,7 +1327,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
             agent: params.agent,
             sessionFile: running.sessionFile,
             launchScriptFile: running.launchScriptFile,
-            ...(running.workspace ? { workspace: { path: running.workspace.path, branch: running.workspace.branch, integrated: false } } : {}),
+            ...(running.workspace ? { workspace: { path: running.workspace.path, branch: running.workspace.branch, integrated: false, ...(running.workspaceClaim ? { name: running.workspaceClaim.name, access: running.workspaceClaim.access } : {}) } } : {}),
             status: "started",
           },
         };
@@ -1688,17 +1691,16 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           return { content: [{ type: "text" as const, text: err }], details: { error: err } };
         }
 
-        if (entry.workspace !== undefined) throw new Error(`Managed workspace resume is not supported yet; retain and inspect ${entry.workspace?.path ?? "the workspace"}; original checkout was not integrated`);
         const sessionPath = entry.sessionFile;
         if (!sessionPath || !existsSync(sessionPath)) {
+          if (entry.workspace !== undefined) throw new Error(`Managed workspace session is missing; retain and inspect ${entry.workspace.path}; no replacement was launched`);
+          if (sessionPath) refuseWorkspaceResume(sessionPath);
           if (!muxAvailable) return muxUnavailableResult();
           const err =
             `Subagent "${requestedName}" is registered but its session file is gone ` +
             `(${sessionPath}). It cannot be resumed. Spawn a fresh subagent instead.`;
           return { content: [{ type: "text" as const, text: err }], details: { error: err } };
         }
-
-        refuseWorkspaceResume(sessionPath);
 
         // Guard: never resume a session that is still running — two processes
         // mutating the same .jsonl corrupts it. Steer it by name instead.
@@ -1711,12 +1713,17 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           }
         }
 
+        const retainedLoadout = readSubagentLoadout(sessionPath, entry.structuredOutput !== undefined || entry.workspace !== undefined);
+        if (!retainedLoadout?.workspace) {
+          refuseWorkspaceResume(sessionPath);
+          if (entry.workspace !== undefined) throw new Error("Managed workspace resume refused: retained loadout missing or corrupt");
+        }
         if (!muxAvailable) return muxUnavailableResult();
 
         // Reconstruct the sandbox from the snapshot written at spawn time.
         // Without it we cannot safely resume: relaunching bare would load every
         // global extension + the full toolset. Refuse rather than escalate.
-        const loadout = readSubagentLoadout(sessionPath, entry.structuredOutput !== undefined);
+        const loadout = retainedLoadout;
         if (!loadout) {
           const err =
             `Cannot safely resume "${requestedName}": no sandbox snapshot found for this session ` +
@@ -1729,7 +1736,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         const resumedSessionId = entry.sessionId ?? getSessionId(sessionPath) ?? requestedName;
 
         const { running, entryCountBefore } = await resumeGuard.run(sessionPath, markBackendUncertain => resumeSubagent(
-          { name, message, sessionFile: sessionPath, loadout, id, startTime, expectedStructuredOutput: entry.structuredOutput }, ctx, { ...launchDependencies, markBackendUncertain },
+          { name, message, sessionFile: sessionPath, loadout, id, startTime, expectedStructuredOutput: entry.structuredOutput, expectedWorkspace: entry.workspace }, ctx, { ...launchDependencies, markBackendUncertain },
         ));
         startWidgetRefresh();
         startStatusRefresh(pi);
@@ -1741,13 +1748,14 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         watchAndPublish(running, watcherAbort.signal, { resumed: true, entryCountBefore, sessionId: resumedSessionId });
 
         return {
-          content: [{ type: "text", text: `Session "${name}" resumed.` }],
+          content: [{ type: "text", text: `Session "${name}" resumed.${running.workspace ? ` Retained workspace ${JSON.stringify(running.workspaceClaim?.name)} (${running.workspaceClaim?.access}): ${running.workspace.path}; not integrated.` : ""}` }],
           details: {
             id,
             name,
             sessionId: resumedSessionId,
             sessionFile: sessionPath,
             launchScriptFile: running.launchScriptFile,
+            ...(running.workspace ? { workspace: { path: running.workspace.path, branch: running.workspace.branch, integrated: false, ...(running.workspaceClaim ? { name: running.workspaceClaim.name, access: running.workspaceClaim.access } : {}) } } : {}),
             status: "started",
           },
         };

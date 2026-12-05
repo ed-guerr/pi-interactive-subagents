@@ -1,16 +1,18 @@
 import { dirname, join } from "node:path";
+import { SessionManager } from "@mariozechner/pi-coding-agent";
 import { randomBytes } from "node:crypto";
 import { openDelegationTree, reserveDelegation, bindDelegation, unwindDelegation } from "./delegation-limits.ts";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { shellEscape } from "./mux.ts";
 import { buildSubagentToolAllowlist, applySandboxToParts as applyLaunchSandboxToParts, buildPiPromptArgs, buildSubagentEnvParts, statusAllowedByLoadout } from "./launch-policy.ts";
-import { countSessionEntryLines, seedSubagentSessionFile, writeSubagentLoadout, writeRequiredSubagentLoadout, writePrivateGuidance, type SubagentLoadout } from "./session.ts";
+import { countSessionEntryLines, seedSubagentSessionFile, readSubagentLoadout, writeSubagentLoadout, writeRequiredSubagentLoadout, writePrivateGuidance, type SubagentLoadout } from "./session.ts";
 import { persistStructuredContract, type StructuredContractMarker } from "./structured-output-contract.ts";
 import { getSubagentActivityFile } from "./activity.ts";
 import { createStatusState } from "./status.ts";
 import type { RunningSubagent } from "./runtime.ts";
 import { StructuredOutputValidator, type SchemaDescriptor } from "./structured-output.ts";
-import { allocateWorkspace, bindWorkspaceSession, validateWorkspaceSession, type WorkspaceBinding } from "./workspaces.ts";
+import { bindWorkspaceSession, bindWorkspaceReuseSession, validateWorkspaceSession, type WorkspaceBinding } from "./workspaces.ts";
+import { acquireNamedWorkspace, assertReviewTools, bindLifecycleSession, createNamedWorkspace, releaseWorkspaceClaim, type WorkspaceClaim } from "./workspace-lifecycle.ts";
 
 export interface LaunchRequest {
   agent: string;
@@ -19,7 +21,7 @@ export interface LaunchRequest {
   model?: string;
   cwd?: string;
   outputSchema?: string;
-  workspace?: { mode: "new" };
+  workspace?: { mode: "new"; name?: string } | { mode: "reuse"; name: string; access?: "write" | "review" };
 }
 
 export interface LaunchContext {
@@ -166,13 +168,14 @@ export async function launchSubagent(
 
   const resolved = deps.configuration.resolveSubagentPaths(params, agentDefs);
   const { localAgentDir, effectiveAgentDir } = resolved;
-  if (params.workspace !== undefined && (params.workspace?.mode !== "new" || Object.keys(params.workspace).length !== 1)) throw new Error("Unsupported workspace request; expected { mode: 'new' }");
+  if (params.workspace !== undefined && (!params.workspace || (params.workspace.mode === "new" ? Object.keys(params.workspace).some(k => !["mode", "name"].includes(k)) || (params.workspace.name !== undefined && (typeof params.workspace.name !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(params.workspace.name))) : params.workspace.mode === "reuse" ? Object.keys(params.workspace).some(k => !["mode", "name", "access"].includes(k)) || typeof params.workspace.name !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(params.workspace.name) || (params.workspace.access !== undefined && !["write", "review"].includes(params.workspace.access)) : true))) throw new Error("Invalid workspace request or name");
+  if (params.workspace?.mode === "reuse" && params.workspace.access === "review") assertReviewTools({ toolAllowlist }, deps.configuration.getToolExtensionPath);
   if (params.workspace && (options?.surface || (agentDefs?.cli && agentDefs.cli !== "pi") || process.env.PI_SUBAGENT === "1" || agentDefs?.subagentAgents?.length)) throw new Error("Managed workspace requires a native Pi child without a pre-created surface or nested spawning");
-  const workspace = params.workspace ? await allocateWorkspace({ cwd: resolved.effectiveCwd ?? ctx.cwd, parentSession: sessionFile, attempt: randomBytes(16).toString("hex") }) : undefined;
+  if (params.workspace?.mode === "reuse" && deps.backend.getMuxBackend() !== "rex") throw new Error("Managed workspace reuse requires numeric exit-probe evidence (Rex); no workspace was acquired");
+  let workspace: WorkspaceBinding | undefined;
+  let workspaceClaim: WorkspaceClaim | undefined;
   try {
-  const effectiveCwd = workspace?.path ?? resolved.effectiveCwd;
-  const targetCwdForSession = effectiveCwd ?? ctx.cwd;
-  const sessionDir = deps.configuration.getDefaultSessionDirFor(targetCwdForSession, effectiveAgentDir);
+  const sessionDir = deps.configuration.getDefaultSessionDirFor(resolved.effectiveCwd ?? ctx.cwd, effectiveAgentDir);
 
   // Generate a deterministic session file path for this subagent.
   // This eliminates race conditions when multiple agents launch simultaneously —
@@ -184,9 +187,9 @@ export async function launchSubagent(
     Math.random().toString(16).slice(2, 10),
     Math.random().toString(16).slice(2, 6),
   ].join("-");
-  const subagentSessionFile = join(sessionDir, `${timestamp}_${uuid}.jsonl`);
+  if (params.workspace) mkdirSync(sessionDir, { recursive: true });
+  const subagentSessionFile = join(params.workspace ? realpathSync(sessionDir) : sessionDir, `${timestamp}_${uuid}.jsonl`);
   const tree = await openDelegationTree({ cwd: ctx.cwd, sessionFile, inherited: process.env.PI_SUBAGENT_TREE_GRANT, legacyChild: process.env.PI_SUBAGENT === "1" });
-  if (workspace && tree) throw new Error("Managed workspace with delegation limits is not yet supported");
   if (tree && options?.surface) throw new Error("Managed delegation cannot use a pre-created surface");
   if (tree && agentDefs?.cli === "claude") throw new Error("Managed delegation does not support external CLI runners");
   if (tree) mkdirSync(sessionDir, { recursive: true });
@@ -194,6 +197,16 @@ export async function launchSubagent(
 
   let phase: "preparing" | "backend-uncertain" = "preparing";
   try {
+  if (params.workspace) {
+    mkdirSync(sessionDir, { recursive: true });
+    const attempt = randomBytes(16).toString("hex"), cwd = resolved.effectiveCwd ?? ctx.cwd;
+    const allocated = params.workspace.mode === "new"
+      ? await createNamedWorkspace({ cwd, parentSession: sessionFile, attempt, name: params.workspace.name, session: subagentSessionFile })
+      : acquireNamedWorkspace({ cwd, name: params.workspace.name, access: params.workspace.access ?? "write", attempt, session: subagentSessionFile });
+    workspace = allocated.workspace; workspaceClaim = allocated.claim;
+  }
+  const effectiveCwd = workspace?.path ?? resolved.effectiveCwd;
+  const targetCwdForSession = effectiveCwd ?? ctx.cwd;
   const launchBehavior = resolveLaunchBehavior(params, agentDefs);
 
   if (launchBehavior.seededSessionMode) {
@@ -203,10 +216,16 @@ export async function launchSubagent(
       childSessionFile: subagentSessionFile,
       childCwd: targetCwdForSession,
     });
+  } else if (workspace) {
+    // Use the SDK's actual standalone header and identity before dispatch; Pi
+    // opens this same file rather than creating an unpinned new session later.
+    const header = SessionManager.create(targetCwdForSession, sessionDir).getHeader();
+    if (!header) throw new Error("Managed workspace session header unavailable");
+    writePrivateGuidance(subagentSessionFile, JSON.stringify(header) + "\n");
   }
 
   // Establish the strict boundary before allocating or dispatching a surface.
-  const entryCountBefore = launchBehavior.seededSessionMode ? countSessionEntryLines(subagentSessionFile) : 0;
+  const entryCountBefore = launchBehavior.seededSessionMode || workspace ? countSessionEntryLines(subagentSessionFile) : 0;
 
   // Use pre-created surface (parallel mode) or create a new one.
   //
@@ -381,16 +400,15 @@ export async function launchSubagent(
   if (structured || workspace) mkdirSync(sessionDir, { recursive: true });
   if (structured) loadout.structuredOutput = persistStructuredContract(subagentSessionFile, structured);
   if (workspace) {
-    const bound = bindWorkspaceSession(workspace, subagentSessionFile);
-    writeRequiredSubagentLoadout(subagentSessionFile, loadout);
-    deps.registerWorkspace!(subagentSessionFile, workspace, loadout.structuredOutput);
+    const bound = params.workspace?.mode === "reuse" ? bindWorkspaceReuseSession(workspace, subagentSessionFile) : bindWorkspaceSession(workspace, subagentSessionFile);
+    if (!reservation) writeRequiredSubagentLoadout(subagentSessionFile, loadout);
     validateWorkspaceSession(bound);
   }
   let delegationGrant: string | undefined;
   if (reservation) {
     mkdirSync(sessionDir, { recursive: true });
     delegationGrant = await bindDelegation(reservation, loadout);
-    if (!onePhase && !structured) {
+    if (!onePhase && !structured && !workspace) {
       phase = "backend-uncertain";
       surface = deps.backend.createSurface(params.name);
       await deps.waitForShell();
@@ -399,6 +417,12 @@ export async function launchSubagent(
     writeRequiredSubagentLoadout(subagentSessionFile, loadout);
   } else if (!workspace) {
     writeSubagentLoadout(subagentSessionFile, loadout);
+  }
+  if (workspace) {
+    const pinned = readSubagentLoadout(subagentSessionFile, true);
+    if (!pinned) throw new Error("Managed workspace loadout unavailable");
+    bindLifecycleSession(workspaceClaim!, workspace, pinned, deps.configuration.getToolExtensionPath);
+    deps.registerWorkspace!(subagentSessionFile, workspace, loadout.structuredOutput);
   }
   const createTaskArg = (): string => {
     if (launchBehavior.taskDelivery === "direct") return fullTask;
@@ -505,7 +529,7 @@ export async function launchSubagent(
     launchScriptFile,
     activityFile,
     delegationReservation: reservation,
-    ...(workspace ? { workspace } : {}),
+    ...(workspace ? { workspace, workspaceClaim } : {}),
     entryCountBefore,
     ...(loadout.structuredOutput ? { structuredOutput: loadout.structuredOutput } : {}),
     interactive: effectiveInteractive,
@@ -519,6 +543,10 @@ export async function launchSubagent(
   deps.register(running);
   return running;
   } catch (cause) {
+    if (workspaceClaim && phase === "preparing") {
+      try { releaseWorkspaceClaim(workspaceClaim); }
+      catch (releaseError) { throw new AggregateError([cause, releaseError], `Workspace preparation failed and ownership remains uncertain; inspect ${workspaceClaim.directory}`); }
+    }
     if (reservation && phase === "preparing") {
       try { await unwindDelegation(reservation); }
       catch (unwindError) { throw new AggregateError([cause, unwindError], `Launch preparation failed and reservation recovery is uncertain for ${reservation.session}; inspect retained tree`); }

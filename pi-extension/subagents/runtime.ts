@@ -6,6 +6,7 @@ import type { ExitProbe, PollOptions, PollResult } from "./mux.ts";
 import type { SubagentStatusState } from "./status.ts";
 import type { SubagentActivityState } from "./activity.ts";
 import { finishDelegation, type DelegationReservation } from "./delegation-limits.ts";
+import { releaseWorkspaceClaim, type WorkspaceClaim } from "./workspace-lifecycle.ts";
 
 export interface SubagentResult {
   name: string;
@@ -134,6 +135,7 @@ export function captureCliTranscript(sentinel: string, sessionFile: string, atte
 /** State for a launched (but not yet completed) subagent. */
 export interface RunningSubagent {
   workspace?: import("./workspaces.ts").WorkspaceBinding;
+  workspaceClaim?: WorkspaceClaim;
   structuredOutput?: import("./structured-output-contract.ts").StructuredContractMarker;
   /** Watcher stopped without safe cleanup; cached identity is retained, not liveness proof. */
   trackingState?: "retained-uncertain";
@@ -302,6 +304,7 @@ export async function watchSubagent(
 
     const stats = existsSync(sessionFile) ? summarizeSessionStats(sessionFile) : null;
     const subagentSessionId = existsSync(sessionFile) ? getSessionId(sessionFile) : null;
+    if (running.workspaceClaim && confirmedExit && !running.cli && isCurrent() && !signal.aborted && running.trackingState !== "retained-uncertain") releaseWorkspaceClaim(running.workspaceClaim);
 
     cleanup();
 

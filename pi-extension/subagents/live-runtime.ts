@@ -78,7 +78,7 @@ export function createLiveSubagentRuntime(deps: {
         trackingState: r.trackingState ?? "tracked", processState: r.trackingState ? "unknown" : "unverified",
         ...(r.trackingState ? { reason: r.retainedReason, action: "Inspect and reconcile the retained attempt; termination is not established." } : {}),
         cachedStatus: r.statusState?.currentKind ? bounded("cachedStatus", r.statusState.currentKind) : null,
-        ...(r.workspace ? { workspace: { path: r.workspace.path, branch: r.workspace.branch, integrated: false } } : {}),
+        ...(r.workspace ? { workspace: { path: r.workspace.path, branch: r.workspace.branch, integrated: false, ...(r.workspaceClaim ? { name: r.workspaceClaim.name, access: r.workspaceClaim.access } : {}) } } : {}),
         truncatedFields,
         capabilities: {
           terminalSteering: backendHint === "unknown" ? "unknown" : "unconfirmed-injection",

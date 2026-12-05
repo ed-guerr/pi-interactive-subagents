@@ -11,7 +11,8 @@ import { createStatusState } from "./status.ts";
 import { canonicalResultSessionPath, type RunningSubagent } from "./runtime.ts";
 import { readStructuredContract, type StructuredContractMarker } from "./structured-output-contract.ts";
 import { StructuredOutputValidator } from "./structured-output.ts";
-import { refuseWorkspaceResume } from "./workspaces.ts";
+import { refuseWorkspaceResume, validateWorkspaceSession, type WorkspaceBinding } from "./workspaces.ts";
+import { acquireNamedWorkspace, readLifecycleSession, releaseWorkspaceClaim, type WorkspaceClaim } from "./workspace-lifecycle.ts";
 
 /** Per-extension-instance coordination; not a cross-process ownership lease. */
 export function createResumeSessionGuard() {
@@ -49,6 +50,7 @@ export interface ResumeLaunchRequest {
   id: string;
   startTime: number;
   expectedStructuredOutput?: StructuredContractMarker;
+  expectedWorkspace?: WorkspaceBinding;
 }
 export type ResumeLaunchDependencies = Pick<LaunchDependencies, "backend" | "waitForShell" | "register" | "subagentsDir"> & {
   configuration: Pick<LaunchDependencies["configuration"], "getArtifactDir" | "getToolExtensionPath">;
@@ -56,12 +58,20 @@ export type ResumeLaunchDependencies = Pick<LaunchDependencies, "backend" | "wai
 };
 
 export async function resumeSubagent(
-  { name, message, sessionFile: sessionPath, loadout: originalLoadout, id, startTime, expectedStructuredOutput }: ResumeLaunchRequest,
+  { name, message, sessionFile: sessionPath, loadout: originalLoadout, id, startTime, expectedStructuredOutput, expectedWorkspace }: ResumeLaunchRequest,
   ctx: { cwd?: string; sessionManager: { getSessionId(): string; getSessionDir(): string; getSessionFile?(): string | null } },
   deps: ResumeLaunchDependencies,
 ): Promise<{ running: RunningSubagent; entryCountBefore: number }> {
-  refuseWorkspaceResume(sessionPath);
-  if (originalLoadout.workspace !== undefined) throw new Error(`Managed workspace resume is not supported yet; retain and inspect ${originalLoadout.workspace?.path ?? "the workspace"}; no integration or replacement was attempted`);
+  const workspace = originalLoadout.workspace;
+  if (!workspace) { refuseWorkspaceResume(sessionPath); if (expectedWorkspace !== undefined) throw new Error("Managed workspace resume refused: missing original workspace marker"); }
+  if (expectedWorkspace !== undefined && JSON.stringify(expectedWorkspace) !== JSON.stringify(workspace)) throw new Error("Managed workspace resume refused: registry identity mismatch");
+  let retained: ReturnType<typeof readLifecycleSession> | undefined;
+  if (workspace) {
+    if (deps.backend.getMuxBackend() !== "rex") throw new Error("Managed workspace resume requires numeric exit-probe evidence (Rex); no workspace was acquired");
+    validateWorkspaceSession({ version: 1, workspace, childSession: sessionPath });
+    retained = readLifecycleSession(sessionPath, workspace, originalLoadout, deps.configuration.getToolExtensionPath);
+    if (originalLoadout.cwd !== workspace.path) throw new Error("Managed workspace resume refused: original cwd mismatch");
+  }
   const { autoExit, interactive } = resolveResumeLaunchBehavior();
   const sameMarker = (marker: unknown) => {
     if (expectedStructuredOutput === undefined) return marker === undefined;
@@ -84,7 +94,13 @@ export async function resumeSubagent(
     if (!sameMarker(loadout.structuredOutput)) throw new Error("Authenticated structured output marker mismatch");
   }) : undefined;
   let phase: "preparing" | "backend-uncertain" = "preparing";
+  let workspaceClaim: WorkspaceClaim | undefined;
   try {
+  if (workspace && retained) {
+    const acquired = acquireNamedWorkspace({ cwd: retained.cwd, name: retained.name, access: retained.access, attempt: randomBytes(16).toString("hex"), session: sessionPath });
+    workspaceClaim = acquired.claim;
+    if (JSON.stringify(acquired.workspace) !== JSON.stringify(workspace)) throw new Error("Managed workspace resume refused: retained identity mismatch");
+  }
   if (!managed) assertUnmanagedResume(sessionPath, originalLoadout, ctx.cwd, !!parentSession || !ctx.sessionManager.getSessionFile);
   const loadout: SubagentLoadout = managed ? managed.loadout : originalLoadout;
   // Record entry count before resuming so we can extract new messages.
@@ -98,7 +114,7 @@ export async function resumeSubagent(
   // command in after the shell is ready.
   const resumeOnePhase = deps.backend.getMuxBackend() === "rex";
   let surface: string | undefined;
-  if (!resumeOnePhase && !descriptor) {
+  if (!resumeOnePhase && !descriptor && !workspace) {
     phase = "backend-uncertain";
     deps.markBackendUncertain?.();
     surface = deps.backend.createSurface(name);
@@ -161,7 +177,7 @@ export async function resumeSubagent(
   // operate where they did before.
   const resumeCdPrefix = loadout.cwd ? `cd ${shellEscape(loadout.cwd)} && ` : "";
 
-  if (!resumeOnePhase && descriptor) {
+  if (!resumeOnePhase && (descriptor || workspace)) {
     phase = "backend-uncertain";
     deps.markBackendUncertain?.();
     surface = deps.backend.createSurface(name);
@@ -212,6 +228,7 @@ export async function resumeSubagent(
     launchScriptFile,
     activityFile,
     delegationReservation: managed?.reservation,
+    ...(workspace ? { workspace, workspaceClaim } : {}),
     ...(expectedStructuredOutput ? { structuredOutput: expectedStructuredOutput, entryCountBefore } : {}),
     interactive,
     onePhase: resumeOnePhase,
@@ -223,6 +240,10 @@ export async function resumeSubagent(
   deps.register(running);
   return { running, entryCountBefore };
   } catch (cause) {
+    if (workspaceClaim && phase === "preparing") {
+      try { releaseWorkspaceClaim(workspaceClaim); }
+      catch (releaseError) { throw new AggregateError([cause, releaseError], `Resume preparation failed and workspace ownership remains uncertain; inspect ${workspaceClaim.directory}`); }
+    }
     if (managed && phase === "preparing") {
       try { await unwindDelegation(managed.reservation); }
       catch (unwindError) { throw new AggregateError([cause, unwindError], `Resume preparation failed and reservation recovery is uncertain for ${sessionPath}; inspect retained tree and grant`); }

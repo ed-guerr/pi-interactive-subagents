@@ -4527,9 +4527,167 @@ describe("launchSubagent characterization", () => {
     return { dir, agentDir, sessions, artifacts, root, parent, events, deps, params, ctx, command: () => command, surface: () => dispatchedSurface, registered: () => registered, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
   }
 
+  for (const finding of ["R1 sidecar fence", "R2 session identity", "R3 review extension"]) it(`B2 correction ${finding}`, async () => {
+    const f = fixture({ tools: "read", autoExit: true, sessionMode: "lineage-only" }, "rex"), repo = join(f.dir, "repo"); mkdirSync(repo);
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, timeout: 15000, stdio: "pipe" });
+    try {
+      git("init", "-q"); git("config", "user.name", "Fixture"); git("config", "user.email", "fixture@example.invalid");
+      writeFileSync(join(repo, "file"), "source"); git("add", "file"); git("-c", "core.hooksPath=/dev/null", "commit", "-qm", "fixture");
+      f.deps.configuration.resolveSubagentPaths = () => ({ effectiveCwd: repo, localAgentDir: f.agentDir, effectiveAgentDir: f.agentDir });
+      f.deps.registerWorkspace = () => {};
+      const first = await launchSubagent({ ...f.params, workspace: { mode: "new", name: "feature" } }, f.ctx, undefined, f.deps);
+      const loadout = readSubagentLoadout(first.sessionFile, true)!;
+      const spawnCount = () => f.events.filter(x => x === "spawn" || x === "create").length;
+      const before = spawnCount();
+      if (!finding.startsWith("R1")) (await import("../pi-extension/subagents/workspace-lifecycle.ts")).releaseWorkspaceClaim(first.workspaceClaim!);
+      if (finding.startsWith("R1")) {
+        unlinkSync(`${first.sessionFile}.workspace.json`);
+        const { workspace: _, ...unmarked } = loadout;
+        await assert.rejects(resume({ name: first.name, message: "continue", sessionFile: first.sessionFile, loadout: unmarked, id: "bypass", startTime: Date.now() }, f.ctx, f.deps), /managed workspace/i);
+      } else if (finding.startsWith("R2")) {
+        const saved = readFileSync(first.sessionFile, "utf8");
+        for (const replacement of [null, "not json\n", saved.replace(/"id":"[^"]+"/, '"id":"substituted"')]) {
+          if (replacement === null) unlinkSync(first.sessionFile); else writeFileSync(first.sessionFile, replacement);
+          await assert.rejects(resume({ name: first.name, message: "continue", sessionFile: first.sessionFile, loadout, id: "bad-header", startTime: Date.now() }, f.ctx, f.deps), /session/i);
+        }
+      } else {
+        const custom = join(f.root, "question.ts"); writeFileSync(custom, "export default {};");
+        f.deps.configuration.getToolExtensionPath = tool => tool === "ask_question" ? custom : undefined;
+        await assert.rejects(launchSubagent({ ...f.params, workspace: { mode: "reuse", name: "feature", access: "review" } }, f.ctx, undefined, f.deps), /review.*extension/i);
+      }
+      assert.equal(spawnCount(), before);
+    } finally { f.cleanup(); }
+  });
+
+  it("B2 managed standalone pins the SDK session header before dispatch and resumes it", async () => {
+    const f = fixture({ tools: "read", autoExit: true }, "rex"), repo = join(f.dir, "repo"); mkdirSync(repo);
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, timeout: 15000, stdio: "pipe" });
+    try {
+      git("init", "-q"); git("config", "user.name", "Fixture"); git("config", "user.email", "fixture@example.invalid");
+      writeFileSync(join(repo, "file"), "source"); git("add", "file"); git("-c", "core.hooksPath=/dev/null", "commit", "-qm", "fixture");
+      f.deps.configuration.resolveSubagentPaths = () => ({ effectiveCwd: repo, localAgentDir: f.agentDir, effectiveAgentDir: f.agentDir }); f.deps.registerWorkspace = () => {};
+      const first = await launchSubagent({ ...f.params, workspace: { mode: "new", name: "standalone" } }, f.ctx, undefined, f.deps);
+      const header = JSON.parse(readFileSync(first.sessionFile, "utf8").split("\n")[0]);
+      const { SessionManager } = await import("@mariozechner/pi-coding-agent");
+      assert.equal(SessionManager.open(first.sessionFile).getSessionId(), header.id);
+      assert.equal(header.cwd, first.workspace!.path); assert.equal(header.parentSession, undefined);
+      (await import("../pi-extension/subagents/workspace-lifecycle.ts")).releaseWorkspaceClaim(first.workspaceClaim!);
+      const resumed = await resume({ name: first.name, message: "continue", sessionFile: first.sessionFile, loadout: readSubagentLoadout(first.sessionFile, true)!, id: "standalone-resume", startTime: Date.now() }, f.ctx, f.deps);
+      assert.equal(resumed.running.workspace?.path, first.workspace!.path);
+      (await import("../pi-extension/subagents/workspace-lifecycle.ts")).releaseWorkspaceClaim(resumed.running.workspaceClaim!);
+    } finally { f.cleanup(); }
+  });
+
+  it("continues a named workspace through resume, reuse and quiescent review", async () => {
+    const { releaseWorkspaceClaim } = await import("../pi-extension/subagents/workspace-lifecycle.ts");
+    const f = fixture({ tools: "read", autoExit: true, sessionMode: "lineage-only" }, "rex");
+    const repo = join(f.dir, "repo"); mkdirSync(repo);
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, timeout: 15000, stdio: "pipe" });
+    const signal = new AbortController().signal;
+    const watch = (running: any, current = true, evidence = "exit-probe") => watchSubagent(running, signal, {
+      getExitProbe: () => () => 0, getModuleAbortSignal: () => signal,
+      pollForExit: async () => ({ exitCode: 0, completionEvidence: evidence } as any),
+      observeRunningSubagent() {}, deliverPendingQuestion() {}, readScreen: () => "", copyClaudeSession: () => ({ state: "missing" }), closeSurface() {}, isCurrent: () => current, remove() {}, release() {},
+    });
+    const crossProcess = (access: string) => {
+      const module = new URL("../pi-extension/subagents/workspace-lifecycle.ts", import.meta.url).href;
+      const code = `import { acquireNamedWorkspace } from ${JSON.stringify(module)}; try { console.log(JSON.stringify(acquireNamedWorkspace(JSON.parse(process.argv[1])).claim)); } catch (e) { console.error(e.message); process.exitCode=7; }`;
+      return execFileSync(process.execPath, ["--input-type=module", "-e", code, JSON.stringify({ cwd: repo, name: "feature", access, attempt: "a".repeat(32), session: join(f.sessions, "external.jsonl") })], { encoding: "utf8", timeout: 15000, stdio: ["ignore", "pipe", "pipe"] });
+    };
+    try {
+      git("init", "-q"); git("config", "user.name", "Fixture"); git("config", "user.email", "fixture@example.invalid");
+      writeFileSync(join(repo, "file"), "source"); git("add", "file"); git("-c", "core.hooksPath=/dev/null", "commit", "-qm", "fixture");
+      f.deps.configuration.resolveSubagentPaths = () => ({ effectiveCwd: repo, localAgentDir: f.agentDir, effectiveAgentDir: f.agentDir });
+      f.deps.registerWorkspace = () => {};
+      const first = await launchSubagent({ ...f.params, workspace: { mode: "new", name: "feature" } }, f.ctx, undefined, f.deps);
+      writeFileSync(join(first.workspace!.path, "file"), "retained edit");
+      assert.throws(() => crossProcess("write"), /conflicting or uncertain owners/);
+      await assert.rejects(launchSubagent({ ...f.params, workspace: { mode: "new", name: "feature" } }, f.ctx, undefined, f.deps), /already exists/);
+      await watch(first);
+      const saved = readSubagentLoadout(first.sessionFile, true)!;
+      const beforeResume = f.events.filter(x => x === "spawn").length;
+      await assert.rejects(resume({ name: first.name, message: "continue", sessionFile: first.sessionFile, loadout: { ...saved, toolAllowlist: "read,bash,ask_question" }, id: "altered", startTime: Date.now() }, f.ctx, f.deps), /loadout mismatch/);
+      assert.equal(f.events.filter(x => x === "spawn").length, beforeResume);
+      f.deps.configuration.loadAgentDefaults = () => { throw new Error("resume consulted changed profile"); };
+      const resumed = await resume({ name: first.name, message: "continue", sessionFile: first.sessionFile, loadout: saved, id: "resume-original", startTime: Date.now() }, f.ctx, f.deps);
+      assert.equal(resumed.running.workspace?.path, first.workspace!.path);
+      assert.match(f.command(), /--tools/); assert.match(f.command(), /read,ask_question/);
+      assert.equal(readFileSync(join(first.workspace!.path, "file"), "utf8"), "retained edit");
+      await watch(resumed.running);
+      f.deps.configuration.loadAgentDefaults = () => ({ tools: "read", autoExit: true, sessionMode: "lineage-only" });
+      const next = await launchSubagent({ ...f.params, name: "next", workspace: { mode: "reuse", name: "feature" } }, f.ctx, undefined, f.deps);
+      assert.equal(next.workspace?.path, first.workspace!.path); assert.equal(readFileSync(join(next.workspace!.path, "file"), "utf8"), "retained edit");
+      assert.throws(() => releaseWorkspaceClaim(first.workspaceClaim!), /owner mismatch/);
+      assert.throws(() => crossProcess("review"), /conflicting or uncertain owners/);
+      await watch(next);
+      f.deps.configuration.loadAgentDefaults = () => ({ tools: "read,bash" });
+      const beforeUnsafeReview = f.events.filter(x => x === "spawn").length;
+      await assert.rejects(launchSubagent({ ...f.params, workspace: { mode: "reuse", name: "feature", access: "review" } }, f.ctx, undefined, f.deps), /review requires/);
+      assert.equal(f.events.filter(x => x === "spawn").length, beforeUnsafeReview);
+      f.deps.configuration.loadAgentDefaults = () => ({ tools: "read", autoExit: true, sessionMode: "lineage-only" });
+      const external = JSON.parse(crossProcess("review"));
+      const review = await launchSubagent({ ...f.params, name: "review", workspace: { mode: "reuse", name: "feature", access: "review" } }, f.ctx, undefined, f.deps);
+      await assert.rejects(launchSubagent({ ...f.params, workspace: { mode: "reuse", name: "feature" } }, f.ctx, undefined, f.deps), /conflicting or uncertain owners/);
+      await watch(review); releaseWorkspaceClaim(external);
+      const reviewLoadout = readSubagentLoadout(review.sessionFile, true)!, extension = join(f.root, "question-extension.ts");
+      writeFileSync(extension, "export default {};\n");
+      f.deps.configuration.getToolExtensionPath = tool => tool === "ask_question" ? extension : undefined;
+      const beforeChangedReview = f.events.filter(x => x === "spawn").length;
+      await assert.rejects(resume({ name: review.name, message: "continue", sessionFile: review.sessionFile, loadout: reviewLoadout, id: "review-unsafe", startTime: Date.now() }, f.ctx, f.deps), /loadout mismatch|review.*extension/i);
+      assert.equal(f.events.filter(x => x === "spawn").length, beforeChangedReview);
+      f.deps.configuration.getToolExtensionPath = tool => tool === "custom" ? join(f.root, "custom.ts") : undefined;
+      const identity = join(first.workspaceClaim!.directory, "identity.json"), original = readFileSync(identity, "utf8");
+      writeFileSync(identity, "{broken");
+      const before = f.events.filter(x => x === "spawn").length;
+      await assert.rejects(launchSubagent({ ...f.params, workspace: { mode: "reuse", name: "feature" } }, f.ctx, undefined, f.deps));
+      assert.equal(f.events.filter(x => x === "spawn").length, before); writeFileSync(identity, original);
+      const binding = `${first.workspace!.recordPath}.binding`, bindingBytes = readFileSync(binding, "utf8"); unlinkSync(binding);
+      await assert.rejects(launchSubagent({ ...f.params, workspace: { mode: "reuse", name: "feature" } }, f.ctx, undefined, f.deps));
+      assert.equal(f.events.filter(x => x === "spawn").length, before); writeFileSync(binding, bindingBytes, { mode: 0o600 });
+      assert.equal(readFileSync(join(repo, "file"), "utf8"), "source");
+    } finally { f.cleanup(); }
+  });
+
+  it("composes workspace ownership with delegation budgets and resume grants", async () => {
+    const f = fixture({ tools: "read", autoExit: true, sessionMode: "lineage-only" }, "rex"), repo = join(f.dir, "repo"); mkdirSync(repo);
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, timeout: 15000, stdio: "pipe" });
+    const signal = new AbortController().signal;
+    const watch = (running: any) => watchSubagent(running, signal, { getExitProbe: () => () => 0, getModuleAbortSignal: () => signal, pollForExit: async () => ({ exitCode: 0, completionEvidence: "exit-probe" }), observeRunningSubagent() {}, deliverPendingQuestion() {}, readScreen: () => "", copyClaudeSession: () => ({ state: "missing" }), closeSurface() {}, remove() {}, release() {} });
+    try {
+      git("init", "-q"); git("config", "user.name", "Fixture"); git("config", "user.email", "fixture@example.invalid"); writeFileSync(join(repo, "file"), "source"); git("add", "file"); git("-c", "core.hooksPath=/dev/null", "commit", "-qm", "fixture");
+      mkdirSync(join(f.dir, ".pi")); writeFileSync(join(f.dir, ".pi/subagent-limits.json"), JSON.stringify({ version: 1, maxActive: 1, maxDepth: 1, maxTotalLaunches: 2 }));
+      f.deps.configuration.resolveSubagentPaths = () => ({ effectiveCwd: repo, localAgentDir: f.agentDir, effectiveAgentDir: f.agentDir }); f.deps.registerWorkspace = () => {};
+      const first = await launchSubagent({ ...f.params, workspace: { mode: "new", name: "budget" } }, f.ctx, undefined, f.deps);
+      assert.ok(first.delegationReservation); assert.match(f.command(), /PI_SUBAGENT_TREE_GRANT=/);
+      await assert.rejects(launchSubagent({ ...f.params, workspace: { mode: "reuse", name: "budget" } }, f.ctx, undefined, f.deps), /active/i);
+      await watch(first);
+      const loadout = readSubagentLoadout(first.sessionFile, true)!;
+      const resumed = await resume({ name: first.name, message: "continue", sessionFile: first.sessionFile, loadout, id: "budget-resume", startTime: Date.now() }, f.ctx, f.deps);
+      assert.ok(resumed.running.delegationReservation); assert.match(f.command(), /PI_SUBAGENT_TREE_GRANT=/);
+      await watch(resumed.running);
+      await assert.rejects(launchSubagent({ ...f.params, workspace: { mode: "reuse", name: "budget" } }, f.ctx, undefined, f.deps), /total/i);
+    } finally { f.cleanup(); }
+  });
+
+  it("retains workspace ownership on cancellation, backend uncertainty and stale callbacks", async () => {
+    const f = fixture({ tools: "read", autoExit: true }, "rex"), repo = join(f.dir, "repo"); mkdirSync(repo);
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, timeout: 15000, stdio: "pipe" });
+    try {
+      git("init", "-q"); git("config", "user.name", "Fixture"); git("config", "user.email", "fixture@example.invalid"); writeFileSync(join(repo, "file"), "source"); git("add", "file"); git("-c", "core.hooksPath=/dev/null", "commit", "-qm", "fixture");
+      f.deps.configuration.resolveSubagentPaths = () => ({ effectiveCwd: repo, localAgentDir: f.agentDir, effectiveAgentDir: f.agentDir }); f.deps.registerWorkspace = () => {};
+      const first = await launchSubagent({ ...f.params, workspace: { mode: "new", name: "uncertain" } }, f.ctx, undefined, f.deps);
+      const ctrl = new AbortController(); ctrl.abort();
+      await watchSubagent(first, ctrl.signal, { getExitProbe: () => () => 0, getModuleAbortSignal: () => ctrl.signal, pollForExit: async () => ({ exitCode: 0, completionEvidence: "exit-probe" }), observeRunningSubagent() {}, deliverPendingQuestion() {}, readScreen: () => "", copyClaudeSession: () => ({ state: "missing" }), closeSurface() {}, isCurrent: () => false, remove() {}, release() {} });
+      await assert.rejects(launchSubagent({ ...f.params, workspace: { mode: "reuse", name: "uncertain" } }, f.ctx, undefined, f.deps), /conflicting or uncertain/);
+      f.deps.backend.spawnSurfaceOnePhase = () => { throw new Error("uncertain backend mutation"); };
+      await assert.rejects(launchSubagent({ ...f.params, workspace: { mode: "new", name: "backend" } }, f.ctx, undefined, f.deps), (error: any) => /retained/.test(error.message) && /uncertain backend mutation/.test(error.cause?.message));
+      await assert.rejects(launchSubagent({ ...f.params, workspace: { mode: "reuse", name: "backend" } }, f.ctx, undefined, f.deps), /conflicting or uncertain/);
+    } finally { f.cleanup(); }
+  });
+
   it("launches a managed workspace only after session binding and restricted loadout are durable", async () => {
     const { validateWorkspaceSession } = await import("../pi-extension/subagents/workspaces.ts");
-    const f = fixture({ tools: "read", autoExit: true, sessionMode: "lineage-only" }, "tmux");
+    const f = fixture({ tools: "read", autoExit: true, sessionMode: "lineage-only" }, "rex");
     const repo = join(f.dir, "repo"); mkdirSync(repo);
     const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, timeout: 15000, stdio: "pipe" });
     try {
@@ -4538,13 +4696,14 @@ describe("launchSubagent characterization", () => {
       f.deps.configuration.resolveSubagentPaths = () => ({ effectiveCwd: repo, localAgentDir: f.agentDir, effectiveAgentDir: f.agentDir });
       let workspace: any, session = "";
       f.deps.registerWorkspace = (s, w) => { session = s; workspace = w; };
-      f.deps.backend.createSurface = () => {
+      const spawn = f.deps.backend.spawnSurfaceOnePhase;
+      f.deps.backend.spawnSurfaceOnePhase = (...args) => {
         assert.ok(workspace); validateWorkspaceSession({ version: 1, workspace, childSession: session });
         const loadout = readSubagentLoadout(session, true)!;
         assert.equal(loadout.cwd, workspace.path); assert.equal(loadout.toolAllowlist, "read,ask_question");
         assert.equal(JSON.parse(readFileSync(session, "utf8").split("\n")[0]).cwd, workspace.path);
         assert.deepEqual(loadout.workspace, workspace);
-        return "surface";
+        return spawn(...args);
       };
       const child = await launchSubagent({ ...f.params, workspace: { mode: "new" } }, f.ctx, undefined, f.deps);
       assert.equal(child.workspace?.path, workspace.path);
@@ -4552,19 +4711,23 @@ describe("launchSubagent characterization", () => {
       assert.ok(f.command().startsWith(`cd ${shellEscape(workspace.path)} && `));
       const runtime = createLiveSubagentRuntime({ send() {}, backendLabel: () => "tmux" });
       runtime.register(child);
-      assert.deepEqual((runtime.inspect("parent") as any).records[0].workspace, { path: workspace.path, branch: workspace.branch, integrated: false });
+      assert.deepEqual((runtime.inspect("parent") as any).records[0].workspace, { path: workspace.path, branch: workspace.branch, integrated: false, name: child.workspaceClaim!.name, access: "write" });
       const { publishAttemptResult } = await import("../pi-extension/subagents/results.ts");
       let completion: any;
       const publication = publishAttemptResult(child, { name: child.name, task: child.task, exitCode: 0, output: "done", outputKind: "assistant" }, { resumed: false }, event => { completion = event; });
       const { readAttemptResult } = await import("../pi-extension/subagents/results.ts");
       const durable = readAttemptResult(publication.resultRef, child);
-      assert.equal(durable.version, 3);
-      assert.deepEqual(durable.workspace, { version: 1, identity: workspace, integrated: false });
+      assert.equal(durable.version, 4);
+      assert.deepEqual(durable.workspace, { version: 2, identity: workspace, name: child.workspaceClaim!.name, access: "write", integrated: false });
+      const legacy = { ...child, id: "legacy-v3", workspaceClaim: undefined };
+      const legacyPublication = publishAttemptResult(legacy, { name: legacy.name, task: legacy.task, exitCode: 0, output: "done", outputKind: "assistant" }, { resumed: false }, () => {});
+      const legacyReadback = readAttemptResult(legacyPublication.resultRef, legacy);
+      assert.equal(legacyReadback.version, 3); assert.deepEqual(legacyReadback.workspace, { version: 1, identity: workspace, integrated: false });
       assert.throws(() => readAttemptResult(publication.resultRef, { ...child, workspace: { ...workspace, branch: "wrong" } }), /identity|workspace/i);
-      assert.deepEqual(completion.details.workspace, { path: workspace.path, branch: workspace.branch, integrated: false });
+      assert.deepEqual(completion.details.workspace, { path: workspace.path, branch: workspace.branch, integrated: false, name: child.workspaceClaim!.name, access: "write" });
       assert.ok(completion.content.includes(workspace.path)); assert.match(completion.content, /not integrated/);
       const loadout = readSubagentLoadout(session, true)!;
-      await assert.rejects(resume({ name: child.name, message: "continue", sessionFile: session, loadout, id: "later", startTime: 1 }, f.ctx, f.deps), /resume is not supported/);
+      await assert.rejects(resume({ name: child.name, message: "continue", sessionFile: session, loadout, id: "later", startTime: 1 }, f.ctx, f.deps), /conflicting or uncertain owners/);
       const { registerName } = await import("../pi-extension/subagents/session.ts");
       registerName(join(f.dir, "artifacts", "parent"), child.name, { sessionFile: session, sessionId: null });
       const sidecar = session + ".loadout.json", original = readFileSync(sidecar, "utf8"), stripped = JSON.parse(original); delete stripped.workspace;
@@ -4597,8 +4760,8 @@ describe("launchSubagent characterization", () => {
       const proof = await createStructuredResultProof(snapshot, { validate: async () => ({ status: "valid" }) } as any);
       const result = publishAttemptResult(child, { name: child.name, task: child.task, exitCode: 0, output: "{}", outputKind: "assistant" }, { resumed: false, structured: proof }, () => {});
       const durable = readAttemptResult(result.resultRef, child);
-      assert.equal(durable.version, 3); assert.notEqual(durable.verification, "unavailable");
-      assert.deepEqual(durable.workspace, { version: 1, identity: child.workspace, integrated: false });
+      assert.equal(durable.version, 4); assert.notEqual(durable.verification, "unavailable");
+      assert.deepEqual(durable.workspace, { version: 2, identity: child.workspace, name: child.workspaceClaim!.name, access: "write", integrated: false });
       const raw = JSON.parse(readFileSync(result.resultRef, "utf8")); raw.workspace.identity.branch = "tampered"; writeFileSync(result.resultRef, JSON.stringify(raw));
       assert.throws(() => readAttemptResult(result.resultRef, child), /identity|workspace/i);
     } finally { f.cleanup(); }

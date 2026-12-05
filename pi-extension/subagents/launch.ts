@@ -10,6 +10,7 @@ import { getSubagentActivityFile } from "./activity.ts";
 import { createStatusState } from "./status.ts";
 import type { RunningSubagent } from "./runtime.ts";
 import { StructuredOutputValidator, type SchemaDescriptor } from "./structured-output.ts";
+import { allocateWorkspace, bindWorkspaceSession, validateWorkspaceSession, type WorkspaceBinding } from "./workspaces.ts";
 
 export interface LaunchRequest {
   agent: string;
@@ -18,6 +19,7 @@ export interface LaunchRequest {
   model?: string;
   cwd?: string;
   outputSchema?: string;
+  workspace?: { mode: "new" };
 }
 
 export interface LaunchContext {
@@ -116,6 +118,7 @@ export interface LaunchDependencies {
   waitForShell: () => Promise<void>;
   register: (running: RunningSubagent) => void;
   registerStructured?: (session: string, marker: StructuredContractMarker) => void;
+  registerWorkspace?: (session: string, workspace: WorkspaceBinding, marker?: StructuredContractMarker) => void;
   subagentsDir: string;
 }
 
@@ -145,9 +148,13 @@ export async function launchSubagent(
 
   const agentDefs = params.agent ? deps.configuration.loadAgentDefaults(params.agent) : null;
   const structured = await preflightStructuredOutput(params.outputSchema, agentDefs?.cli, options?.signal);
-  if (structured && !deps.registerStructured) throw new Error("Structured output requires durable name registration before dispatch");
+  if (structured && !deps.registerStructured && !params.workspace) throw new Error("Structured output requires durable name registration before dispatch");
+  if (params.workspace && !deps.registerWorkspace) throw new Error("Managed workspace requires durable name registration before dispatch");
   const effectiveModel = params.model ?? agentDefs?.model;
   const effectiveTools = agentDefs?.tools;
+  const grantSpawning = !!(agentDefs?.subagentAgents && agentDefs.subagentAgents.length > 0);
+  const toolAllowlist = buildSubagentToolAllowlist(effectiveTools, { grantSpawning });
+  if (params.workspace && (toolAllowlist === null || grantSpawning || toolAllowlist.split(",").some(tool => tool.trim() === "subagent"))) throw new Error("Managed workspace does not support unrestricted tools or nested spawning");
   const effectiveSkills = agentDefs?.skills;
   const effectiveThinking = agentDefs?.thinking;
   const effectiveInteractive = resolveEffectiveInteractive(params, agentDefs);
@@ -157,7 +164,13 @@ export async function launchSubagent(
   const sessionId = ctx.sessionManager.getSessionId();
   const artifactDir = deps.configuration.getArtifactDir(ctx.sessionManager.getSessionDir(), sessionId);
 
-  const { effectiveCwd, localAgentDir, effectiveAgentDir } = deps.configuration.resolveSubagentPaths(params, agentDefs);
+  const resolved = deps.configuration.resolveSubagentPaths(params, agentDefs);
+  const { localAgentDir, effectiveAgentDir } = resolved;
+  if (params.workspace !== undefined && (params.workspace?.mode !== "new" || Object.keys(params.workspace).length !== 1)) throw new Error("Unsupported workspace request; expected { mode: 'new' }");
+  if (params.workspace && (options?.surface || (agentDefs?.cli && agentDefs.cli !== "pi") || process.env.PI_SUBAGENT === "1" || agentDefs?.subagentAgents?.length)) throw new Error("Managed workspace requires a native Pi child without a pre-created surface or nested spawning");
+  const workspace = params.workspace ? await allocateWorkspace({ cwd: resolved.effectiveCwd ?? ctx.cwd, parentSession: sessionFile, attempt: randomBytes(16).toString("hex") }) : undefined;
+  try {
+  const effectiveCwd = workspace?.path ?? resolved.effectiveCwd;
   const targetCwdForSession = effectiveCwd ?? ctx.cwd;
   const sessionDir = deps.configuration.getDefaultSessionDirFor(targetCwdForSession, effectiveAgentDir);
 
@@ -173,6 +186,7 @@ export async function launchSubagent(
   ].join("-");
   const subagentSessionFile = join(sessionDir, `${timestamp}_${uuid}.jsonl`);
   const tree = await openDelegationTree({ cwd: ctx.cwd, sessionFile, inherited: process.env.PI_SUBAGENT_TREE_GRANT, legacyChild: process.env.PI_SUBAGENT === "1" });
+  if (workspace && tree) throw new Error("Managed workspace with delegation limits is not yet supported");
   if (tree && options?.surface) throw new Error("Managed delegation cannot use a pre-created surface");
   if (tree && agentDefs?.cli === "claude") throw new Error("Managed delegation does not support external CLI runners");
   if (tree) mkdirSync(sessionDir, { recursive: true });
@@ -208,7 +222,7 @@ export async function launchSubagent(
   const surfacePreCreated = !!options?.surface;
   const onePhase = !surfacePreCreated && deps.backend.getMuxBackend() === "rex";
   let surface: string | undefined = options?.surface;
-  if (!onePhase && !reservation && !structured) {
+  if (!onePhase && !reservation && !structured && !workspace) {
     surface = surface ?? deps.backend.createSurface(params.name);
     if (!surfacePreCreated) {
       await deps.waitForShell();
@@ -230,7 +244,6 @@ export async function launchSubagent(
     : "Your FINAL assistant message (before the user exits) should summarize what you accomplished.";
   // An agent with a non-empty subagent_agents list is granted the spawning
   // toolset and may only spawn the listed agents (enforced via PI_SUBAGENT_ALLOWED).
-  const grantSpawning = !!(agentDefs?.subagentAgents && agentDefs.subagentAgents.length > 0);
   const identity = agentDefs?.body ?? null;
   const systemPromptMode = agentDefs?.systemPromptMode;
   const identityInSystemPrompt = systemPromptMode && identity;
@@ -348,7 +361,6 @@ export async function launchSubagent(
   // spawning toolset), we disable global extension discovery and re-enable only
   // the extensions backing the whitelisted tools. Bare/fork spawns with no tool
   // restriction keep their full default toolset and all global extensions.
-  const toolAllowlist = buildSubagentToolAllowlist(effectiveTools, { grantSpawning });
 
   // Snapshot the fully-resolved sandbox beside the session file so a later
   // `subagent_message({ name })` resume can replay the exact same
@@ -364,10 +376,15 @@ export async function launchSubagent(
     autoExit: agentDefs?.autoExit ?? false,
     cwd: effectiveCwd ?? null,
     agentDir: resolvedAgentDir,
+    ...(workspace ? { workspace } : {}),
   };
-  if (structured) {
-    mkdirSync(sessionDir, { recursive: true });
-    loadout.structuredOutput = persistStructuredContract(subagentSessionFile, structured);
+  if (structured || workspace) mkdirSync(sessionDir, { recursive: true });
+  if (structured) loadout.structuredOutput = persistStructuredContract(subagentSessionFile, structured);
+  if (workspace) {
+    const bound = bindWorkspaceSession(workspace, subagentSessionFile);
+    writeRequiredSubagentLoadout(subagentSessionFile, loadout);
+    deps.registerWorkspace!(subagentSessionFile, workspace, loadout.structuredOutput);
+    validateWorkspaceSession(bound);
   }
   let delegationGrant: string | undefined;
   if (reservation) {
@@ -378,9 +395,9 @@ export async function launchSubagent(
       surface = deps.backend.createSurface(params.name);
       await deps.waitForShell();
     }
-  } else if (structured) {
+  } else if (structured && !workspace) {
     writeRequiredSubagentLoadout(subagentSessionFile, loadout);
-  } else {
+  } else if (!workspace) {
     writeSubagentLoadout(subagentSessionFile, loadout);
   }
   const createTaskArg = (): string => {
@@ -393,18 +410,41 @@ export async function launchSubagent(
     return `@${artifactPath}`;
   };
   const structuredTaskArg = structured ? createTaskArg() : undefined;
+  const cdPrefix = effectiveCwd ? `cd ${shellEscape(effectiveCwd)} && ` : "";
+  const launchScriptName = `${(params.name || "subagent")
+    .toLowerCase()
+    .replace(/[^a-z0-9\s-]/g, "")
+    .replace(/\s+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-|-$/g, "") || "subagent"}-${id}.sh`;
+  const launchScriptFile = join(artifactDir, "subagent-scripts", launchScriptName);
+  const prepareSandbox = () => applyLaunchSandboxToParts(parts, loadout, { artifactDir, name: params.name }, deps.configuration.getToolExtensionPath);
+  const preparePrompt = () => {
+    const taskArg = structuredTaskArg ?? createTaskArg();
+    for (const promptArg of buildPiPromptArgs({ effectiveSkills, taskDelivery: launchBehavior.taskDelivery, taskArg })) {
+      parts.push(shellEscape(promptArg));
+    }
+  };
+  // Managed launches must complete all artifact writes and resource resolution
+  // before a two-phase backend can allocate a surface.
+  if (workspace) { prepareSandbox(); preparePrompt(); }
   if (structured) {
-    deps.registerStructured!(subagentSessionFile, loadout.structuredOutput!);
-    if (!onePhase) {
+    if (!workspace) deps.registerStructured!(subagentSessionFile, loadout.structuredOutput!);
+    if (!onePhase && !workspace) {
       phase = "backend-uncertain";
       surface = surface ?? deps.backend.createSurface(params.name);
       if (!surfacePreCreated) await deps.waitForShell();
     }
   }
 
-  // Apply model, identity, and the default-deny tool/extension restriction via
-  // the shared helper (same code path resume uses — they can't drift).
-  applyLaunchSandboxToParts(parts, loadout, { artifactDir, name: params.name }, deps.configuration.getToolExtensionPath);
+  if (workspace && !onePhase) {
+    phase = "backend-uncertain";
+    surface = deps.backend.createSurface(params.name);
+    await deps.waitForShell();
+  }
+
+  // Ordinary launches retain their existing sandbox preparation ordering.
+  if (!workspace) prepareSandbox();
 
   // Build env prefix: subagent identity + config dir propagation + spawn
   // allowlist (single source of truth: buildSubagentEnvParts — launch and
@@ -430,29 +470,10 @@ export async function launchSubagent(
   // Only full-context fork mode gets a direct task argument because it already
   // inherits the parent conversation. Blank-session modes use artifact-backed
   // handoff so the wrapper instructions arrive as the initial user message.
-  const taskArg = structuredTaskArg ?? createTaskArg();
-
-  for (const promptArg of buildPiPromptArgs({
-    effectiveSkills,
-    taskDelivery: launchBehavior.taskDelivery,
-    taskArg,
-  })) {
-    parts.push(shellEscape(promptArg));
-  }
-
-  // Resolve cwd — param overrides agent default, supports absolute and relative paths.
-  // This was already computed above so session placement, PI_CODING_AGENT_DIR, and cd agree.
-  const cdPrefix = effectiveCwd ? `cd ${shellEscape(effectiveCwd)} && ` : "";
+  if (!workspace) preparePrompt();
 
   const piCommand = cdPrefix + envPrefix + parts.join(" ");
   const command = `${piCommand}${exitTail(onePhase)}`;
-  const launchScriptName = `${(params.name || "subagent")
-    .toLowerCase()
-    .replace(/[^a-z0-9\s-]/g, "")
-    .replace(/\s+/g, "-")
-    .replace(/-+/g, "-")
-    .replace(/^-|-$/g, "") || "subagent"}-${id}.sh`;
-  const launchScriptFile = join(artifactDir, "subagent-scripts", launchScriptName);
   const piPreamble = [
     `# Subagent launch script for ${params.name}`,
     `# Generated: ${new Date().toISOString()}`,
@@ -484,6 +505,7 @@ export async function launchSubagent(
     launchScriptFile,
     activityFile,
     delegationReservation: reservation,
+    ...(workspace ? { workspace } : {}),
     entryCountBefore,
     ...(loadout.structuredOutput ? { structuredOutput: loadout.structuredOutput } : {}),
     interactive: effectiveInteractive,
@@ -501,6 +523,10 @@ export async function launchSubagent(
       try { await unwindDelegation(reservation); }
       catch (unwindError) { throw new AggregateError([cause, unwindError], `Launch preparation failed and reservation recovery is uncertain for ${reservation.session}; inspect retained tree`); }
     }
+    throw cause;
+  }
+  } catch (cause) {
+    if (workspace) throw new Error(`Managed workspace retained at ${workspace.path} on branch ${workspace.branch}; inspect ${workspace.recordPath} before any retry or integration`, { cause });
     throw cause;
   }
 }

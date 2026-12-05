@@ -133,6 +133,7 @@ export function captureCliTranscript(sentinel: string, sessionFile: string, atte
 
 /** State for a launched (but not yet completed) subagent. */
 export interface RunningSubagent {
+  workspace?: import("./workspaces.ts").WorkspaceBinding;
   structuredOutput?: import("./structured-output-contract.ts").StructuredContractMarker;
   /** Watcher stopped without safe cleanup; cached identity is retained, not liveness proof. */
   trackingState?: "retained-uncertain";

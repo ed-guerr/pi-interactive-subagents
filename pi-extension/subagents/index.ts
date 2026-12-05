@@ -22,6 +22,7 @@ import { SPAWNING_TOOLS, buildSubagentToolAllowlist, applySandboxToParts as appl
 export { buildSubagentEnvParts } from "./launch-policy.ts";
 import { launchSubagent, preflightStructuredOutput, resolveEffectiveSessionMode, resolveLaunchBehavior, resolveEffectiveInteractive, type AgentDefaults, type SubagentSessionMode, type LaunchDependencies } from "./launch.ts";
 import { createResumeSessionGuard, resumeSubagent, resolveResumeLaunchBehavior } from "./resume.ts";
+import { refuseWorkspaceResume } from "./workspaces.ts";
 import { createLiveSubagentRuntime } from "./live-runtime.ts";
 import { captureStructuredResultSnapshot, createStructuredResultPublicationOwner, PublicationSupersededError, publishWatchedResult } from "./results.ts";
 import { canonicalResultSessionPath, captureCliTranscript, watchSubagent as watchRuntimeSubagent, type RunningSubagent, type SubagentResult, type WatcherDependencies } from "./runtime.ts";
@@ -117,6 +118,7 @@ const SubagentParams = Type.Object({
     }),
   ),
   outputSchema: Type.Optional(Type.String({ description: "Draft 7 JSON schema document as JSON text for the final response" })),
+  workspace: Type.Optional(Type.Object({ mode: Type.Literal("new") }, { description: "Create a new isolated Git worktree; retained and not automatically integrated" })),
   model: Type.Optional(Type.String({ description: "Model override (overrides agent default)" })),
   cwd: Type.Optional(
     Type.String({
@@ -1258,7 +1260,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         // whole session, running or finished. Reserve the chosen name
         // synchronously (before any await) so parallel spawns don't collide.
         let reservedName: string | null = null;
-        if (params.name?.trim() && readNameRegistry(parentArtifactDir)[params.name.trim()]?.structuredOutput !== undefined) {
+        if (params.name?.trim() && (readNameRegistry(parentArtifactDir)[params.name.trim()]?.structuredOutput !== undefined || readNameRegistry(parentArtifactDir)[params.name.trim()]?.workspace !== undefined)) {
           throw new Error("A structured subagent already owns that registered name; choose another name");
         }
         if (!params.name?.trim()) {
@@ -1276,6 +1278,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           running = await launchSubagent(params, ctx, { signal: _signal }, {
             ...launchDependencies,
             registerStructured: (sessionFile, structuredOutput) => registerRequiredName(parentArtifactDir, params.name!, { sessionFile, sessionId: null, structuredOutput }),
+            registerWorkspace: (sessionFile, workspace, structuredOutput) => registerRequiredName(parentArtifactDir, params.name!, { sessionFile, sessionId: null, workspace, ...(structuredOutput ? { structuredOutput } : {}) }),
           });
         } finally {
           if (reservedName) liveRuntime.releaseName(reservedName);
@@ -1284,7 +1287,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         // Persist name → session so subagent_message({ name }) can resume this
         // subagent after it finishes (and after a pi restart). Done at launch,
         // not completion, so the handle exists even if the parent dies mid-run.
-        if (!running.structuredOutput) registerName(parentArtifactDir, running.name, {
+        if (!running.structuredOutput && !running.workspace) registerName(parentArtifactDir, running.name, {
           sessionFile: running.sessionFile,
           sessionId: getSessionId(running.sessionFile),
         });
@@ -1310,7 +1313,8 @@ export default function subagentsExtension(pi: ExtensionAPI) {
                 `Sub-agent "${params.name}" launched and is now running in the background. ` +
                 `Do NOT generate or assume any results — you have no idea what the sub-agent will do or produce. ` +
                 `The results will be delivered to you automatically as a steer message when the sub-agent finishes. ` +
-                `Until then, move on to other work or tell the user you're waiting.`,
+                `Until then, move on to other work or tell the user you're waiting.` +
+                (running.workspace ? ` Workspace: ${running.workspace.path}; branch: ${running.workspace.branch}. Original checkout not integrated.` : ""),
             },
           ],
           details: {
@@ -1320,6 +1324,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
             agent: params.agent,
             sessionFile: running.sessionFile,
             launchScriptFile: running.launchScriptFile,
+            ...(running.workspace ? { workspace: { path: running.workspace.path, branch: running.workspace.branch, integrated: false } } : {}),
             status: "started",
           },
         };
@@ -1683,6 +1688,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           return { content: [{ type: "text" as const, text: err }], details: { error: err } };
         }
 
+        if (entry.workspace !== undefined) throw new Error(`Managed workspace resume is not supported yet; retain and inspect ${entry.workspace?.path ?? "the workspace"}; original checkout was not integrated`);
         const sessionPath = entry.sessionFile;
         if (!sessionPath || !existsSync(sessionPath)) {
           if (!muxAvailable) return muxUnavailableResult();
@@ -1691,6 +1697,8 @@ export default function subagentsExtension(pi: ExtensionAPI) {
             `(${sessionPath}). It cannot be resumed. Spawn a fresh subagent instead.`;
           return { content: [{ type: "text" as const, text: err }], details: { error: err } };
         }
+
+        refuseWorkspaceResume(sessionPath);
 
         // Guard: never resume a session that is still running — two processes
         // mutating the same .jsonl corrupts it. Steer it by name instead.

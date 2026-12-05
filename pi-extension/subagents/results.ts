@@ -5,6 +5,7 @@ import { canonicalResultSessionPath, extractAssistantEvidence, extractStructured
 import { readStructuredContract } from "./structured-output-contract.ts";
 import { StructuredOutputValidator, type Outcome, type SchemaDescriptor } from "./structured-output.ts";
 import { getNewEntries } from "./session.ts";
+import { validateWorkspaceSession, type WorkspaceBinding } from "./workspaces.ts";
 
 const SUMMARY_LIMIT = 8 * 1024;
 const ENVELOPE_LIMIT = 64 * 1024;
@@ -72,10 +73,10 @@ function binding(running: RunningSubagent) {
 type Binding = ReturnType<typeof binding>;
 type Output = { state: "available" | "overflow" | "missing"; kind: "assistant" | "cli-capture" | "missing"; bytes: number; sha256?: string; path?: string };
 export interface AttemptEnvelope {
-  version: 1 | 2; binding: Binding; outcome: "complete" | "unknown" | "failed" | "cancelled";
+  version: 1 | 2 | 3; binding: Binding; outcome: "complete" | "unknown" | "failed" | "cancelled";
   failure: "runtime" | "provider" | "extraction" | "reported-exit" | "watcher-cancelled" | "assistant-aborted" | null;
   process: { reportedExitCode: number | null; osExit: "unavailable" };
-  verification: "unavailable" | StructuredVerification; workspace: "unavailable"; checks: "unavailable";
+  verification: "unavailable" | StructuredVerification; workspace: "unavailable" | { version: 1; identity: WorkspaceBinding; integrated: false }; checks: "unavailable";
   summary: string; output: Output; transcript: CliTranscript | null; resumed: boolean; sessionId: string | null;
 }
 type StructuredVerification = { status: "valid" | "invalid" | "unavailable" | "cancelled"; reason: string | null; schemaDigest: string; contract: "available" | "unavailable"; start: number; end: number; input: { state: "available"; bytes: number; sha256: string } | { state: "missing" } };
@@ -158,7 +159,9 @@ function parseEnvelope(data: Buffer, expected: Binding, p: ReturnType<typeof pat
   let e: any;
   try { e = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(data)); } catch { throw new Error("Invalid result envelope JSON or UTF-8"); }
   if (e?.version === 1 && running.structuredOutput !== undefined) throw new Error("Structured verification cannot use a legacy result");
-  if (!exactKeys(e, ["version", "binding", "outcome", "failure", "process", "verification", "workspace", "checks", "summary", "output", "transcript", "resumed", "sessionId"]) || ![1, 2].includes(e.version) || JSON.stringify(e.binding) !== JSON.stringify(expected) || !["complete", "unknown", "failed", "cancelled"].includes(e.outcome) || !exactKeys(e.process, ["reportedExitCode", "osExit"]) || !(e.process.reportedExitCode === null || Number.isSafeInteger(e.process.reportedExitCode)) || e.process.osExit !== "unavailable" || (e.version === 1 ? e.verification !== "unavailable" || running.structuredOutput !== undefined : expected.runner !== "pi" || running.structuredOutput === undefined || !validVerification(e.verification, e.output) || e.verification.schemaDigest !== markerDigest(running) || (e.verification.contract === "available" && e.verification.schemaDigest !== readStructuredContract(expected.session, running.structuredOutput)?.digest)) || e.workspace !== "unavailable" || e.checks !== "unavailable" || typeof e.summary !== "string" || bytes(e.summary) > SUMMARY_LIMIT || typeof e.resumed !== "boolean" || !(e.sessionId === null || (typeof e.sessionId === "string" && bytes(e.sessionId) <= 1024))) throw new Error("Invalid result envelope schema or identity");
+  const workspaceValid = e?.version === 3 && running.workspace !== undefined && exactKeys(e.workspace, ["version", "identity", "integrated"]) && e.workspace.version === 1 && e.workspace.integrated === false && JSON.stringify(e.workspace.identity) === JSON.stringify(running.workspace);
+  if (workspaceValid) validateWorkspaceSession({ version: 1, workspace: running.workspace!, childSession: running.sessionFile });
+  if (!exactKeys(e, ["version", "binding", "outcome", "failure", "process", "verification", "workspace", "checks", "summary", "output", "transcript", "resumed", "sessionId"]) || ![1, 2, 3].includes(e.version) || JSON.stringify(e.binding) !== JSON.stringify(expected) || !["complete", "unknown", "failed", "cancelled"].includes(e.outcome) || !exactKeys(e.process, ["reportedExitCode", "osExit"]) || !(e.process.reportedExitCode === null || Number.isSafeInteger(e.process.reportedExitCode)) || e.process.osExit !== "unavailable" || (running.structuredOutput === undefined ? e.verification !== "unavailable" || e.version === 2 : e.version === 1 || expected.runner !== "pi" || !validVerification(e.verification, e.output) || e.verification.schemaDigest !== markerDigest(running) || (e.verification.contract === "available" && e.verification.schemaDigest !== readStructuredContract(expected.session, running.structuredOutput)?.digest)) || (e.version === 3 ? !workspaceValid : e.workspace !== "unavailable" || running.workspace !== undefined) || e.checks !== "unavailable" || typeof e.summary !== "string" || bytes(e.summary) > SUMMARY_LIMIT || typeof e.resumed !== "boolean" || !(e.sessionId === null || (typeof e.sessionId === "string" && bytes(e.sessionId) <= 1024))) throw new Error("Invalid result envelope schema or identity");
   const t = e.transcript;
   if (expected.runner === "pi") { if (t !== null) throw new Error("Invalid native transcript evidence"); }
   else if (!t || !["available", "missing", "copy-failed"].includes(t.state) || (t.state === "available" ? (!exactKeys(t, ["state", "path", "bytes", "sha256"]) || t.path !== `${expected.session}.cli-${hash(expected.id)}.jsonl` || !Number.isSafeInteger(t.bytes) || t.bytes < 0 || t.bytes > OUTPUT_LIMIT || !validDigest(t.sha256)) : !exactKeys(t, ["state"]))) throw new Error("Invalid CLI transcript evidence");
@@ -173,7 +176,7 @@ function parseEnvelope(data: Buffer, expected: Binding, p: ReturnType<typeof pat
   } else {
     if (!validDigest(o.sha256) || o.kind === "missing") throw new Error("Invalid output digest or kind");
     if (o.state === "available") {
-      if (!exactKeys(o, ["state", "kind", "bytes", "sha256", "path"]) || o.path !== p.output || o.bytes < (e.version === 2 ? 0 : 1) || o.bytes > OUTPUT_LIMIT) throw new Error("Invalid output artifact reference");
+      if (!exactKeys(o, ["state", "kind", "bytes", "sha256", "path"]) || o.path !== p.output || o.bytes < (e.version !== 1 && running.structuredOutput !== undefined ? 0 : 1) || o.bytes > OUTPUT_LIMIT) throw new Error("Invalid output artifact reference");
       const output = readPrivate(p.output, OUTPUT_LIMIT);
       if (output.length !== o.bytes || hash(output) !== o.sha256) throw new Error("Invalid output artifact digest or size");
       let text: string;
@@ -181,7 +184,7 @@ function parseEnvelope(data: Buffer, expected: Binding, p: ReturnType<typeof pat
       if (bounded(text, SUMMARY_LIMIT) !== e.summary) throw new Error("Invalid output summary");
     } else if (!exactKeys(o, ["state", "kind", "bytes", "sha256"]) || o.bytes <= OUTPUT_LIMIT) throw new Error("Invalid overflow output evidence");
   }
-  if ((e.outcome === "complete" && (o.state === "missing" || (e.process.reportedExitCode !== null && e.process.reportedExitCode !== 0))) || (e.outcome === "unknown" && o.state !== "missing" && !(e.version === 2 && o.state === "available" && o.bytes === 0)) || (o.state === "missing" && e.summary !== "No assistant output available.") || (e.outcome === "failed" && !["runtime", "provider", "extraction", "reported-exit"].includes(e.failure)) || (e.outcome === "cancelled" && !["watcher-cancelled", "assistant-aborted"].includes(e.failure)) || (["complete", "unknown"].includes(e.outcome) && e.failure !== null)) throw new Error("Invalid result outcome evidence");
+  if ((e.outcome === "complete" && (o.state === "missing" || (e.process.reportedExitCode !== null && e.process.reportedExitCode !== 0))) || (e.outcome === "unknown" && o.state !== "missing" && !(e.version !== 1 && running.structuredOutput !== undefined && o.state === "available" && o.bytes === 0)) || (o.state === "missing" && e.summary !== "No assistant output available.") || (e.outcome === "failed" && !["runtime", "provider", "extraction", "reported-exit"].includes(e.failure)) || (e.outcome === "cancelled" && !["watcher-cancelled", "assistant-aborted"].includes(e.failure)) || (["complete", "unknown"].includes(e.outcome) && e.failure !== null)) throw new Error("Invalid result outcome evidence");
   return e;
 }
 function rootMarker(b: Binding) { return Buffer.from(JSON.stringify({ version: 1, sessionDigest: hash(b.session) })); }
@@ -219,16 +222,16 @@ function buildEnvelope(running: RunningSubagent, result: SubagentResult, resumed
   const transcript = b.runner === "pi" ? null : result.transcript ?? { state: "missing" as const };
   return { envelope: { version: 1, binding: b, outcome, failure, process: { reportedExitCode: Number.isSafeInteger(result.reportedExitCode) ? result.reportedExitCode! : null, osExit: "unavailable" }, verification: "unavailable", workspace: "unavailable", checks: "unavailable", summary, output: evidence, transcript, resumed, sessionId }, ...(output && evidence.state === "available" ? { output } : {}) };
 }
-export interface ResultNotification { customType: "subagent_result"; content: string; display: true; details: { name: string; resultRef: string; sessionFile: string; attemptId: string; taskDigest: string; reportedExitCode: number | null; outcome: AttemptEnvelope["outcome"]; sessionId?: string } }
-function notification(e: AttemptEnvelope, ref: string): ResultNotification {
+export interface ResultNotification { customType: "subagent_result"; content: string; display: true; details: { name: string; resultRef: string; sessionFile: string; attemptId: string; taskDigest: string; reportedExitCode: number | null; outcome: AttemptEnvelope["outcome"]; sessionId?: string; workspace?: { path: string; branch: string; integrated: false } } }
+function notification(e: AttemptEnvelope, ref: string, workspace?: RunningSubagent["workspace"]): ResultNotification {
   const name = bounded(e.binding.name, 512);
-  const status = e.outcome === "cancelled" ? `${e.failure === "assistant-aborted" ? "assistant aborted" : "watcher cancellation observed"}; child termination is not established` : e.outcome === "complete" ? "response available; task not verified" : e.version === 2 && e.outcome === "unknown" && e.output.state === "available" && e.output.bytes === 0 ? "complete empty response; task not verified" : e.outcome === "failed" ? `failed (${e.failure})` : "outcome unknown; output missing";
+  const status = e.outcome === "cancelled" ? `${e.failure === "assistant-aborted" ? "assistant aborted" : "watcher cancellation observed"}; child termination is not established` : e.outcome === "complete" ? "response available; task not verified" : e.version !== 1 && e.verification !== "unavailable" && e.outcome === "unknown" && e.output.state === "available" && e.output.bytes === 0 ? "complete empty response; task not verified" : e.outcome === "failed" ? `failed (${e.failure})` : "outcome unknown; output missing";
   const qualifier = e.transcript ? `\nCLI capture may be incomplete; transcript ${e.transcript.state === "available" ? `copy: ${e.transcript.path}` : `${e.transcript.state}; original capture retained when possible`}.` : e.output.state === "overflow" ? "\nOutput exceeds the 16 MiB artifact limit; only the bounded summary and original session reference are retained." : "";
-  const follow = e.resumed ? "" : `\n\nIf needed, resume with subagent_message({ name: ${JSON.stringify(e.binding.name)}, message: "<your follow-up>" }).`;
-  const structuredStatus = e.version === 2 && e.verification !== "unavailable" ? `\nStructured schema verification: ${e.verification.status}; task and checks not verified.` : "";
+  const follow = workspace ? `\n\nRetained workspace: ${workspace.path}; branch: ${workspace.branch}. Original checkout was not integrated; managed resume is not yet supported.` : e.resumed ? "" : `\n\nIf needed, resume with subagent_message({ name: ${JSON.stringify(e.binding.name)}, message: "<your follow-up>" }).`;
+  const structuredStatus = e.version !== 1 && e.verification !== "unavailable" ? `\nStructured schema verification: ${e.verification.status}; task and checks not verified.` : "";
   const prefix = `Sub-agent ${JSON.stringify(name)}: ${status}.${structuredStatus}\nResult: ${ref}\n${e.transcript ? "Session identity (not CLI output)" : "Session"}: ${e.binding.session}${qualifier}\n\n`;
   const summary = bounded(e.summary, Math.max(0, 16384 - bytes(prefix) - bytes(follow)));
-  return { customType: "subagent_result", content: `${prefix}${summary}${follow}`, display: true, details: { name: e.binding.name, resultRef: ref, sessionFile: e.binding.session, attemptId: e.binding.id, taskDigest: e.binding.taskDigest, reportedExitCode: e.process.reportedExitCode, outcome: e.outcome, ...(e.sessionId ? { sessionId: e.sessionId } : {}) } };
+  return { customType: "subagent_result", content: `${prefix}${summary}${follow}`, display: true, details: { name: e.binding.name, resultRef: ref, sessionFile: e.binding.session, attemptId: e.binding.id, taskDigest: e.binding.taskDigest, reportedExitCode: e.process.reportedExitCode, outcome: e.outcome, ...(e.sessionId ? { sessionId: e.sessionId } : {}), ...(workspace ? { workspace: { path: workspace.path, branch: workspace.branch, integrated: false as const } } : {}) } };
 }
 /** The same production delivery boundary for initial and resumed watchers. */
 export function publishWatchedResult(running: RunningSubagent, result: SubagentResult, options: { resumed: boolean; entryCountBefore?: number; sessionId?: string }, send: (message: ResultNotification) => void) {
@@ -284,6 +287,11 @@ export function publishAttemptResult(running: RunningSubagent, result: SubagentR
     if (!validVerification(v, envelope.output)) throw new Error("Invalid structured result verification proof");
     envelope.version = 2; envelope.verification = v;
   }
+  if (running.workspace) {
+    validateWorkspaceSession({ version: 1, workspace: running.workspace, childSession: running.sessionFile });
+    envelope.version = 3;
+    envelope.workspace = { version: 1, identity: running.workspace, integrated: false };
+  }
   const encoded = Buffer.from(JSON.stringify(envelope));
   if (encoded.length > ENVELOPE_LIMIT) throw new Error("Result envelope exceeds size limit");
   ensureRoot(b, p);
@@ -315,7 +323,7 @@ export function publishAttemptResult(running: RunningSubagent, result: SubagentR
     if (!existing.equals(intent)) throw new Error("Invalid notification intent");
     return { resultRef: p.resultRef, notified: false };
   }
-  try { send(notification(retained, p.resultRef)); }
+  try { send(notification(retained, p.resultRef, running.workspace)); }
   catch (e) { throw new Error("Result notification attempt failed; delivery is uncertain and will not be retried", { cause: e }); }
   return { resultRef: p.resultRef, notified: true };
 }

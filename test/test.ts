@@ -29,6 +29,103 @@ import { prepareOwnedTmuxPlan, startOwnedTmuxContext } from "./integration/owned
 import { openOwnedClaimJournal } from "./integration/owned-claim-journal.ts";
 import { invokeStarted, waitForSession, completionScenario, questionScenario, restrictedResumeScenario } from "./integration/scenario-runner.ts";
 
+describe("managed workspace allocation", () => {
+  it("classifies Git availability, exit and uncertain worktree failures without leaking stderr", async () => {
+    const { allocateWorkspace } = await import("../pi-extension/subagents/workspaces.ts");
+    const root = createTestDir(), repo = join(root, "repo"), bin = join(root, "bin"), nonrepo = join(root, "nonrepo");
+    mkdirSync(repo); mkdirSync(bin); mkdirSync(nonrepo);
+    const realGit = execFileSync("which", ["git"], { encoding: "utf8", timeout: 5000 }).trim();
+    const git = (...args: string[]) => execFileSync(realGit, args, { cwd: repo, timeout: 15000, stdio: "pipe" });
+    const originalPath = process.env.PATH;
+    try {
+      git("init", "-q"); git("config", "user.name", "Fixture"); git("config", "user.email", "fixture@example.invalid");
+      writeFileSync(join(repo, "file"), "original"); git("add", "file"); git("-c", "core.hooksPath=/dev/null", "commit", "-qm", "fixture");
+      const owner = { parentSession: "parent", attempt: "attempt" };
+      process.env.PATH = bin;
+      await assert.rejects(allocateWorkspace({ cwd: repo, ...owner }), (e: any) => /rev-parse/i.test(e.message) && /not found|ENOENT/i.test(e.message) && !!e.cause);
+      const stub = join(bin, "git"); writeFileSync(stub, "#!/bin/sh\nexit 0\n", { mode: 0o600 });
+      await assert.rejects(allocateWorkspace({ cwd: repo, ...owner }), (e: any) => /rev-parse/i.test(e.message) && /permission|EACCES|EPERM/i.test(e.message));
+      unlinkSync(stub);
+      process.env.PATH = originalPath;
+      await assert.rejects(allocateWorkspace({ cwd: nonrepo, ...owner }), (e: any) => /rev-parse/i.test(e.message) && /exit.*128/i.test(e.message));
+      const secret = "fixture-secret-do-not-disclose";
+      writeFileSync(stub, `#!/bin/sh\ncase " $* " in *" worktree add "*) echo ${secret} >&2; exit 23;; esac\nexec ${shellEscape(realGit)} "$@"\n`, { mode: 0o755 });
+      process.env.PATH = bin;
+      await assert.rejects(allocateWorkspace({ cwd: repo, ...owner }), (e: any) => {
+        const rendered = String(e.stack) + String(e.cause?.stack) + String(e.cause?.cause?.stack);
+        return /uncertain/.test(e.message) && /records/.test(e.message) && /worktrees/.test(e.message) && /worktree.*exit.*23/i.test(e.cause?.message) && !rendered.includes(secret);
+      });
+      writeFileSync(stub, `#!/bin/sh\ncase " $* " in *" worktree add "*) kill -TERM $$;; esac\nexec ${shellEscape(realGit)} "$@"\n`);
+      await assert.rejects(allocateWorkspace({ cwd: repo, ...owner }), (e: any) => /uncertain/.test(e.message) && /worktree.*SIGTERM/i.test(e.cause?.message));
+      writeFileSync(stub, `#!/bin/sh\ncase " $* " in *" worktree add "*) exec /bin/sleep 20;; esac\nexec ${shellEscape(realGit)} "$@"\n`);
+      await assert.rejects(allocateWorkspace({ cwd: repo, ...owner }), (e: any) => /uncertain/.test(e.message) && /records/.test(e.message) && /worktree.*timed out/i.test(e.cause?.message));
+    } finally { if (originalPath === undefined) delete process.env.PATH; else process.env.PATH = originalPath; rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("rejects executable repository configuration and hidden tracked changes without executing commands", async () => {
+    const { allocateWorkspace } = await import("../pi-extension/subagents/workspaces.ts");
+    const root = createTestDir(), repo = join(root, "repo"), marker = join(root, "executed"); mkdirSync(repo);
+    const git = (...args: string[]) => execFileSync("git", ["-c", "core.fsmonitor=false", ...args], { cwd: repo, timeout: 15000, stdio: "pipe" });
+    try {
+      git("init", "-q"); git("config", "user.name", "Fixture"); git("config", "user.email", "fixture@example.invalid");
+      writeFileSync(join(repo, "file"), "original\n"); writeFileSync(join(repo, ".gitattributes"), "file filter=fixture\n"); git("add", "file", ".gitattributes"); git("commit", "-qm", "fixture");
+      const owner = { cwd: repo, parentSession: "parent", attempt: "attempt" };
+      git("config", "core.fsmonitor", `touch ${marker}`);
+      await assert.rejects(allocateWorkspace(owner), /configuration|filter|unsupported/i); assert.equal(existsSync(marker), false);
+      git("config", "--unset", "core.fsmonitor");
+      git("config", "filter.fixture.smudge", `touch ${marker}`);
+      await assert.rejects(allocateWorkspace(owner), /configuration|filter|unsupported/i); assert.equal(existsSync(marker), false);
+      git("config", "--unset", "filter.fixture.smudge");
+      for (const flag of ["assume-unchanged", "skip-worktree"]) {
+        git("update-index", `--${flag}`, "file"); writeFileSync(join(repo, "file"), "changed\n");
+        await assert.rejects(allocateWorkspace(owner), /index|sparse|unsafe/i);
+        git("update-index", `--no-${flag}`, "file"); writeFileSync(join(repo, "file"), "original\n");
+      }
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("allocates committed state and durably binds ownership without changing the source", async () => {
+    const { allocateWorkspace, bindWorkspaceSession, validateWorkspaceSession } = await import("../pi-extension/subagents/workspaces.ts");
+    const root = createTestDir(), repo = join(root, "repo"), home = join(root, "home");
+    mkdirSync(repo); mkdirSync(home);
+    const env = { PATH: process.env.PATH, HOME: home, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: join(home, "config"), GIT_TERMINAL_PROMPT: "0" };
+    const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, env, encoding: "utf8", timeout: 15000 }).trim();
+    try {
+      git(repo, "init", "-q");
+      git(repo, "config", "user.name", "Fixture"); git(repo, "config", "user.email", "fixture@example.invalid");
+      writeFileSync(join(repo, "file.txt"), "original\n");
+      git(repo, "add", "file.txt"); git(repo, "-c", "core.hooksPath=/dev/null", "commit", "-qm", "fixture");
+      const head = git(repo, "rev-parse", "HEAD");
+      const owner = { parentSession: "parent", attempt: "attempt" };
+      writeFileSync(join(repo, "untracked"), "dirty");
+      await assert.rejects(allocateWorkspace({ cwd: repo, ...owner }), /clean repository/);
+      unlinkSync(join(repo, "untracked"));
+      writeFileSync(join(repo, "file.txt"), "dirty\n");
+      await assert.rejects(allocateWorkspace({ cwd: repo, ...owner }), /clean repository/);
+      writeFileSync(join(repo, "file.txt"), "original\n");
+      mkdirSync(join(repo, "subdir"));
+      await assert.rejects(allocateWorkspace({ cwd: join(repo, "subdir"), ...owner }), /repository root/);
+      const binding = await allocateWorkspace({ cwd: repo, ...owner });
+      assert.equal(binding.head, head);
+      assert.notEqual(binding.path, repo);
+      assert.equal(readFileSync(join(binding.path, "file.txt"), "utf8"), "original\n");
+      assert.equal(git(binding.path, "branch", "--show-current"), binding.branch);
+      assert.deepEqual(JSON.parse(readFileSync(binding.recordPath, "utf8")), binding);
+      const childBinding = bindWorkspaceSession(binding, join(root, "child.jsonl"));
+      assert.deepEqual(JSON.parse(readFileSync(binding.recordPath + ".binding", "utf8")), childBinding);
+      assert.throws(() => bindWorkspaceSession(binding, "other"), /EEXIST/);
+      validateWorkspaceSession(childBinding);
+      writeFileSync(binding.recordPath + ".binding", "{broken");
+      assert.throws(() => validateWorkspaceSession(childBinding));
+      unlinkSync(binding.recordPath + ".binding");
+      assert.throws(() => validateWorkspaceSession(childBinding));
+      writeFileSync(join(binding.path, "file.txt"), "changed\n");
+      assert.equal(readFileSync(join(repo, "file.txt"), "utf8"), "original\n");
+      assert.equal(git(repo, "status", "--porcelain"), "");
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+});
+
 describe("structured final response evidence", () => {
   it("uses only the newest complete assistant within the exact snapshot boundary", async () => {
     const { extractStructuredFinalResponse, extractAssistantEvidence } = await import("../pi-extension/subagents/runtime.ts");
@@ -4026,6 +4123,8 @@ describe("resumeSubagent actual tool path", () => {
         extension(pi); const ctx={cwd:dir,sessionManager:{getSessionDir:()=>sd,getSessionId:()=> 'parent',getSessionFile:()=>parent},ui:{setWidget(){}}};
         const ready=new Promise((resolve,reject)=>{const w=watch(dir,()=>{if(existsSync(join(dir,'ready'))){w.close();clearTimeout(t);resolve()}});const t=setTimeout(()=>{w.close();reject(Error('poll deadline'))},3000)});
         const spawn=tools.find(t=>t.name==='subagent'); const started=await spawn.execute('id',{agent:'worker',name:'worker',task:'task',cwd:dir},undefined,undefined,ctx); await ready;
+        // Wait for the launch's debounced layout before taking the ownership baseline.
+        await new Promise((resolve,reject)=>{const finish=(error)=>{w.close();clearTimeout(t);error?reject(error):resolve()};const check=()=>{try{if(readFileSync(join(dir,'ops'),'utf8').split('\\n').includes('select-layout'))finish()}catch(error){finish(error)}};const w=watch(dir,check);const t=setTimeout(()=>finish(Error('launch layout deadline')),3000);check()});
         const original=__test__.runningSubagents.get(started.details.id), freshFile=join(dir,'replacement.jsonl');
         writeFileSync(freshFile,Array.from({length:6},()=>'{"type":"compaction"}').join('\\n')+'\\n');
         const replacement={...original,name:'replacement',surface:'%replacement',sessionFile:freshFile,interactive:false,abortController:new AbortController()}; __test__.runningSubagents.set(original.id,replacement);
@@ -4427,6 +4526,125 @@ describe("launchSubagent characterization", () => {
     const ctx = { cwd: dir, sessionManager: { getSessionFile: () => parent, getSessionId: () => "parent", getSessionDir: () => dir } };
     return { dir, agentDir, sessions, artifacts, root, parent, events, deps, params, ctx, command: () => command, surface: () => dispatchedSurface, registered: () => registered, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
   }
+
+  it("launches a managed workspace only after session binding and restricted loadout are durable", async () => {
+    const { validateWorkspaceSession } = await import("../pi-extension/subagents/workspaces.ts");
+    const f = fixture({ tools: "read", autoExit: true, sessionMode: "lineage-only" }, "tmux");
+    const repo = join(f.dir, "repo"); mkdirSync(repo);
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, timeout: 15000, stdio: "pipe" });
+    try {
+      git("init", "-q"); git("config", "user.name", "Fixture"); git("config", "user.email", "fixture@example.invalid");
+      writeFileSync(join(repo, "file"), "original"); git("add", "file"); git("-c", "core.hooksPath=/dev/null", "commit", "-qm", "fixture");
+      f.deps.configuration.resolveSubagentPaths = () => ({ effectiveCwd: repo, localAgentDir: f.agentDir, effectiveAgentDir: f.agentDir });
+      let workspace: any, session = "";
+      f.deps.registerWorkspace = (s, w) => { session = s; workspace = w; };
+      f.deps.backend.createSurface = () => {
+        assert.ok(workspace); validateWorkspaceSession({ version: 1, workspace, childSession: session });
+        const loadout = readSubagentLoadout(session, true)!;
+        assert.equal(loadout.cwd, workspace.path); assert.equal(loadout.toolAllowlist, "read,ask_question");
+        assert.equal(JSON.parse(readFileSync(session, "utf8").split("\n")[0]).cwd, workspace.path);
+        assert.deepEqual(loadout.workspace, workspace);
+        return "surface";
+      };
+      const child = await launchSubagent({ ...f.params, workspace: { mode: "new" } }, f.ctx, undefined, f.deps);
+      assert.equal(child.workspace?.path, workspace.path);
+      assert.match(f.command(), /--tools/);
+      assert.ok(f.command().startsWith(`cd ${shellEscape(workspace.path)} && `));
+      const runtime = createLiveSubagentRuntime({ send() {}, backendLabel: () => "tmux" });
+      runtime.register(child);
+      assert.deepEqual((runtime.inspect("parent") as any).records[0].workspace, { path: workspace.path, branch: workspace.branch, integrated: false });
+      const { publishAttemptResult } = await import("../pi-extension/subagents/results.ts");
+      let completion: any;
+      const publication = publishAttemptResult(child, { name: child.name, task: child.task, exitCode: 0, output: "done", outputKind: "assistant" }, { resumed: false }, event => { completion = event; });
+      const { readAttemptResult } = await import("../pi-extension/subagents/results.ts");
+      const durable = readAttemptResult(publication.resultRef, child);
+      assert.equal(durable.version, 3);
+      assert.deepEqual(durable.workspace, { version: 1, identity: workspace, integrated: false });
+      assert.throws(() => readAttemptResult(publication.resultRef, { ...child, workspace: { ...workspace, branch: "wrong" } }), /identity|workspace/i);
+      assert.deepEqual(completion.details.workspace, { path: workspace.path, branch: workspace.branch, integrated: false });
+      assert.ok(completion.content.includes(workspace.path)); assert.match(completion.content, /not integrated/);
+      const loadout = readSubagentLoadout(session, true)!;
+      await assert.rejects(resume({ name: child.name, message: "continue", sessionFile: session, loadout, id: "later", startTime: 1 }, f.ctx, f.deps), /resume is not supported/);
+      const { registerName } = await import("../pi-extension/subagents/session.ts");
+      registerName(join(f.dir, "artifacts", "parent"), child.name, { sessionFile: session, sessionId: null });
+      const sidecar = session + ".loadout.json", original = readFileSync(sidecar, "utf8"), stripped = JSON.parse(original); delete stripped.workspace;
+      writeFileSync(sidecar, JSON.stringify(stripped));
+      const mock = createMockExtensionApi(); subagentsModule.default(mock.api);
+      const message = mock.registeredTools.find(tool => tool.name === "subagent_message");
+      await assert.rejects(message.execute("resume-managed", { name: child.name, message: "continue" }, undefined, undefined, f.ctx), /managed workspace resume/i);
+      await assert.rejects(resume({ name: child.name, message: "continue", sessionFile: session, loadout: stripped, id: "later", startTime: 1 }, f.ctx, f.deps), /managed workspace resume/i);
+      const locator = session + ".workspace.json", locatorBytes = readFileSync(locator, "utf8");
+      writeFileSync(locator, "{broken");
+      await assert.rejects(message.execute("resume-corrupt", { name: child.name, message: "continue" }, undefined, undefined, f.ctx), /managed workspace resume refused/i);
+      writeFileSync(locator, locatorBytes);
+      writeFileSync(sidecar, original);
+      assert.equal(readFileSync(join(repo, "file"), "utf8"), "original");
+    } finally { f.cleanup(); }
+  });
+
+  it("retains structured verification together with durable workspace identity", async () => {
+    const { captureStructuredResultSnapshot, createStructuredResultProof, publishAttemptResult, readAttemptResult } = await import("../pi-extension/subagents/results.ts");
+    const f = fixture({ tools: "read" }, "tmux"), repo = join(f.dir, "repo"); mkdirSync(repo);
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, timeout: 15000, stdio: "pipe" });
+    try {
+      git("init", "-q"); git("config", "user.name", "Fixture"); git("config", "user.email", "fixture@example.invalid");
+      writeFileSync(join(repo, "file"), "original"); git("add", "file"); git("-c", "core.hooksPath=/dev/null", "commit", "-qm", "fixture");
+      f.deps.configuration.resolveSubagentPaths = () => ({ effectiveCwd: repo, localAgentDir: f.agentDir, effectiveAgentDir: f.agentDir });
+      f.deps.registerWorkspace = () => {};
+      const child = await launchSubagent({ ...f.params, workspace: { mode: "new" }, outputSchema: "true" }, f.ctx, undefined, f.deps);
+      writeFileSync(child.sessionFile, JSON.stringify({ type: "session", id: "child", cwd: child.workspace!.path }) + "\n" + JSON.stringify({ type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "{}" }] } }) + "\n");
+      const snapshot = captureStructuredResultSnapshot(child, 0);
+      const proof = await createStructuredResultProof(snapshot, { validate: async () => ({ status: "valid" }) } as any);
+      const result = publishAttemptResult(child, { name: child.name, task: child.task, exitCode: 0, output: "{}", outputKind: "assistant" }, { resumed: false, structured: proof }, () => {});
+      const durable = readAttemptResult(result.resultRef, child);
+      assert.equal(durable.version, 3); assert.notEqual(durable.verification, "unavailable");
+      assert.deepEqual(durable.workspace, { version: 1, identity: child.workspace, integrated: false });
+      const raw = JSON.parse(readFileSync(result.resultRef, "utf8")); raw.workspace.identity.branch = "tampered"; writeFileSync(result.resultRef, JSON.stringify(raw));
+      assert.throws(() => readAttemptResult(result.resultRef, child), /identity|workspace/i);
+    } finally { f.cleanup(); }
+  });
+
+  it("rejects unrestricted managed profiles without creating a surface", async () => {
+    for (const defs of [{}, { tools: "read,subagent" }, { tools: "read", subagentAgents: ["worker"] }]) {
+      const f = fixture(defs, "tmux");
+      try {
+        f.deps.registerWorkspace = () => {};
+        await assert.rejects(launchSubagent({ ...f.params, workspace: { mode: "new" } }, f.ctx, undefined, f.deps), /unrestricted|nested/i);
+        assert.equal(f.events.includes("create"), false);
+      } finally { f.cleanup(); }
+    }
+  });
+
+  it("does not create a managed surface if sandbox preparation fails, including structured output", async () => {
+    for (const outputSchema of [undefined, "true"]) {
+      const f = fixture({ tools: "custom" }, "tmux"), repo = join(f.dir, "repo"); mkdirSync(repo);
+      const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, timeout: 15000, stdio: "pipe" });
+      try {
+        git("init", "-q"); git("config", "user.name", "Fixture"); git("config", "user.email", "fixture@example.invalid");
+        writeFileSync(join(repo, "file"), "original"); git("add", "file"); git("-c", "core.hooksPath=/dev/null", "commit", "-qm", "fixture");
+        f.deps.configuration.resolveSubagentPaths = () => ({ effectiveCwd: repo, localAgentDir: f.agentDir, effectiveAgentDir: f.agentDir });
+        f.deps.registerWorkspace = () => {};
+        f.deps.configuration.getToolExtensionPath = () => { throw new Error("injected sandbox failure"); };
+        await assert.rejects(launchSubagent({ ...f.params, workspace: { mode: "new" }, outputSchema }, f.ctx, undefined, f.deps), (error: any) => /retained/.test(error.message) && /injected sandbox failure/.test(error.cause?.message));
+        assert.equal(f.events.includes("create"), false); assert.equal(f.events.includes("send"), false);
+      } finally { f.cleanup(); }
+    }
+  });
+
+  it("retains a managed allocation and creates no surface when required registration fails", async () => {
+    const f = fixture({ tools: "read" }, "tmux"), repo = join(f.dir, "repo"); mkdirSync(repo);
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, timeout: 15000, stdio: "pipe" });
+    try {
+      git("init", "-q"); git("config", "user.name", "Fixture"); git("config", "user.email", "fixture@example.invalid");
+      writeFileSync(join(repo, "file"), "original"); git("add", "file"); git("-c", "core.hooksPath=/dev/null", "commit", "-qm", "fixture");
+      f.deps.configuration.resolveSubagentPaths = () => ({ effectiveCwd: repo, localAgentDir: f.agentDir, effectiveAgentDir: f.agentDir });
+      let record = "";
+      f.deps.registerWorkspace = (_session, workspace) => { record = workspace.recordPath; throw new Error("registration failure"); };
+      await assert.rejects(launchSubagent({ ...f.params, workspace: { mode: "new" } }, f.ctx, undefined, f.deps), (error: any) => /retained/.test(error.message) && /registration failure/.test(error.cause?.message));
+      assert.ok(existsSync(record));
+      assert.equal(f.events.includes("create"), false); assert.equal(f.events.includes("send"), false);
+    } finally { f.cleanup(); }
+  });
 
   it("rejects malformed structured schemas and external runners before backend mutation", async () => {
     for (const [defs, outputSchema, expected] of [
@@ -7041,7 +7259,7 @@ describe("tool registration", () => {
     assert.match(result.content[0].text, /not a known agent/i);
   });
 
-  it("exposes a debloated schema: agent+task required, name/model/cwd/outputSchema optional, no override knobs", () => {
+  it("exposes agent+task required and optional name/model/cwd/outputSchema/workspace", () => {
     const { api, registeredTools } = createMockExtensionApi();
     (subagentsModule as any).default(api);
 
@@ -7051,8 +7269,8 @@ describe("tool registration", () => {
     const props = subagentTool.parameters.properties;
     assert.deepEqual(
       Object.keys(props).sort(),
-      ["agent", "cwd", "model", "name", "outputSchema", "task"],
-      "only agent/task/name/model/cwd/outputSchema should remain",
+      ["agent", "cwd", "model", "name", "outputSchema", "task", "workspace"],
+      "only the supported delegation parameters should remain",
     );
     assert.deepEqual(
       [...(subagentTool.parameters.required ?? [])].sort(),
@@ -7061,6 +7279,7 @@ describe("tool registration", () => {
     );
     assert.equal(props.outputSchema.type, "string", "outputSchema must be JSON text, not an object or boolean shorthand");
     assert.ok(!subagentTool.parameters.required.includes("outputSchema"), "outputSchema must remain optional");
+    assert.ok(!subagentTool.parameters.required.includes("workspace"), "workspace must remain optional");
     // `name` is now optional and purely cosmetic.
     assert.match(props.name.description, /cosmetic/i);
     // The removed override knobs must be gone.

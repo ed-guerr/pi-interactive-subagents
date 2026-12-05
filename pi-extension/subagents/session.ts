@@ -130,6 +130,7 @@ export function seedSubagentSessionFile(params: {
 export interface SubagentLoadout {
   /** Required marker for structured sessions; checked against the private contract. */
   structuredOutput?: StructuredContractMarker;
+  workspace?: import("./workspaces.ts").WorkspaceBinding;
   /** Agent profile name (for PI_SUBAGENT_AGENT); null for agentless spawns. */
   agent: string | null;
   /** The `--tools` allowlist string, or null when the spawn was unrestricted. */
@@ -237,6 +238,7 @@ export interface NameRegistryEntry {
   /** Canonical session header id (kept for display/lineage). */
   sessionId: string | null;
   structuredOutput?: StructuredContractMarker;
+  workspace?: import("./workspaces.ts").WorkspaceBinding;
 }
 
 export type NameRegistry = Record<string, NameRegistryEntry>;
@@ -303,7 +305,7 @@ export function registerName(
     const registry = readRegistryStrict(artifactDir);
     // A legacy best-effort registration must not erase the independent marker
     // of a previously registered structured session.
-    if (registry[name]?.structuredOutput !== undefined) throw new Error("Structured name already registered");
+    if (registry[name]?.structuredOutput !== undefined || registry[name]?.workspace !== undefined) throw new Error("Required name already registered");
     registry[name] = entry;
     const p = nameRegistryPath(artifactDir);
     const tmp = `${p}.tmp-${process.pid}-${Math.random().toString(16).slice(2, 8)}`;

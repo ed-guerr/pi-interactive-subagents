@@ -11,6 +11,7 @@ import { createStatusState } from "./status.ts";
 import { canonicalResultSessionPath, type RunningSubagent } from "./runtime.ts";
 import { readStructuredContract, type StructuredContractMarker } from "./structured-output-contract.ts";
 import { StructuredOutputValidator } from "./structured-output.ts";
+import { refuseWorkspaceResume } from "./workspaces.ts";
 
 /** Per-extension-instance coordination; not a cross-process ownership lease. */
 export function createResumeSessionGuard() {
@@ -59,6 +60,8 @@ export async function resumeSubagent(
   ctx: { cwd?: string; sessionManager: { getSessionId(): string; getSessionDir(): string; getSessionFile?(): string | null } },
   deps: ResumeLaunchDependencies,
 ): Promise<{ running: RunningSubagent; entryCountBefore: number }> {
+  refuseWorkspaceResume(sessionPath);
+  if (originalLoadout.workspace !== undefined) throw new Error(`Managed workspace resume is not supported yet; retain and inspect ${originalLoadout.workspace?.path ?? "the workspace"}; no integration or replacement was attempted`);
   const { autoExit, interactive } = resolveResumeLaunchBehavior();
   const sameMarker = (marker: unknown) => {
     if (expectedStructuredOutput === undefined) return marker === undefined;

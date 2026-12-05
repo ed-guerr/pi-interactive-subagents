@@ -1465,7 +1465,11 @@ export default function subagentsExtension(pi: ExtensionAPI) {
             const checkpoint = b?.checkpointId ? readNativeCheckpoint({ sessionFile: p.session, attempt: b.runtimeAttempt, incarnation: b.incarnation, id: b.checkpointId, rootSession: tree.rootSession, reservationAttempt: p.attempt }) : null;
             return { reservationAttempt: p.attempt, active: snapshot.activeAttempts.includes(p.attempt), binding: b ?? null, evidence, checkpoint };
           });
-          return { content: [{ type: "text" as const, text: `Subtree stop ${params.requestId}: fence retained; receipt, shutdown and numeric exit are independent. No workspace or unmanaged process settlement is established.` }], details: { requestId: params.requestId, fence: "persisted", participants } };
+          const details = { requestId: params.requestId, fence: "persisted", participants };
+          // Models receive content, not details. Expose state without copying
+          // potentially sensitive checkpoint report bodies into the status text.
+          const visible = participants.map(({ checkpoint, ...participant }) => ({ ...participant, checkpoint: checkpoint ? { request: checkpoint.request, receipt: checkpoint.receipt, reportAvailable: checkpoint.report !== null, reportConflict: checkpoint.reportConflict } : null }));
+          return { content: [{ type: "text" as const, text: `Subtree stop ${params.requestId}: fence retained; receipt, shutdown and numeric exit are independent. No workspace or unmanaged process settlement is established. Active flags describe managed attempts, not OS liveness.\n${JSON.stringify({ ...details, participants: visible }, null, 2)}` }], details };
         }
         const matches = Array.from(runningSubagents.values()).filter(r => r.name === params.name!.trim() && r.parentSessionId === parentSessionId);
         if (matches.length !== 1 || !(matches[0].cli === undefined || matches[0].cli === "pi") || !matches[0].delegationReservation) throw new Error("Subtree stop requires exactly one currently owned managed native Pi child; no fallback.");

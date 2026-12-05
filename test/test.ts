@@ -9575,6 +9575,65 @@ describe("native messaging production protocol", () => {
 
 
 describe("native messaging registered routing", () => {
+  it("accepts checkpoint text alongside reasoning without accepting ambiguous reports", async () => {
+    const { startNativeReceiver, preflightNativeCheckpoint, sendNativeCheckpoint, readNativeCheckpoint } = await import("../pi-extension/subagents/native-messaging.ts");
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "pi-checkpoint-reasoning-"))), sessionFile = join(dir, "child"), rootSession = join(dir, "root");
+    writeFileSync(rootSession, ""); let sent = "", verified = false;
+    const abort = new AbortController(), receiver = startNativeReceiver({ sessionFile, attempt: "runtime", send(text) { sent = text; }, onError(error) { throw error; }, intervalMs: 10000 });
+    let pending: Promise<unknown> | undefined;
+    try {
+      const incarnation = preflightNativeCheckpoint(sessionFile, "runtime").incarnation;
+      const binding = { sessionFile, rootSession, attempt: "runtime", reservationAttempt: "reservation", incarnation, id: "6eed3a64-611c-4c65-a5fd-16bb09f9b11e" };
+      pending = sendNativeCheckpoint(binding, abort.signal, 1000).then(() => null, error => error);
+      await receiver.scan(); await receiver.observe({ role: "user", content: [{ type: "text", text: sent }] }); assert.equal(await pending, null);
+      const prefix = `[checkpoint-report ${binding.id} ${incarnation}]\n`, text = { type: "text", text: prefix + "visible report" };
+      const thinking = { type: "thinking", thinking: prefix + "private reasoning" };
+      const message = (content: any[], stopReason = "stop", role = "assistant") => ({ role, stopReason, content });
+      for (const invalid of [message([thinking]), message([text, { type: "text", text: "ambiguous" }]), message([thinking, text, { type: "image", data: "unused" }]), message([null, text]), message([text, { type: "toolCall", name: "unexpected" }]), message([thinking, { type: "text", text: `[checkpoint-report ${binding.id} wrong]\nstale` }]), ...["aborted", "error", "length", "toolUse"].map(reason => message([thinking, text], reason)), message([thinking, text], "stop", "user")]) {
+        await receiver.observe(invalid); assert.equal(readNativeCheckpoint(binding).report, null, "invalid report must remain unavailable");
+      }
+      await receiver.observe(message([thinking, text]));
+      assert.equal(readNativeCheckpoint(binding).report, "visible report", "reasoning must not hide a valid single-text checkpoint");
+      await receiver.observe(message([text])); await receiver.observe(message([text, thinking, thinking]));
+      assert.equal(readNativeCheckpoint(binding).report, "visible report"); assert.equal(readNativeCheckpoint(binding).reportConflict, "unknown");
+      assert.doesNotMatch(readFileSync(join(`${sessionFile}.native-messaging`, incarnation, "0", "report.json"), "utf8"), /private reasoning/);
+      await receiver.observe(message([thinking, { type: "text", text: prefix + "conflicting report" }]));
+      assert.equal(readNativeCheckpoint(binding).report, "visible report"); assert.equal(readNativeCheckpoint(binding).reportConflict, "confirmed");
+      verified = true;
+    } finally { abort.abort(); receiver.stop(); await pending; if (verified) rmSync(dir, { recursive: true, force: true }); }
+  });
+  it("exposes subtree participant progress in model-visible status without report bodies", async () => {
+    const { openDelegationTree, reserveDelegation, bindDelegation, fenceSubtreeStop, recordSubtreeCheckpointIntent, advanceSubtreeController } = await import("../pi-extension/subagents/delegation-limits.ts");
+    const { startNativeReceiver, preflightNativeCheckpoint, sendNativeCheckpoint } = await import("../pi-extension/subagents/native-messaging.ts");
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "pi-subtree-visible-status-"))), rootSession = join(dir, "root"), sessionFile = join(dir, "child");
+    mkdirSync(join(dir, ".pi")); writeFileSync(join(dir, ".pi/subagent-limits.json"), JSON.stringify({ version: 1, maxActive: 1, maxDepth: 1, maxTotalLaunches: 1 })); writeFileSync(rootSession, ""); writeFileSync(sessionFile, "");
+    const tree = (await openDelegationTree({ cwd: dir, sessionFile: rootSession }))!, reservation = await reserveDelegation(tree, { childSession: sessionFile, attempt: "reservation", depth: 1 });
+    const grant = await bindDelegation(reservation, { toolAllowlist: "ask_question" }), childTree = (await openDelegationTree({ cwd: dir, sessionFile, inherited: grant }))!;
+    let sent = "", verified = false; const abort = new AbortController();
+    const receiver = startNativeReceiver({ sessionFile, attempt: "runtime", send(text) { sent = text; }, async subtreeStop() {}, onError(error) { throw error; }, intervalMs: 10000 });
+    let pending: Promise<unknown> | undefined;
+    try {
+      const requestId = "39d260f8-701f-40f5-ae73-9f855e706295", id = "6eed3a64-611c-4c65-a5fd-16bb09f9b11e", incarnation = preflightNativeCheckpoint(sessionFile, "runtime").incarnation;
+      const identity = { reservationAttempt: "reservation", runtimeAttempt: "runtime", incarnation }, binding = { sessionFile, rootSession, attempt: "runtime", reservationAttempt: "reservation", incarnation, id };
+      await fenceSubtreeStop(tree, { requestId, ownerSession: rootSession, ownerAttempt: null, targetSession: sessionFile, ...identity }, () => true);
+      for (const [before, after] of [["unavailable", "accepted"], ["accepted", "dispatching"], ["dispatching", "draining"], ["draining", "checkpointing"], ["checkpointing", "awaiting-report"]] as const) await advanceSubtreeController(childTree, requestId, identity, [before], after, () => true);
+      await recordSubtreeCheckpointIntent(childTree, requestId, identity, id, () => true);
+      pending = sendNativeCheckpoint(binding, abort.signal, 1000).then(() => null, error => error);
+      await receiver.scan(); await receiver.observe({ role: "user", content: [{ type: "text", text: sent }] }); assert.equal(await pending, null);
+      const parent = createMockExtensionApi(); subagentsModule.default(parent.api);
+      const stop = parent.registeredTools.find(t => t.name === "subagent_stop"), ctx = { sessionManager: { getSessionId: () => "root", getSessionFile: () => rootSession } };
+      const status = () => stop.execute("id", { action: "subtree-stop-status", requestId }, undefined, undefined, ctx);
+      const first = await status(); assert.match(first.content[0].text, /"participants"/, "participant state must be in model-visible content, not only details");
+      const visible = (result: any) => JSON.parse(result.content[0].text.slice(result.content[0].text.indexOf("\n") + 1));
+      const firstVisible = visible(first); assert.equal(firstVisible.requestId, requestId); assert.equal(firstVisible.fence, "persisted"); assert.equal(firstVisible.participants.length, 1);
+      const participant = firstVisible.participants[0]; assert.equal(participant.reservationAttempt, "reservation"); assert.equal(participant.active, true); assert.deepEqual(participant.binding, first.details.participants[0].binding);
+      assert.equal(participant.binding.controller, "awaiting-report"); assert.equal(participant.binding.checkpointId, id); assert.equal(participant.binding.shutdown, "none"); assert.equal(participant.binding.numericExit, null);
+      assert.equal(participant.evidence.receipt, "unavailable"); assert.equal(participant.checkpoint.receipt, "runtime-observed"); assert.equal(participant.checkpoint.reportAvailable, false); assert.equal(participant.checkpoint.reportConflict, "unknown");
+      await receiver.observe({ role: "assistant", stopReason: "stop", content: [{ type: "text", text: `[checkpoint-report ${id} ${incarnation}]\nprivate checkpoint body` }] });
+      const after = await status(); assert.equal(visible(after).participants[0].checkpoint.reportAvailable, true); assert.equal(after.details.participants[0].checkpoint.report, "private checkpoint body"); assert.doesNotMatch(after.content[0].text, /private checkpoint body/);
+      verified = true;
+    } finally { abort.abort(); receiver.stop(); await pending; if (verified) rmSync(dir, { recursive: true, force: true }); }
+  });
   it("does not assert conflict absence after report-conflict persistence fails and receiver restarts", async () => {
     const { openDelegationTree, reserveDelegation, bindDelegation, fenceDelegationTree, fenceSubtreeStop, recordSubtreeCheckpointIntent } = await import("../pi-extension/subagents/delegation-limits.ts");
     const { startNativeReceiver, preflightNativeCheckpoint, sendNativeCheckpoint, readNativeCheckpoint } = await import("../pi-extension/subagents/native-messaging.ts");

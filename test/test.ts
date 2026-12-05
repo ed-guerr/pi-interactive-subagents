@@ -3151,14 +3151,14 @@ describe("private routing", () => {
       assert.equal(env.PATH, bin);
       for (const extra of [":", ":.", ":/tmp"]) await assert.rejects(runOwnedDriver({ nodePath: realpathSync(process.execPath), runnerPath: join(root, "unused"), modulePath: join(root, "unused-module"), reportPath: join(root, "unused-report"), controllerPath: join(root, "unused-control"), timeoutMs: 1000, graceMs: 100, environment: { ...env, PATH: env.PATH + extra } }), /environment|privateBin/i);
       const module = join(root, "scenario.mjs"), output = join(root, "env.json");
-      writeFileSync(module, `import {writeFileSync} from 'node:fs'; export function run(){writeFileSync(${JSON.stringify(output)}, JSON.stringify(process.env))}`);
+      writeFileSync(module, `import {writeFileSync} from 'node:fs'; export function run(){writeFileSync(${JSON.stringify(output)}, JSON.stringify(Object.fromEntries(Object.keys(process.env).filter(key => key !== '__CF_USER_TEXT_ENCODING').map(key => [key, process.env[key]]))))}`);
       process.env.ROUTING_TEST_SECRET = "not-inherited";
       const options = { nodePath: realpathSync(process.execPath), runnerPath: fileURLToPath(new URL("./integration/driver.mjs", import.meta.url)), modulePath: module, reportPath: join(root, "report"), controllerPath: join(root, "controller"), timeoutMs: 5000, graceMs: 200, environment: env };
       const result = await runOwnedDriver(options);
       assert.equal(result.reportStatus, "completed");
       const observed = JSON.parse(readFileSync(output, "utf8"));
-      // macOS may inject its own locale marker during process startup.
-      delete observed.__CF_USER_TEXT_ENCODING;
+      // Exclude the injected marker before value lookup/persistence, not after reading it back.
+      assert.equal(Object.hasOwn(observed, "__CF_USER_TEXT_ENCODING"), false);
       assert.deepEqual(observed, env);
       await assert.rejects(runOwnedDriver({ ...options, environment: { ...env, ROUTING_TEST_SECRET: "x" } }), /environment/i);
       const metadataPath = join(bin, ".routing.json"), metadata = readFileSync(metadataPath, "utf8");
@@ -4179,7 +4179,7 @@ describe("resumeSubagent actual tool path", () => {
       execFileSync(process.execPath, ["--input-type=module", "-e", script], {
         timeout: 5000,
         encoding: "utf8",
-        env: { ...process.env, PATH: `${bin}:/usr/bin:/bin`, FIXTURE_DIR: dir, HOME: dir, PI_CODING_AGENT_DIR: join(dir, "config"), PI_SUBAGENT_MUX: "tmux", PI_SUBAGENT_SHELL_READY_DELAY_MS: "0", TMUX: "fixture", TMUX_PANE: "%parent", REX_BLOCK: "" },
+        env: { ...Object.fromEntries(Object.keys(process.env).filter(key => key !== "__CF_USER_TEXT_ENCODING").map(key => [key, process.env[key]])), PATH: `${bin}:/usr/bin:/bin`, FIXTURE_DIR: dir, HOME: dir, PI_CODING_AGENT_DIR: join(dir, "config"), PI_SUBAGENT_MUX: "tmux", PI_SUBAGENT_SHELL_READY_DELAY_MS: "0", TMUX: "fixture", TMUX_PANE: "%parent", REX_BLOCK: "" },
       });
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });

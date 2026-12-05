@@ -10,4 +10,18 @@ Claims are repository-scoped and coordinate participating managed processes only
 
 Launch status, completion and durable results identify the workspace name, access, path and branch. Completion is not verification or integration. Inspect the worktree and branch before deciding explicitly how to integrate. No merge, stash, setup hook, dependency installation, secret or ignored configuration copying, or automatic workspace cleanup occurs. New managed attempt results use envelope version 4 with a versioned workspace identity and `integrated: false`; B1 version 3 remains readable, and versions 1 and 2 remain the ordinary and structured-only formats.
 
+## Explicit host checks
+
+A parent in a trusted Pi project session rooted at the original repository can call `subagent_check({ "workspace": "feature", "check": "unit" })`. Optional `cwd` may select only that same canonical session root; open and trust a parent at another root before checking its workspaces. Pi versions without the project-trust API are refused. Children cannot run this tool.
+
+The original source root (not the retained worktree) supplies `.pi/subagent-checks.json`:
+
+```json
+{"version":1,"checks":{"unit":{"command":["node","--test","test/test.ts"],"cwd":".","timeoutMs":60000}}}
+```
+
+Names are simple identifiers. Commands are direct argv, not shell strings; cwd is a relative directory inside the worktree, without traversal or symlinks; timeout is 1–300000 ms. The configuration is trusted executable host code, not a sandbox. Only PATH, LANG, LC_ALL, TERM and TMPDIR are inherited when present; HOME, secrets and other environment variables are not passed. No setup or dependencies are copied. Check records and capped output logs are private local artifacts but can contain sensitive command output; inspect and handle them accordingly.
+
+A check holds an exclusive managed write claim and conflicts with managed writers, reviews and checks. It records a historical outcome independently of agent completion and integration; it does not establish current freshness. Interrupted or uncertain ownership is retained for inspection, never automatically retried or cleared. Process-group cleanup is bounded and cannot guarantee settlement of descendants that escape the group. There is no automatic fixer, merge or workspace cleanup.
+
 Repositories with local configuration includes, checkout filters, fsmonitor, sparse checkout, or assume-unchanged/skip-worktree index flags are refused during new allocation. Git fsmonitor and hooks are disabled during allocation; no such configuration is modified.

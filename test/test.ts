@@ -4578,6 +4578,106 @@ describe("launchSubagent characterization", () => {
     } finally { f.cleanup(); }
   });
 
+  it("B3 trusted host checks execute against retained dirty work independently of agent completion", async () => {
+    const { releaseWorkspaceClaim, acquireNamedWorkspace } = await import("../pi-extension/subagents/workspace-lifecycle.ts");
+    const { runHostCheck, readHostCheckRecord } = await import("../pi-extension/subagents/host-checks.ts");
+    const f = fixture({ tools: "read", autoExit: true, sessionMode: "lineage-only" }, "rex"), repo = join(f.dir, "repo"); mkdirSync(repo);
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, timeout: 15000, stdio: "pipe" });
+    let claimDir: string | undefined;
+    try {
+      git("init", "-q"); git("config", "user.name", "Fixture"); git("config", "user.email", "fixture@example.invalid");
+      writeFileSync(join(repo, "file"), "source"); git("add", "file"); git("-c", "core.hooksPath=/dev/null", "commit", "-qm", "fixture");
+      f.deps.configuration.resolveSubagentPaths = () => ({ effectiveCwd: repo, localAgentDir: f.agentDir, effectiveAgentDir: f.agentDir }); f.deps.registerWorkspace = () => {};
+      const first = await launchSubagent({ ...f.params, workspace: { mode: "new", name: "feature" } }, f.ctx, undefined, f.deps);
+      claimDir = first.workspaceClaim!.directory;
+      writeFileSync(join(first.workspace!.path, "file"), "dirty"); releaseWorkspaceClaim(first.workspaceClaim!);
+      const publicationWorkspace = await launchSubagent({ ...f.params, workspace: { mode: "new", name: "publication" } }, f.ctx, undefined, f.deps); releaseWorkspaceClaim(publicationWorkspace.workspaceClaim!);
+      const logWorkspace = await launchSubagent({ ...f.params, workspace: { mode: "new", name: "logfailure" } }, f.ctx, undefined, f.deps); releaseWorkspaceClaim(logWorkspace.workspaceClaim!);
+      const startupWorkspace = await launchSubagent({ ...f.params, workspace: { mode: "new", name: "startup" } }, f.ctx, undefined, f.deps); releaseWorkspaceClaim(startupWorkspace.workspaceClaim!);
+      const readinessWorkspace = await launchSubagent({ ...f.params, workspace: { mode: "new", name: "readiness" } }, f.ctx, undefined, f.deps); releaseWorkspaceClaim(readinessWorkspace.workspaceClaim!);
+      mkdirSync(join(repo, ".pi"));
+      const config = (command: string[], cwd = ".", timeoutMs = 3000) => writeFileSync(join(repo, ".pi", "subagent-checks.json"), JSON.stringify({ version: 1, checks: { unit: { command, cwd, timeoutMs } } }));
+      const ctx = { cwd: repo, isProjectTrusted: () => true }, run = (extra: any = {}) => runHostCheck({ ctx, workspace: "feature", check: "unit", ...extra });
+      const marker = join(f.dir, "trust-executed"); config([process.execPath, "-e", `require('fs').writeFileSync(${JSON.stringify(marker)},'bad')`]);
+      const beforeRefusal = readFileSync(join(claimDir, "state.json"), "utf8"), entriesBefore = readdirSync(claimDir).sort();
+      await assert.rejects(run({ ctx: { cwd: repo } }), /trusted project session/);
+      await assert.rejects(run({ ctx: { cwd: repo, isProjectTrusted: () => false } }), /trusted project session/);
+      await assert.rejects(run({ cwd: f.dir }), /match the current session root/);
+      assert.equal(readFileSync(join(claimDir, "state.json"), "utf8"), beforeRefusal); assert.deepEqual(readdirSync(claimDir).sort(), entriesBefore); assert.equal(existsSync(marker), false);
+      config([process.execPath, "-e", "if(require('fs').readFileSync('file','utf8')!=='dirty')process.exit(5);console.log('ok')"]);
+      const settled = (result: any, outcome: string) => { assert.equal(result.outcome, outcome); assert.equal(readHostCheckRecord(result.recordPath).outcome, outcome); assert.ok(result.pid > 0); assert.equal(JSON.parse(readFileSync(join(claimDir!, "state.json"), "utf8")).claims.length, 0); assert.ok(existsSync(result.logPath)); };
+      const passed = await run(); settled(passed, "passed"); assert.match(readFileSync(passed.logPath, "utf8"), /ok/);
+      const originalRecord = readFileSync(passed.recordPath, "utf8"); writeFileSync(passed.recordPath, "{partial"); assert.throws(() => readHostCheckRecord(passed.recordPath));
+      for (const alteration of [{ logPath: join(f.dir, "unrelated.log") }, { attempt: "f".repeat(32) }, { workspace: "other" }, { branch: `pi-workspace/${"f".repeat(32)}` }, { exitCode: null }, { commandPid: null }, { spawnError: "ENOENT" }, { startupError: "startup failed", evidence: "incomplete" }, { logError: "log failed", evidence: "incomplete" }, { outcome: "failed", execution: "exited", pid: null, commandPid: null, exitCode: null, signal: null, cleanup: "not-needed" }, { outcome: "timed-out", execution: "not-started", pid: null, commandPid: null, exitCode: null, signal: null, cleanup: "not-needed" }, { outcome: "failed", execution: "spawn-failed", pid: 100, commandPid: 101, exitCode: null, signal: null, spawnError: "ENOENT" }, { outcome: "cancelled", execution: "exited", pid: null, commandPid: null, exitCode: null, signal: null, cleanup: "not-needed" }]) { const forged = { ...JSON.parse(originalRecord), ...alteration }; writeFileSync(passed.recordPath, JSON.stringify(forged)); assert.throws(() => readHostCheckRecord(passed.recordPath)); }
+      writeFileSync(passed.recordPath, originalRecord);
+      config([process.execPath, "-e", "process.stdout.write('x'.repeat(1200000))"]); const large = await run(); assert.equal(large.outcome, "passed"); assert.equal(large.truncated, true); assert.equal(statSync(large.logPath).size, 1048576);
+      assert.equal(readFileSync(join(repo, "file"), "utf8"), "source");
+      config([process.execPath, "-e", "process.exit(7)"]); const failed = await run(); settled(failed, "failed"); assert.equal(failed.exitCode, 7);
+      const failedRecord = readFileSync(failed.recordPath, "utf8"); for (const alteration of [{ spawnError: "EIO" }, { startupError: "startup failed", evidence: "incomplete" }, { logError: "log failed", evidence: "incomplete" }]) { writeFileSync(failed.recordPath, JSON.stringify({ ...JSON.parse(failedRecord), ...alteration })); assert.throws(() => readHostCheckRecord(failed.recordPath)); } writeFileSync(failed.recordPath, failedRecord);
+      config(["/not-an-executable-b3"]); const missing = await run(); settled(missing, "failed"); assert.equal(missing.spawnError, "ENOENT");
+      const missingRecord = readFileSync(missing.recordPath, "utf8"); for (const alteration of [{ spawnError: undefined }, { startupError: "startup failed", evidence: "incomplete" }, { logError: "log failed", evidence: "incomplete" }]) { writeFileSync(missing.recordPath, JSON.stringify({ ...JSON.parse(missingRecord), ...alteration })); assert.throws(() => readHostCheckRecord(missing.recordPath)); } writeFileSync(missing.recordPath, missingRecord);
+      config([process.execPath, "-e", "setInterval(()=>{},1000)"], ".", 200); settled(await run(), "timed-out");
+      const controller = new AbortController(); const timer = setTimeout(() => controller.abort(), 100); try { settled(await run({ signal: controller.signal }), "cancelled"); } finally { clearTimeout(timer); }
+      config([process.execPath, "-e", "setInterval(()=>{},1000)"], ".", 500);
+      const inFlight = run();
+      const lifecycleModule = new URL("../pi-extension/subagents/workspace-lifecycle.ts", import.meta.url).href;
+      const probe = `import {acquireNamedWorkspace} from ${JSON.stringify(lifecycleModule)}; try { acquireNamedWorkspace(JSON.parse(process.argv[1])); process.exitCode=9; } catch(e) { if (!/conflicting or uncertain owners/.test(e.message)) process.exitCode=8; }`;
+      execFileSync(process.execPath, ["--input-type=module", "-e", probe, JSON.stringify({ cwd: repo, name: "feature", access: "write", attempt: "c".repeat(32), session: join(first.workspace!.source, ".external") })], { timeout: 15000, stdio: "pipe" });
+      assert.equal((await inFlight).outcome, "timed-out");
+      writeFileSync(join(repo, ".pi", "subagent-checks.json"), "{bad"); await assert.rejects(run());
+      config([process.execPath, "-e", "process.exit(0)"], "../outside"); await assert.rejects(run(), /Invalid host check definition/);
+      symlinkSync(repo, join(first.workspace!.path, "escape")); config([process.execPath, "-e", "process.exit(0)"], "escape"); await assert.rejects(run(), /escapes|symlink/);
+      config([process.execPath, "-e", `require('fs').writeFileSync(${JSON.stringify(marker)},'oversize')`, ...Array(16).fill("x".repeat(4050))]);
+      await assert.rejects(run(), /record would exceed/); assert.equal(existsSync(marker), false); assert.equal(JSON.parse(readFileSync(join(claimDir, "state.json"), "utf8")).claims.length, 0);
+      config([process.execPath, "-e", "process.exit(0)"]);
+      const hostModule = new URL("../pi-extension/subagents/host-checks.ts", import.meta.url).href;
+      const mkdirFault = `import fs from 'node:fs';import {syncBuiltinESMExports} from 'node:module';const orig=fs.mkdirSync;fs.mkdirSync=function(p,...a){if(/\\/check-[a-f0-9]{32}$/.test(String(p))){const e=new Error('fixture');e.code='EIO';throw e}return orig.call(this,p,...a)};syncBuiltinESMExports();const {runHostCheck}=await import(${JSON.stringify(hostModule)});try{await runHostCheck({ctx:{cwd:process.argv[1],isProjectTrusted:()=>true},workspace:'feature',check:'unit'});process.exitCode=9}catch(e){console.log(e.message)}`;
+      assert.match(execFileSync(process.execPath, ["--input-type=module", "-e", mkdirFault, repo], { encoding: "utf8", timeout: 15000, stdio: ["ignore", "pipe", "pipe"] }), /ownership released/);
+      assert.equal(JSON.parse(readFileSync(join(claimDir, "state.json"), "utf8")).claims.length, 0);
+      for (const kind of ["open", "publish", "spawn"]) {
+        const faultCode = `import fs from 'node:fs';import cp from 'node:child_process';import {EventEmitter} from 'node:events';import {syncBuiltinESMExports} from 'node:module';const kind=process.argv[2],open=fs.openSync,rename=fs.renameSync;if(kind==='open')fs.openSync=function(p,...a){if(String(p).endsWith('/output.log')){const e=new Error('fixture');e.code='EIO';throw e}return open.call(this,p,...a)};if(kind==='publish')fs.renameSync=function(a,b){if(String(b).endsWith('/record.json')){const e=new Error('fixture');e.code='EIO';throw e}return rename.call(this,a,b)};if(kind==='spawn')cp.spawn=function(){const c=new EventEmitter();process.nextTick(()=>{const e=new Error('fixture');e.code='ENOENT';c.emit('error',e)});return c};syncBuiltinESMExports();const {runHostCheck}=await import(${JSON.stringify(hostModule)});try{const r=await runHostCheck({ctx:{cwd:process.argv[1],isProjectTrusted:()=>true},workspace:'feature',check:'unit'});console.log(JSON.stringify(r))}catch(e){console.log(e.message)}`;
+        const output = execFileSync(process.execPath, ["--input-type=module", "-e", faultCode, repo, kind], { encoding: "utf8", timeout: 15000, stdio: ["ignore", "pipe", "pipe"] });
+        if (kind === "spawn") { const result = JSON.parse(output); assert.equal(result.outcome, "failed"); assert.equal(result.pid, null); assert.equal(readHostCheckRecord(result.recordPath).cleanup, "not-needed"); }
+        else assert.match(output, /ownership released/);
+        assert.equal(JSON.parse(readFileSync(join(claimDir, "state.json"), "utf8")).claims.length, 0);
+      }
+      const preCancel = `import fs from 'node:fs';import {syncBuiltinESMExports} from 'node:module';const c=new AbortController(),rename=fs.renameSync;fs.renameSync=function(a,b){const r=rename.call(this,a,b);if(String(b).endsWith('/record.json'))c.abort();return r};syncBuiltinESMExports();const {runHostCheck}=await import(${JSON.stringify(hostModule)});console.log(JSON.stringify(await runHostCheck({ctx:{cwd:process.argv[1],isProjectTrusted:()=>true},workspace:'feature',check:'unit',signal:c.signal})))`;
+      const preResult = JSON.parse(execFileSync(process.execPath, ["--input-type=module", "-e", preCancel, repo], { encoding: "utf8", timeout: 15000, stdio: ["ignore", "pipe", "pipe"] })); assert.equal(preResult.outcome, "cancelled"); assert.equal(preResult.pid, null); assert.equal(readHostCheckRecord(preResult.recordPath).cleanup, "not-needed"); assert.equal(JSON.parse(readFileSync(join(claimDir, "state.json"), "utf8")).claims.length, 0);
+      config([process.execPath, "-e", `require('fs').writeFileSync(${JSON.stringify(marker)},'unexpected')`]);
+      const startupFault = `import fs from 'node:fs';import {syncBuiltinESMExports} from 'node:module';const rename=fs.renameSync;let n=0;fs.renameSync=function(a,b){if(String(b).endsWith('/record.json')&&++n===2){const e=new Error('fixture');e.code='EIO';throw e}return rename.call(this,a,b)};syncBuiltinESMExports();const {runHostCheck}=await import(${JSON.stringify(hostModule)});console.log(JSON.stringify(await runHostCheck({ctx:{cwd:process.argv[1],isProjectTrusted:()=>true},workspace:'startup',check:'unit'})))`;
+      const startup = JSON.parse(execFileSync(process.execPath, ["--input-type=module", "-e", startupFault, repo], { encoding: "utf8", timeout: 15000, stdio: ["ignore", "pipe", "pipe"] }));
+      assert.equal(startup.outcome, "failed"); assert.equal(startup.execution, "not-started"); assert.equal(startup.cleanup, "settled"); assert.equal(startup.evidence, "incomplete"); assert.match(startup.startupError, /publication.*EIO/); assert.equal(readHostCheckRecord(startup.recordPath).startupError, startup.startupError); assert.equal(existsSync(marker), false); assert.equal(JSON.parse(readFileSync(join(startupWorkspace.workspaceClaim!.directory, "state.json"), "utf8")).claims.length, 0);
+      const readinessFault = `import cp from 'node:child_process';import {syncBuiltinESMExports} from 'node:module';const spawn=cp.spawn;cp.spawn=function(...a){const p=spawn.apply(this,a),on=p.on;p.on=function(event,fn){return on.call(this,event,event==='message'?(m,...rest)=>{if(m?.type!=='ready')fn(m,...rest)}:fn)};return p};syncBuiltinESMExports();const {runHostCheck}=await import(${JSON.stringify(hostModule)});console.log(JSON.stringify(await runHostCheck({ctx:{cwd:process.argv[1],isProjectTrusted:()=>true},workspace:'readiness',check:'unit'})))`;
+      const readiness = JSON.parse(execFileSync(process.execPath, ["--input-type=module", "-e", readinessFault, repo], { encoding: "utf8", timeout: 15000, stdio: ["ignore", "pipe", "pipe"] })); assert.equal(readiness.outcome, "failed"); assert.equal(readiness.execution, "not-started"); assert.equal(readiness.cleanup, "settled"); assert.equal(readiness.evidence, "incomplete"); assert.match(readiness.startupError, /readiness.*deadline/); assert.equal(readHostCheckRecord(readiness.recordPath).startupError, readiness.startupError); assert.equal(existsSync(marker), false); assert.equal(JSON.parse(readFileSync(join(readinessWorkspace.workspaceClaim!.directory, "state.json"), "utf8")).claims.length, 0);
+      config([process.execPath, "-e", "console.log('log failure')"]);
+      const logFault = `import fs from 'node:fs';import {syncBuiltinESMExports} from 'node:module';const open=fs.openSync,write=fs.writeSync;let fd;fs.openSync=function(p,...a){const v=open.call(this,p,...a);if(String(p).endsWith('/output.log'))fd=v;return v};fs.writeSync=function(f,...a){if(f===fd){const e=new Error('fixture');e.code='ENOSPC';throw e}return write.call(this,f,...a)};syncBuiltinESMExports();const {runHostCheck}=await import(${JSON.stringify(hostModule)});console.log(JSON.stringify(await runHostCheck({ctx:{cwd:process.argv[1],isProjectTrusted:()=>true},workspace:'logfailure',check:'unit'})))`;
+      const logResult = JSON.parse(execFileSync(process.execPath, ["--input-type=module", "-e", logFault, repo], { encoding: "utf8", timeout: 15000, stdio: ["ignore", "pipe", "pipe"] }));
+      assert.equal(logResult.outcome, "uncertain"); assert.equal(logResult.evidence, "incomplete"); assert.equal(logResult.cleanup, "settled"); assert.match(logResult.logError, /ENOSPC/); assert.equal(readHostCheckRecord(logResult.recordPath).evidence, "incomplete"); assert.equal(JSON.parse(readFileSync(join(logWorkspace.workspaceClaim!.directory, "state.json"), "utf8")).claims.length, 0);
+      config([process.execPath, "-e", "process.exit(0)"]);
+      const held = acquireNamedWorkspace({ cwd: repo, name: "feature", access: "review", attempt: "b".repeat(32), session: join(first.workspace!.source, ".held") });
+      try { await assert.rejects(run(), /conflicting or uncertain owners/); } finally { releaseWorkspaceClaim(held.claim); }
+      config([process.execPath, "-e", "const p=require('child_process').spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'});console.log(p.pid);setInterval(()=>{},1000)"], ".", 500);
+      const descendant = await run(); assert.ok(["timed-out", "uncertain"].includes(descendant.outcome));
+      const pid = Number(readFileSync(descendant.logPath, "utf8").trim()); assert.ok(Number.isInteger(pid) && pid > 0);
+      if (descendant.outcome === "uncertain") { assert.equal(readHostCheckRecord(descendant.recordPath).outcome, "uncertain"); await assert.rejects(run(), /conflicting or uncertain owners/); }
+      else { settled(descendant, "timed-out"); assert.throws(() => process.kill(pid, 0), (e: any) => e.code === "ESRCH"); }
+      {
+        // Isolated fault injection: fail only the final atomic record publication.
+        // The child has settled by then, but durable evidence remains incomplete and fenced.
+        config([process.execPath, "-e", "console.log('publication fixture')"]);
+        const fault = `import fs from 'node:fs'; import {syncBuiltinESMExports} from 'node:module'; const orig=fs.renameSync; let n=0; fs.renameSync=function(a,b){if(String(b).endsWith('/record.json') && ++n===3){const e=new Error('fixture final rename');e.code='EIO';throw e;}return orig.call(this,a,b)};syncBuiltinESMExports();const {runHostCheck}=await import(${JSON.stringify(hostModule)});try{await runHostCheck({ctx:{cwd:process.argv[1],isProjectTrusted:()=>true},workspace:'publication',check:'unit'});process.exitCode=9}catch(e){console.log(e.message)}`;
+        const text = execFileSync(process.execPath, ["--input-type=module", "-e", fault, repo], { encoding: "utf8", timeout: 15000, stdio: ["ignore", "pipe", "pipe"] });
+        assert.match(text, /ownership retained/); const pubDir = publicationWorkspace.workspaceClaim!.directory; const state = JSON.parse(readFileSync(join(pubDir, "state.json"), "utf8")); assert.equal(state.claims.length, 1);
+        const dir = join(pubDir, `check-${state.claims[0].attempt}`); const partial = readHostCheckRecord(join(dir, "record.json")); assert.equal(partial.outcome, "running"); assert.ok(partial.pid > 0); assert.match(readFileSync(partial.logPath, "utf8"), /publication fixture/);
+        await assert.rejects(run({ workspace: "publication" }), /conflicting or uncertain owners/);
+      }
+    } finally {
+      // Preserve unknown claims or failed ownership inspection, never delete uncertain work.
+      if (claimDir) { try { const dirs = readdirSync(join(claimDir, "..")); if (dirs.every(name => JSON.parse(readFileSync(join(claimDir!, "..", name, "state.json"), "utf8")).claims.length === 0)) f.cleanup(); else console.error(`B3 fixture retained: ${f.dir}`); } catch { console.error(`B3 fixture retained: ${f.dir}`); } }
+      else console.error(`B3 fixture retained: ${f.dir}`);
+    }
+  });
+
   it("continues a named workspace through resume, reuse and quiescent review", async () => {
     const { releaseWorkspaceClaim } = await import("../pi-extension/subagents/workspace-lifecycle.ts");
     const f = fixture({ tools: "read", autoExit: true, sessionMode: "lineage-only" }, "rex");

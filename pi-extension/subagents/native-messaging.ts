@@ -289,8 +289,12 @@ export function startNativeReceiver(options: { sessionFile: string; attempt: str
     } finally { scanning = false; }
   }
   async function observe(message: any) {
-    if (!stopped && message?.role === "assistant" && message.stopReason === "stop" && Array.isArray(message.content) && message.content.length === 1 && message.content[0]?.type === "text" && typeof message.content[0].text === "string") {
-      const text: string = message.content[0].text;
+    // Reasoning is not report text. Require one unambiguous visible text block;
+    // ignore optional thinking blocks, but reject other or multiple text blocks.
+    const blocks = !stopped && message?.role === "assistant" && message.stopReason === "stop" && Array.isArray(message.content) ? message.content : [];
+    const texts = blocks.filter((block: any) => block?.type === "text");
+    if (!stopped && texts.length === 1 && typeof texts[0].text === "string" && blocks.every((block: any) => block === texts[0] || block?.type === "thinking")) {
+      const text: string = texts[0].text;
       for (const { envelope, path } of checkpoints.values()) {
         const prefix = `[checkpoint-report ${envelope.id} ${envelope.incarnation}]\n`;
         if (!text.startsWith(prefix)) continue;

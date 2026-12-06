@@ -82,6 +82,8 @@ Bundled roles use `auto-exit: true` and `system-prompt: append`, without pinning
 | `subagents_list` | Discover role definitions |
 | `subagent_status` | Inspect the current parent's cached child records |
 | `subagent_stop` | Request abort, checkpoint/drain or cooperative subtree stop; inspect request status |
+| `subagent_check` | Run a trusted configured host check in a retained managed workspace |
+| `subagent_check_status` | Inspect a check's historical outcome and advisory freshness |
 | `ask_question` | Child-only: ask the orchestrator and wait for a reply |
 
 ### Launch
@@ -90,7 +92,7 @@ Bundled roles use `auto-exit: true` and `system-prompt: append`, without pinning
 subagent({ agent: "worker", name: "fix-login", task: "Fix login validation and run relevant tests" });
 ```
 
-`agent` and `task` are required. Optional inputs are `name`, `model`, `cwd` and `outputSchema`. Names are unique within the parent session; duplicates are auto-suffixed. A launch's `cwd` overrides the role default, for example `cwd: "agents/sre"`.
+`agent` and `task` are required. Optional inputs are `name`, `model`, `cwd`, `outputSchema` and `workspace`. Names are unique within the parent session; duplicates are auto-suffixed. A launch's `cwd` overrides the role default, for example `cwd: "agents/sre"`.
 
 ### Guide an open child
 
@@ -125,6 +127,12 @@ subagent_message({ name: "fix-login", message: "Now add the missing regression t
 ```
 
 Resume preserves the original resolved permissions, model and output contract, rather than applying later profile edits. See [messaging, questions and resume](docs/lifecycle.md#messaging-questions-and-resume) for boundaries and legacy behaviour.
+
+## Optional managed workspace workflow
+
+Ordinary delegation remains the default. To retain edits separately, delegate from a clean repository root with `workspace: { mode: "new", name: "feature" }` and a restricted, non-spawning native Pi role. After confirmed completion, resume that child or reuse the named workspace for a restricted review. A trusted parent can run a preconfigured host check and inspect its historical outcome and advisory freshness; then inspect the retained branch and diff and explicitly decide whether to integrate. Completion, a passing check and integration are separate decisions; none triggers an automatic merge.
+
+See [managed workspaces and host checks](docs/workspaces.md) for the exact calls, trust, ownership, recovery and compatibility boundaries.
 
 ## Results and optional structured output
 
@@ -176,6 +184,7 @@ Rex is selected when `$REX_BLOCK` is set, otherwise tmux when `$TMUX` is set; Re
 
 The widget and compaction watch use package-root `config.json` (copy `config.json.example`). Tool display toggles with `Ctrl+Alt+O`; completion messages expand with `Ctrl+O`.
 
+- [Managed workspaces](docs/workspaces.md): retained worktrees, trusted host checks, freshness and recovery.
 - [Results](docs/results.md): saved records, schema restrictions, validation limits and evidence meanings.
 - [Lifecycle](docs/lifecycle.md): messages, questions, resume, budgets, status, stop semantics and uncertainty.
 - [Compatibility](docs/compatibility.md): hosts, backends, configuration, tool access and troubleshooting.

@@ -14,10 +14,14 @@ Terminal backend (Rex/tmux), child runner (native Pi/external CLI) and Pi SDK ca
 | Structured output | Native Pi; accepted supported draft-07 schema and functioning validator |
 | Delegation budgets, checkpoint/drain, subtree stop | Authenticated managed native Pi tree; pre-created surfaces/external CLI unsupported |
 | Active-turn abort | Compatible native receiver exposing a live current-run signal accessor; active target turn |
+| Managed workspaces | Restricted non-spawning native Pi child; reuse/resume require Rex numeric exit evidence; [ownership and review restrictions](workspaces.md) apply |
+| Host checks and freshness | Trusted parent at the original repository root with project-trust API; explicit source-root configuration; advisory observation, not isolation |
 
 The inspected **Earendil Pi 1.7** SDK exposes the live signal accessor needed for abort. The repository's **Mario Pi 0.65** SDK snapshots that signal and is unsupported for abort requests: its receiver omits the capability and requests fail before publication. Ordinary native guidance and correlated replies remain available. Do not infer support for other versions solely from a version number or substitute terminal cancellation when native abort is refused.
 
 Bounded user-operated Pi 1.7.0/Rex smokes covered conversation/resume, subtree stop with sibling survival, and active-turn abort followed by recovery. These were user-reported observations, not independent transcript or OS-process attestation, and do not establish other backend/provider/version combinations. Genuine-error notification rendering was not visually exercised live; focused tests and review cover the routing. Fixture/unit coverage is not live-backend acceptance. See [developer integration procedures](../test/integration/README.md) for test scope and prerequisites; this reference is not permission to launch probes or cleanup.
+
+Managed-workspace release evidence includes bounded public native Pi 1.7.0/Rex create, resume, review, host-check and freshness workflows, with production record validation. It does not certify SDK 0.65 child writes or other backend/version combinations. A failed initial freshness smoke was corrected and a separate final smoke passed; neither establishes escaped-descendant settlement. Historical uncertain process and deleted-fixture evidence remains unresolved. The unit entry covers `test/test.ts`, not every test or backend.
 
 ## Terminal selection and launch
 

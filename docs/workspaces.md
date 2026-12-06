@@ -10,6 +10,20 @@ Claims are repository-scoped and coordinate participating managed processes only
 
 Launch status, completion and durable results identify the workspace name, access, path and branch. Completion is not verification or integration. Inspect the worktree and branch before deciding explicitly how to integrate. No merge, stash, setup hook, dependency installation, secret or ignored configuration copying, or automatic workspace cleanup occurs. New managed attempt results use envelope version 4 with a versioned workspace identity and `integrated: false`; B1 version 3 remains readable, and versions 1 and 2 remain the ordinary and structured-only formats.
 
+For example, with appropriately restricted `implementer` and read-only `reviewer` roles already defined:
+
+```typescript
+subagent({ agent: "implementer", name: "edit-feature", task: "Implement the change", workspace: { mode: "new", name: "feature" } });
+// After confirmed completion, either resume edit-feature via subagent_message,
+// or review the retained changes with a separate restricted role:
+subagent({ agent: "reviewer", task: "Review the retained changes", workspace: { mode: "reuse", name: "feature", access: "review" } });
+// After the review has completed and ownership is released:
+subagent_check({ workspace: "feature", check: "unit" });
+subagent_check_status({ workspace: "feature", attempt: "<raw check attempt ID from output>" });
+```
+
+Configure and trust the check first as described below. Inspect its outcome, freshness, retained path, branch and diff before deciding whether to integrate; a review or check does not integrate it.
+
 ## Explicit host checks
 
 A parent in a trusted Pi project session rooted at the original repository can call `subagent_check({ "workspace": "feature", "check": "unit" })`. Optional `cwd` may select only that same canonical session root; open and trust a parent at another root before checking its workspaces. Pi versions without the project-trust API are refused. Children cannot run this tool.
@@ -24,8 +38,14 @@ Names are simple identifiers. Commands are direct argv, not shell strings; cwd i
 
 A check holds an exclusive managed write claim and conflicts with managed writers, reviews and checks. It records a historical outcome independently of agent completion and integration. Interrupted or uncertain ownership is retained for inspection, never automatically retried or cleared. Process-group cleanup is bounded and cannot guarantee settlement of descendants that escape the group. There is no automatic fixer, merge or workspace cleanup.
 
-A trusted parent can call `subagent_check_status({ "workspace": "feature", "attempt": "<check attempt>" })` to inspect the historical outcome and an advisory point-in-time observation. `observed-match` means the before, after and inspection observations matched; it does **not** mean the check passed. `changed-during-check`, `stale` and `unavailable` are distinct. Legacy version 1 records remain readable with freshness unavailable. Inspection does not execute checks, integrate changes or resolve uncertain ownership.
+Take the raw 32-character lowercase hexadecimal check attempt ID from the model-facing `subagent_check` output (not a child attempt, `check-` prefix or artifact path). A trusted parent can call `subagent_check_status({ "workspace": "feature", "attempt": "<raw check attempt ID>" })` to inspect the historical outcome and an advisory point-in-time observation. `observed-match` means the before, after and inspection observations matched; it does **not** mean the check passed. `changed-during-check`, `stale` and `unavailable` are distinct. Legacy version 1 records remain readable with freshness unavailable. Inspection does not execute checks, integrate changes or resolve uncertain ownership.
 
 Version 2 observations use the versioned `cooperative-node-content` policy: content, paths and modes of tracked, untracked and ignored files, Git HEAD and index, and the trusted configuration hash. Only the worktree root's Git administrative marker is excluded from the file tree; the marker and relevant HEAD/index are separately observed. Symlinks, special files, hard-linked files, unsupported Git layouts (including packed or symbolic managed branch refs), unstable reads, more than 10,000 entries, more than 100 MiB read, or a five-second deadline make the observation unavailable. Trusted-configuration read failures are recorded and reported with a bounded diagnostic, separately from the historical check outcome. Reads of administrative state count toward the bounds. Observations are not atomic and cannot detect every edit and revert. They are intended for cooperative local development, not a security boundary: ordinary Node pathname checks cannot prevent an unmanaged hostile intermediate-directory substitution or every outside read. Managed claims do not stop unmanaged processes or escaped descendants; a match is not a promise that state remains unchanged and never authorizes integration or cleanup.
 
 Repositories with local configuration includes, checkout filters, fsmonitor, sparse checkout, or assume-unchanged/skip-worktree index flags are refused during new allocation. Git fsmonitor and hooks are disabled during allocation; no such configuration is modified.
+
+## Prospective promotion and rollback
+
+These are operator guardrails, not permission to deploy. Obtain separate explicit authorization before promotion, switching installations, restarting sessions or rollback. First quiesce the exact affected installations and managed work; reconcile uncertain ownership and retain work, records and evidence. Preserve an immutable accepted commit and the previous runnable installation with its dependencies and evidence. In a disposable environment, smoke-test the intended candidate, then only with approval switch the operator-selected installation and restart affected sessions. Existing sessions do not automatically acquire the new code.
+
+If rollback is authorized, switch back to the preserved runnable installation and restart as approved; verify the selected installation rather than assuming a switch succeeded. Installation rollback does not roll back worktrees or changes, settle processes, clear claims or authorize replay of uncertain work. If persisted schema or version compatibility is uncertain or unsupported, stop and inspect; fail closed rather than adopting or deleting retained work.

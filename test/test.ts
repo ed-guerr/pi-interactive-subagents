@@ -4578,6 +4578,65 @@ describe("launchSubagent characterization", () => {
     } finally { f.cleanup(); }
   });
 
+  it("B4 advisory host-check observations distinguish matching, stale, changed, unavailable and historical results", async () => {
+    const { releaseWorkspaceClaim, acquireNamedWorkspace } = await import("../pi-extension/subagents/workspace-lifecycle.ts");
+    const { runHostCheck, inspectHostCheck, readHostCheckRecord } = await import("../pi-extension/subagents/host-checks.ts");
+    const f = fixture({ tools: "read", autoExit: true, sessionMode: "lineage-only" }, "rex"), repo = join(f.dir, "repo"); mkdirSync(repo);
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, timeout: 15000, stdio: "pipe" });
+    git("init", "-q"); git("config", "user.name", "Fixture"); git("config", "user.email", "fixture@example.invalid");
+    writeFileSync(join(repo, "file"), "source"); writeFileSync(join(repo, ".gitignore"), "ignored\n"); git("add", "."); git("-c", "core.hooksPath=/dev/null", "commit", "-qm", "fixture");
+    f.deps.configuration.resolveSubagentPaths = () => ({ effectiveCwd: repo, localAgentDir: f.agentDir, effectiveAgentDir: f.agentDir }); f.deps.registerWorkspace = () => {};
+    const first = await launchSubagent({ ...f.params, workspace: { mode: "new", name: "feature" } }, f.ctx, undefined, f.deps); releaseWorkspaceClaim(first.workspaceClaim!);
+    const path = first.workspace!.path; mkdirSync(join(repo, ".pi"));
+    const config = (script: string) => writeFileSync(join(repo, ".pi", "subagent-checks.json"), JSON.stringify({ version: 1, checks: { unit: { command: [process.execPath, "-e", script], cwd: ".", timeoutMs: 3000 } } }));
+    const ctx = { cwd: repo, isProjectTrusted: () => true }, run = () => runHostCheck({ ctx, workspace: "feature", check: "unit" });
+    const status = (r: any) => inspectHostCheck({ ctx, workspace: "feature", attempt: r.attempt });
+    config("process.exit(0)"); const mock = createMockExtensionApi(); subagentsModule.default(mock.api);
+    const checkTool = mock.registeredTools.find(t => t.name === "subagent_check"), tool = mock.registeredTools.find(t => t.name === "subagent_check_status"); assert.ok(checkTool); assert.ok(tool);
+    const checkResult = await checkTool.execute("check", { workspace: "feature", check: "unit" }, undefined, undefined, ctx); const passed = checkResult.details; assert.equal(passed.outcome, "passed");
+    const selector = /Check attempt: ([a-f0-9]{32})(?:[;.\s]|$)/.exec(checkResult.content[0].text)?.[1]; assert.ok(selector, "check content must expose the raw check attempt"); assert.equal(selector, passed.attempt);
+    assert.ok(checkResult.content[0].text.includes(passed.recordPath)); assert.ok(checkResult.content[0].text.includes(passed.logPath)); assert.match(checkResult.content[0].text, /historical execution, not current freshness, agent completion, or integration/);
+    assert.match(tool.parameters.properties.attempt.description, /raw.*32.*lowercase.*hex/i); assert.match(tool.parameters.properties.attempt.description, /not.*child.*check-.*path/i);
+    assert.equal(status(passed).freshness.status, "observed-match"); assert.match(status(passed).freshness.advisory, /cooperative.*not an atomic snapshot/);
+    const toolResult = await tool.execute("check-status", { workspace: "feature", attempt: selector }, undefined, undefined, ctx); assert.equal(toolResult.details.freshness.status, "observed-match"); assert.match(toolResult.content[0].text, /Advisory cooperative/);
+    const previousChild = process.env.PI_SUBAGENT; try { process.env.PI_SUBAGENT = "1"; const child = createMockExtensionApi(); subagentsModule.default(child.api); assert.equal(child.registeredTools.some(t => t.name === "subagent_check_status"), false); } finally { restoreEnvVar("PI_SUBAGENT", previousChild); }
+    for (const name of ["file", "untracked", "ignored"]) {
+      const p = join(path, name), original = name === "file" ? readFileSync(p) : null; writeFileSync(p, "changed"); assert.equal(status(passed).freshness.status, "stale");
+      if (original) writeFileSync(p, original); else unlinkSync(p); assert.equal(status(passed).freshness.status, "observed-match");
+    }
+    chmodSync(join(path, "file"), 0o755); assert.equal(status(passed).freshness.status, "stale"); chmodSync(join(path, "file"), 0o644); assert.equal(status(passed).freshness.status, "observed-match");
+    config("process.exit(7)"); assert.equal(status(passed).freshness.status, "stale"); const failed = await run(); assert.equal(failed.outcome, "failed"); assert.equal(status(failed).freshness.status, "observed-match");
+    execFileSync("git", ["add", "file"], { cwd: path, timeout: 15000, stdio: "pipe" });
+    writeFileSync(join(path, "file"), "staged"); execFileSync("git", ["add", "file"], { cwd: path, timeout: 15000, stdio: "pipe" }); writeFileSync(join(path, "file"), "source"); assert.equal(status(failed).freshness.status, "stale");
+    config("require('fs').writeFileSync('file','modified')"); const changed = await run(); assert.equal(changed.outcome, "passed"); assert.equal(status(changed).freshness.status, "changed-during-check");
+    config("process.exit(0)"); symlinkSync("file", join(path, "link")); const unsupported = await run(); assert.equal(unsupported.outcome, "passed"); assert.equal(status(unsupported).freshness.status, "unavailable"); unlinkSync(join(path, "link"));
+    const largePath = join(path, "large"); writeFileSync(largePath, ""); fs.truncateSync(largePath, 104857601); const large = await run(); assert.equal(large.outcome, "passed"); assert.equal(status(large).freshness.status, "unavailable"); unlinkSync(largePath);
+    const fifo = join(path, "fifo"); execFileSync("/usr/bin/mkfifo", [fifo], { timeout: 5000 }); const special = await run(); assert.equal(special.outcome, "passed"); assert.equal(status(special).freshness.status, "unavailable"); unlinkSync(fifo);
+    const { observeWorkspace } = await import("../pi-extension/subagents/workspace-observation.ts"); const target = join(path, "file"), inode = statSync(target).ino, originalRead = fs.readSync; let modified = false;
+    try { (fs as any).readSync = function(fd: number, ...args: any[]) { const n = (originalRead as any)(fd, ...args); if (!modified && fstatSync(fd).ino === inode) { modified = true; writeFileSync(target, "changed while sampling"); } return n; }; syncBuiltinESMExports(); assert.equal(observeWorkspace(path).state, "unavailable"); assert.equal(modified, true); } finally { (fs as any).readSync = originalRead; syncBuiltinESMExports(); }
+    const headCheck = await run(); assert.equal(status(headCheck).freshness.status, "observed-match"); execFileSync("git", ["-c", "core.hooksPath=/dev/null", "commit", "--allow-empty", "-qm", "new head"], { cwd: path, timeout: 15000, stdio: "pipe" }); assert.equal(status(headCheck).freshness.status, "stale");
+    const held = acquireNamedWorkspace({ cwd: repo, name: "feature", access: "write", attempt: "a".repeat(32), session: join(repo, ".held-b4") });
+    try { assert.equal(status(passed).freshness.status, "unavailable"); assert.equal(status(passed).outcome, "passed"); } finally { releaseWorkspaceClaim(held.claim); }
+    const saved = readFileSync(passed.recordPath, "utf8"), original = JSON.parse(saved); const legacy = { ...original, version: 1 }; delete legacy.observations; writeFileSync(passed.recordPath, JSON.stringify(legacy)); assert.equal(status(passed).freshness.status, "unavailable");
+    writeFileSync(passed.recordPath, JSON.stringify({ ...original, observations: { ...original.observations, policy: { version: 99 } } })); assert.throws(() => readHostCheckRecord(passed.recordPath), /observation metadata/); writeFileSync(passed.recordPath, saved);
+    const forged = { ...original, observations: { ...original.observations, after: null, afterConfig: null } }; writeFileSync(passed.recordPath, JSON.stringify(forged));
+    assert.throws(() => readHostCheckRecord(passed.recordPath), /observation metadata/);
+    const uncertain = { ...forged, outcome: "uncertain", cleanup: "uncertain" }; writeFileSync(passed.recordPath, JSON.stringify(uncertain)); assert.equal(readHostCheckRecord(passed.recordPath).outcome, "uncertain");
+    const runningWithAfter = { ...original, outcome: "running", pid: null, commandPid: null, exitCode: null, signal: null, durationMs: null, execution: "not-started", cleanup: "pending" }; writeFileSync(passed.recordPath, JSON.stringify(runningWithAfter)); assert.throws(() => readHostCheckRecord(passed.recordPath), /observation metadata/); writeFileSync(passed.recordPath, saved);
+    config("process.exit(0)"); const diagnosticCheck = await run();
+    writeFileSync(join(repo, ".pi", "subagent-checks.json"), "{bad"); assert.match(status(diagnosticCheck).freshness.reason, /malformed/i);
+    unlinkSync(join(repo, ".pi", "subagent-checks.json")); assert.match(status(diagnosticCheck).freshness.reason, /missing|ENOENT/i);
+    config("process.exit(0)"); const originalOpen = fs.openSync, configPath = join(repo, ".pi", "subagent-checks.json");
+    try { (fs as any).openSync = function(p: unknown, ...args: any[]) { if (p === configPath) { const e: any = new Error("secret test content"); e.code = "EACCES"; throw e; } return (originalOpen as any)(p, ...args); }; syncBuiltinESMExports(); const diagnostic = status(diagnosticCheck).freshness.reason; assert.match(diagnostic, /permission denied \(EACCES\)/); assert.doesNotMatch(diagnostic, /secret/); } finally { (fs as any).openSync = originalOpen; syncBuiltinESMExports(); }
+    config(`require('fs').writeFileSync(${JSON.stringify(join(repo, ".pi", "subagent-checks.json"))},'{bad')`);
+    const invalidAfter = await run(); assert.equal(invalidAfter.outcome, "passed"); assert.equal(invalidAfter.observations.afterConfig.state, "unavailable"); assert.match(invalidAfter.observations.afterConfig.reason, /malformed/i); assert.match(status(invalidAfter).freshness.reason, /malformed/i); assert.equal(readHostCheckRecord(invalidAfter.recordPath).outcome, "passed");
+    // A static linked branch ref is an unsupported observation dependency, even if it names the same commit.
+    const branchRef = join(repo, ".git", "refs", "heads", first.workspace!.branch), outsideRef = join(f.dir, "outside-ref"), savedRef = `${branchRef}.fixture-save`;
+    writeFileSync(outsideRef, readFileSync(branchRef)); renameSync(branchRef, savedRef); symlinkSync(outsideRef, branchRef);
+    try { assert.equal(observeWorkspace(path).state, "unavailable"); assert.equal(status(diagnosticCheck).freshness.status, "unavailable"); assert.equal(status(diagnosticCheck).outcome, "passed"); } finally { unlinkSync(branchRef); renameSync(savedRef, branchRef); }
+    // Retain the entire owned fixture; no deletion relies on process settlement assumptions.
+  });
+
   it("B3 trusted host checks execute against retained dirty work independently of agent completion", async () => {
     const { releaseWorkspaceClaim, acquireNamedWorkspace } = await import("../pi-extension/subagents/workspace-lifecycle.ts");
     const { runHostCheck, readHostCheckRecord } = await import("../pi-extension/subagents/host-checks.ts");

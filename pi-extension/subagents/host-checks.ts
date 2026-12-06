@@ -2,7 +2,8 @@ import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, writeSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { acquireNamedWorkspace, releaseWorkspaceClaim } from "./workspace-lifecycle.ts";
+import { acquireNamedWorkspace, inspectNamedWorkspace, releaseWorkspaceClaim, WorkspaceOwnerConflict } from "./workspace-lifecycle.ts";
+import { observeWorkspace, observationPolicy } from "./workspace-observation.ts";
 import { writePrivateGuidance } from "./session.ts";
 
 const namePattern = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
@@ -38,6 +39,14 @@ function readConfig(root: string, id: string) {
   if (!Object.hasOwn(doc.checks, id)) throw new Error(`Host check ${id} not configured in ${path}`);
   return { definition: doc.checks[id] as { command: string[]; cwd: string; timeoutMs: number }, configPath: path, configHash: createHash("sha256").update(raw).digest("hex") };
 }
+function observeConfig(root: string, id: string): { state: "available"; hash: string } | { state: "unavailable"; reason: string } {
+  try { return { state: "available", hash: readConfig(root, id).configHash }; }
+  catch (error: any) {
+    const code = typeof error?.code === "string" && /^[A-Z][A-Z0-9_]{1,31}$/.test(error.code) ? error.code : undefined;
+    const cause = error instanceof SyntaxError ? "malformed JSON" : code === "ENOENT" ? "missing (ENOENT)" : code === "EACCES" || code === "EPERM" ? `permission denied (${code})` : code === "ELOOP" ? "unsafe symbolic link (ELOOP)" : code ? `filesystem error (${code})` : typeof error?.message === "string" && error.message.startsWith("Unsafe host check") ? "unsafe configuration" : typeof error?.message === "string" && error.message.startsWith("Invalid host check") ? "invalid configuration" : typeof error?.message === "string" && error.message.startsWith("Host check ") ? "check definition unavailable" : "configuration read or validation failed";
+    return { state: "unavailable", reason: `Trusted configuration read: ${cause}` };
+  }
+}
 function syncDir(dir: string) { const fd = openSync(dir, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW); try { fsyncSync(fd); } finally { closeSync(fd); } }
 function publish(path: string, record: unknown) {
   const temp = `${path}.${randomBytes(16).toString("hex")}.tmp`;
@@ -53,11 +62,18 @@ export function readHostCheckRecord(path: string): any {
     if (raw.length !== st.size || st.size !== after.size || st.mtimeMs !== after.mtimeMs || st.ctimeMs !== after.ctimeMs) throw new Error("Host check record changed while reading");
     const v = JSON.parse(raw.toString("utf8"));
     const fields = ["version", "attempt", "workspace", "branch", "path", "check", "command", "cwd", "timeoutMs", "configPath", "configHash", "startedAt", "logPath", "outcome", "pid", "commandPid", "exitCode", "signal", "durationMs", "truncated", "execution", "cleanup", "evidence"];
+    if (v?.version === 2) fields.push("observations");
     if (v?.logError !== undefined) fields.push("logError");
     if (v?.startupError !== undefined) fields.push("startupError");
     if (v?.spawnError !== undefined) fields.push("spawnError");
     if (v?.diagnostic !== undefined) fields.push("diagnostic");
-    if (!exact(v, fields) || v.version !== 1 || !/^[a-f0-9]{32}$/.test(v.attempt) || !namePattern.test(v.workspace) || !namePattern.test(v.check) || !/^pi-workspace\/[a-f0-9]{32}$/.test(v.branch) || ![v.path, v.cwd, v.configPath, v.logPath].every((p: unknown) => typeof p === "string" && isAbsolute(p)) || !/^[a-f0-9]{64}$/.test(v.configHash) || !Array.isArray(v.command) || !v.command.length || v.command.length > 128 || v.command.some((s: unknown) => typeof s !== "string" || !s.length || Buffer.byteLength(s) > 4096) || !Number.isInteger(v.timeoutMs) || v.timeoutMs < 1 || v.timeoutMs > 300000 || !Number.isFinite(Date.parse(v.startedAt)) || !["running", "passed", "failed", "cancelled", "timed-out", "uncertain"].includes(v.outcome) || !(v.pid === null || Number.isInteger(v.pid) && v.pid > 0) || !(v.commandPid === null || Number.isInteger(v.commandPid) && v.commandPid > 0) || !(v.exitCode === null || Number.isInteger(v.exitCode)) || !(v.signal === null || typeof v.signal === "string") || !(v.durationMs === null || Number.isInteger(v.durationMs) && v.durationMs >= 0) || typeof v.truncated !== "boolean" || (v.spawnError !== undefined && typeof v.spawnError !== "string") || (v.diagnostic !== undefined && typeof v.diagnostic !== "string")) throw new Error("Invalid host check record");
+    if (!exact(v, fields) || ![1, 2].includes(v.version) || !/^[a-f0-9]{32}$/.test(v.attempt) || !namePattern.test(v.workspace) || !namePattern.test(v.check) || !/^pi-workspace\/[a-f0-9]{32}$/.test(v.branch) || ![v.path, v.cwd, v.configPath, v.logPath].every((p: unknown) => typeof p === "string" && isAbsolute(p)) || !/^[a-f0-9]{64}$/.test(v.configHash) || !Array.isArray(v.command) || !v.command.length || v.command.length > 128 || v.command.some((s: unknown) => typeof s !== "string" || !s.length || Buffer.byteLength(s) > 4096) || !Number.isInteger(v.timeoutMs) || v.timeoutMs < 1 || v.timeoutMs > 300000 || !Number.isFinite(Date.parse(v.startedAt)) || !["running", "passed", "failed", "cancelled", "timed-out", "uncertain"].includes(v.outcome) || !(v.pid === null || Number.isInteger(v.pid) && v.pid > 0) || !(v.commandPid === null || Number.isInteger(v.commandPid) && v.commandPid > 0) || !(v.exitCode === null || Number.isInteger(v.exitCode)) || !(v.signal === null || typeof v.signal === "string") || !(v.durationMs === null || Number.isInteger(v.durationMs) && v.durationMs >= 0) || typeof v.truncated !== "boolean" || (v.spawnError !== undefined && typeof v.spawnError !== "string") || (v.diagnostic !== undefined && typeof v.diagnostic !== "string")) throw new Error("Invalid host check record");
+    if (v.version === 2) {
+      const observationValid = (o: any) => o === null || (o && (o.state === "available" ? exact(o, ["state", "digest", "at"]) && /^[a-f0-9]{64}$/.test(o.digest) : o.state === "unavailable" && exact(o, ["state", "reason", "at"]) && typeof o.reason === "string" && o.reason.length > 0 && o.reason.length <= 200) && typeof o.at === "string" && Number.isFinite(Date.parse(o.at)));
+      const obs = v.observations;
+      const configValid = (c: any) => c === null || (c?.state === "available" ? exact(c, ["state", "hash"]) && typeof c.hash === "string" && /^[a-f0-9]{64}$/.test(c.hash) : c?.state === "unavailable" && exact(c, ["state", "reason"]) && typeof c.reason === "string" && c.reason.length > 0 && c.reason.length <= 200);
+      if (!exact(obs, ["policy", "before", "after", "afterConfig"]) || JSON.stringify(obs.policy) !== JSON.stringify(observationPolicy) || !observationValid(obs.before) || !observationValid(obs.after) || !configValid(obs.afterConfig) || obs.before === null || (obs.after === null) !== (obs.afterConfig === null) || (obs.after !== null && v.cleanup !== "settled") || (v.outcome !== "running" && v.outcome !== "uncertain" && v.cleanup === "settled" && obs.after === null)) throw new Error("Invalid host check observation metadata");
+    }
     const runDir = dirname(path), nameDir = dirname(runDir);
     const identityPath = join(nameDir, "identity.json"), identityFd = openSync(identityPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     let identity: any;
@@ -76,6 +92,43 @@ export function readHostCheckRecord(path: string): any {
     return v;
   } finally { closeSync(fd); }
 }
+export function inspectHostCheck(input: { ctx: { cwd: string; isProjectTrusted?: () => boolean }; cwd?: string; workspace: string; attempt: string }) {
+  if (process.env.PI_SUBAGENT === "1") throw new Error("Host check inspection is parent-only");
+  if (!namePattern.test(input.workspace) || !/^[a-f0-9]{32}$/.test(input.attempt)) throw new Error("Invalid workspace or check attempt identifier");
+  const root = assertCheckTrust(input.ctx, input.cwd ?? input.ctx.cwd);
+  const identity = inspectNamedWorkspace(root, input.workspace);
+  const recordPath = join(identity.directory, `check-${input.attempt}`, "record.json");
+  const record = readHostCheckRecord(recordPath);
+  if (record.attempt !== input.attempt || record.workspace !== input.workspace || record.path !== identity.workspace.path || record.branch !== identity.workspace.branch) throw new Error("Host check identity mismatch");
+  const log = lstatSync(record.logPath);
+  if (!log.isFile() || log.isSymbolicLink() || log.nlink !== 1 || (log.mode & 0o7777) !== 0o600 || (typeof process.getuid === "function" && log.uid !== process.getuid())) throw new Error("Unsafe host check log");
+  const at = new Date().toISOString();
+  const advisory = "Advisory cooperative observation, not an atomic snapshot or security boundary; unmanaged changes and hostile path substitution may escape detection. Not integrated.";
+  let status = "unavailable", reason = "Legacy record has no observations";
+  const attempt = randomBytes(16).toString("hex");
+  let claim: ReturnType<typeof acquireNamedWorkspace>["claim"] | undefined;
+  try {
+    try { claim = acquireNamedWorkspace({ cwd: root, name: input.workspace, access: "review", attempt, session: join(root, `.pi-check-status-${attempt}`) }).claim; }
+    catch (e) { if (e instanceof WorkspaceOwnerConflict) reason = "Conflicting or uncertain managed owner"; else throw e; }
+    if (claim && record.version === 2) {
+      const o = record.observations;
+      if (record.evidence !== "complete" || record.cleanup !== "settled") reason = "Check evidence or cleanup is incomplete or uncertain";
+      else if (o.afterConfig?.state === "unavailable") reason = o.afterConfig.reason;
+      else if (o.before?.state !== "available" || o.after?.state !== "available" || o.afterConfig?.state !== "available") reason = "Check observations or configuration unavailable";
+      else if (o.before.digest !== o.after.digest || record.configHash !== o.afterConfig.hash) { status = "changed-during-check"; reason = "Workspace or trusted configuration changed during check"; }
+      else {
+        const current = observeWorkspace(identity.workspace.path);
+        const config = observeConfig(root, record.check);
+        if (current.state !== "available") reason = `Current observation unavailable: ${current.reason}`;
+        else if (config.state === "unavailable") reason = config.reason;
+        else if (current.digest !== o.after.digest || config.hash !== o.afterConfig.hash) { status = "stale"; reason = "Workspace or trusted configuration changed since check"; }
+        else { status = "observed-match"; reason = "Before, after and current observations match"; }
+      }
+    }
+  } finally { if (claim) releaseWorkspaceClaim(claim); }
+  return { ...record, recordPath, freshness: { status, reason, at, advisory }, integrated: false };
+}
+
 function groupExists(pid: number): boolean {
   try { process.kill(-pid, 0); return true; } catch (e: any) { if (e.code === "ESRCH") return false; throw e; }
 }
@@ -107,7 +160,7 @@ export async function runHostCheck(input: { ctx: { cwd: string; isProjectTrusted
     const recordPath = join(runDir, "record.json"), logPath = join(runDir, "output.log");
     logFd = openSync(logPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600); syncDir(runDir);
     const started = Date.now();
-    const record: any = { version: 1, attempt, workspace: input.workspace, branch: workspace.branch, path: workspace.path, check: input.check, command: config.definition.command, cwd, timeoutMs: config.definition.timeoutMs, configPath: config.configPath, configHash: config.configHash, startedAt: new Date(started).toISOString(), logPath, outcome: "running", pid: null, commandPid: null, exitCode: null, signal: null, durationMs: null, truncated: false, execution: "not-started", cleanup: "pending", evidence: "complete" };
+    const record: any = { version: 2, observations: { policy: observationPolicy, before: observeWorkspace(workspace.path), after: null, afterConfig: null }, attempt, workspace: input.workspace, branch: workspace.branch, path: workspace.path, check: input.check, command: config.definition.command, cwd, timeoutMs: config.definition.timeoutMs, configPath: config.configPath, configHash: config.configHash, startedAt: new Date(started).toISOString(), logPath, outcome: "running", pid: null, commandPid: null, exitCode: null, signal: null, durationMs: null, truncated: false, execution: "not-started", cleanup: "pending", evidence: "complete" };
     // Reserve bounded space for final state and diagnostics before any process starts.
     if (Buffer.byteLength(JSON.stringify(record)) + 4096 > 65536) throw new Error("Host check record would exceed the durable record limit");
     publish(recordPath, record);
@@ -180,6 +233,10 @@ export async function runHostCheck(input: { ctx: { cwd: string; isProjectTrusted
     if (startupError) record.startupError = startupError;
     if (logError) { const e = logError as any; const cause = typeof e?.code === "string" ? e.code.slice(0, 40) : typeof e?.message === "string" ? e.message.replace(/[\x00-\x1f\x7f]/g, " ").slice(0, 120) : "unknown error"; record.logError = `output.log write or flush failed (${cause}); output may be incomplete`; }
     if (spawnError) record.spawnError = typeof spawnError.code === "string" ? spawnError.code.slice(0, 80) : "spawn-error";
+    if (!uncertain && !dispatchUncertain) {
+      record.observations.after = observeWorkspace(workspace.path);
+      record.observations.afterConfig = observeConfig(root, input.check);
+    }
     publish(recordPath, record);
     if (JSON.stringify(readHostCheckRecord(recordPath)) !== JSON.stringify(record)) throw new Error("Host check record readback mismatch");
     release = !uncertain && !dispatchUncertain;

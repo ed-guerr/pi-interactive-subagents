@@ -113,6 +113,19 @@ export async function createNamedWorkspace(input: { cwd: string; parentSession: 
     throw new Error(`Workspace ${name} reservation retained at ${directory}${workspace ? `; worktree ${workspace.path}, branch ${workspace.branch}` : ""}. Inspect before any retry or integration`, { cause });
   }
 }
+export class WorkspaceOwnerConflict extends Error {}
+
+/** Validate the retained identity and state without adopting or altering ownership. */
+export function inspectNamedWorkspace(cwd: string, name: string): { workspace: WorkspaceBinding; directory: string } {
+  if (!idPattern.test(name)) throw new Error("Invalid workspace name");
+  const { root, common } = commonFor(cwd), directory = join(namesDir(common), name);
+  return locked(directory, () => {
+    const identity = readIdentity(directory, name, common, root);
+    readState(directory, name);
+    return { workspace: identity.workspace, directory };
+  });
+}
+
 export function acquireNamedWorkspace(input: { cwd: string; name: string; access: WorkspaceAccess; attempt: string; session: string }): { workspace: WorkspaceBinding; claim: WorkspaceClaim } {
   if (!idPattern.test(input.name) || !["write", "review"].includes(input.access)) throw new Error("Invalid workspace name or access");
   const { root, common } = commonFor(input.cwd), directory = join(namesDir(common), input.name);
@@ -120,7 +133,7 @@ export function acquireNamedWorkspace(input: { cwd: string; name: string; access
     const identity = readIdentity(directory, input.name, common, root), state = readState(directory, input.name);
     const claim: WorkspaceClaim = { version: 1, directory, name: input.name, access: input.access, attempt: input.attempt, session: input.session };
     if (!validClaim(claim, directory, input.name)) throw new Error("Invalid workspace owner identity");
-    if (state.claims.length >= 128 || state.claims.some(c => c.attempt === claim.attempt || c.session === claim.session || c.access === "write") || (input.access === "write" && state.claims.length)) throw new Error(`Workspace ${input.name} has conflicting or uncertain owners; inspect ${directory}`);
+    if (state.claims.length >= 128 || state.claims.some(c => c.attempt === claim.attempt || c.session === claim.session || c.access === "write") || (input.access === "write" && state.claims.length)) throw new WorkspaceOwnerConflict(`Workspace ${input.name} has conflicting or uncertain owners; inspect ${directory}`);
     state.claims.push(claim); atomicState(directory, state); return { workspace: identity.workspace, claim };
   });
 }

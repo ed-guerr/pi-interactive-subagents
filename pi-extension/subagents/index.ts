@@ -6,7 +6,7 @@ import { assertLegacyQuestionReceiver, claimQuestionNotification, readQuestionSi
 import { openExistingDelegationTree, fenceDelegationTree, checkpointTreeSnapshot, fenceSubtreeStop, subtreeStopSnapshot, subtreeStopOwnerView, bindSubtreeStopChild, dispatchSubtreeChildWork, SubtreeWorkFencedError } from "./delegation-limits.ts";
 import { registerSubtreeOwner, recordSubtreePollExit } from "./tree-stop.ts";
 import { randomUUID } from "node:crypto";
-import { runHostCheck } from "./host-checks.ts";
+import { runHostCheck, inspectHostCheck } from "./host-checks.ts";
 import { Box, Text, truncateToWidth, visibleWidth } from "@mariozechner/pi-tui";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1163,9 +1163,25 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         activeChecks.add(work);
         let details: Awaited<typeof work>;
         try { details = await work; } finally { activeChecks.delete(work); }
-        return { content: [{ type: "text", text: `Workspace ${details.workspace} (${details.branch}), check ${details.check}: ${details.outcome}. Record: ${details.recordPath}; log: ${details.logPath}. This is historical execution, not current freshness, agent completion, or integration.` }], details };
+        return { content: [{ type: "text", text: `Workspace ${details.workspace} (${details.branch}), check ${details.check}: ${details.outcome}. Check attempt: ${details.attempt}; Record: ${details.recordPath}; log: ${details.logPath}. This is historical execution, not current freshness, agent completion, or integration.` }], details };
       } catch (error: any) {
         const message = error instanceof Error ? error.message : "Host check failed; inspect retained ownership";
+        return { content: [{ type: "text", text: message }], details: { error: message } };
+      }
+    },
+  });
+
+  if (process.env.PI_SUBAGENT !== "1") pi.registerTool({
+    name: "subagent_check_status",
+    label: "Host check status",
+    description: "Inspect a historical check and advisory cooperative observed freshness; not a security boundary, verification or integration.",
+    parameters: Type.Object({ workspace: Type.String(), attempt: Type.String({ description: "Raw 32-character lowercase hexadecimal check attempt from subagent_check output; not a child attempt, check- prefix, or artifact path." }), cwd: Type.Optional(Type.String()) }, { additionalProperties: false }),
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      try {
+        const details = inspectHostCheck({ ctx: ctx as any, ...params });
+        return { content: [{ type: "text", text: JSON.stringify(details) }], details };
+      } catch (error: any) {
+        const message = error instanceof Error ? error.message : "Host check inspection failed; inspect retained evidence";
         return { content: [{ type: "text", text: message }], details: { error: message } };
       }
     },

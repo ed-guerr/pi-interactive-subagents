@@ -104,15 +104,12 @@ export function bindWorkspaceReuseSession(workspace: WorkspaceBinding, childSess
   return binding;
 }
 
-export async function allocateWorkspace(input: { cwd: string; parentSession: string; attempt: string }): Promise<WorkspaceBinding> {
-  for (const value of [input.cwd, input.parentSession, input.attempt]) {
-    if (typeof value !== "string" || !value.trim()) throw new Error("Workspace allocation requires cwd and ownership identities");
-  }
-  const cwd = realpathSync(input.cwd);
+function workspaceGit(cwd: string) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
   env.GIT_TERMINAL_PROMPT = "0";
   env.GIT_CONFIG_NOSYSTEM = "1";
   env.GIT_CONFIG_GLOBAL = "/dev/null";
+  env.GIT_OPTIONAL_LOCKS = "0";
   const git = (...args: string[]) => {
     try {
       return execFileSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", ...args], {
@@ -138,6 +135,12 @@ export async function allocateWorkspace(input: { cwd: string; parentSession: str
       throw new Error(`Git ${operation} ${detail}`, { cause: safeCause });
     }
   };
+  return git;
+}
+
+/** Shared, bounded read-only allocation preflight; does not refresh the index. */
+export function inspectWorkspaceSource(inputCwd: string) {
+  const cwd = realpathSync(inputCwd), git = workspaceGit(cwd);
   const root = realpathSync(git("rev-parse", "--show-toplevel"));
   if (cwd !== root) throw new Error("Managed workspace requires the repository root as cwd");
   // Local includes and filters can execute checkout processes; fsmonitor can
@@ -149,6 +152,15 @@ export async function allocateWorkspace(input: { cwd: string; parentSession: str
   if (git("status", "--porcelain=v1", "--untracked-files=normal")) throw new Error("Managed workspace requires a clean repository, including untracked files");
   const head = git("rev-parse", "--verify", "HEAD^{commit}");
   const common = realpathSync(resolve(cwd, git("rev-parse", "--git-common-dir")));
+  return { root, head, common };
+}
+
+export async function allocateWorkspace(input: { cwd: string; parentSession: string; attempt: string }): Promise<WorkspaceBinding> {
+  for (const value of [input.cwd, input.parentSession, input.attempt]) {
+    if (typeof value !== "string" || !value.trim()) throw new Error("Workspace allocation requires cwd and ownership identities");
+  }
+  const { root, head, common } = inspectWorkspaceSource(input.cwd);
+  const git = workspaceGit(root);
   const id = randomBytes(16).toString("hex");
   const managed = join(common, "pi-managed-workspaces");
   const path = join(managed, "worktrees", id);

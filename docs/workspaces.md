@@ -1,5 +1,11 @@
 # Managed workspaces (experimental)
 
+## Opt-in parent workflow
+
+In the trusted source repository root, explicitly create `.pi/subagent-workflow.json` containing `{"version":1,"enabled":true}` and configure `.pi/subagent-checks.json` below. Start a persistent parent session at that root in Rex. Then ask, for example: “Implement this change using a subagent, review it and verify it. Don't integrate it.” The parent receives workflow guidance on each turn and can call `subagent_workspace_info` to discover resolved compatible roles, checks and blockers. Bundled `implementer` and `reviewer` are model-neutral; project or global overrides may change their compatibility. Set `enabled` to `false` or remove the file to opt out. Ordinary delegation remains unchanged without opt-in.
+
+Readiness requires a supported trusted-project API, matching source root, clean supported Git repository, persistent session, Rex, compatible roles and at least one configured check. Discovery distinguishes a managed write claim from implementation capability: an implementer must have the native `write` or `edit` tool; bash alone is not counted. Commit the two project configuration files or otherwise keep them out of the source checkout's nonignored untracked changes before allocating. Resolve reported blockers rather than falling back to source-checkout edits. A configured but unreadable, untrusted or unsupported opt-in stops the workflow. Natural-language implementation, retained revision, review, configured checks, stale-check reporting and missing-configuration refusal were observed with Pi 1.7/Rex. This is model-guided behavior, not guaranteed instruction-following across models; older SDK trust support and other backends are not certified. Managed coordination and freshness are cooperative, not OS isolation or an atomic guarantee; completion, review, check outcome, freshness and integration remain separate.
+
 Use `workspace: { "mode": "new", "name": "feature" }` on a `subagent` request to create a separate Git worktree and branch at the selected repository's committed HEAD. Names are simple ASCII letters, digits, `_` or `-`, begin with a letter or digit, and are at most 64 characters. They are scoped to the Git common repository, not to the child display name. A repeated `new` name refuses; an unnamed `new` receives a generated, inspectable name. The selected cwd must be the repository root and clean, including nonignored untracked files, when creating a worktree.
 
 After confirmed completion, `subagent_message` can resume the original managed child with its retained loadout and worktree. Alternatively a later `subagent` can use `workspace: { "mode": "reuse", "name": "feature" }` to work in that same worktree, including its dirty edits. The reuse cwd selects the original source repository root; the retained identity, original session binding, worktree and branch must still validate. A missing or altered identity refuses rather than creating a replacement. Legacy B1 work without a lifecycle record remains inspectable but cannot be automatically resumed or adopted.
@@ -13,10 +19,10 @@ Launch status, completion and durable results identify the workspace name, acces
 For example, with appropriately restricted `implementer` and read-only `reviewer` roles already defined:
 
 ```typescript
-subagent({ agent: "implementer", name: "edit-feature", task: "Implement the change", workspace: { mode: "new", name: "feature" } });
+subagent({ agent: "implementer", name: "edit-feature", task: "Implement the change", cwd: "<discovered source root>", workspace: { mode: "new", name: "feature" } });
 // After confirmed completion, either resume edit-feature via subagent_message,
 // or review the retained changes with a separate restricted role:
-subagent({ agent: "reviewer", task: "Review the retained changes", workspace: { mode: "reuse", name: "feature", access: "review" } });
+subagent({ agent: "reviewer", task: "Review the retained changes", cwd: "<discovered source root>", workspace: { mode: "reuse", name: "feature", access: "review" } });
 // After the review has completed and ownership is released:
 subagent_check({ workspace: "feature", check: "unit" });
 subagent_check_status({ workspace: "feature", attempt: "<raw check attempt ID from output>" });

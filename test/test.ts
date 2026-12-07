@@ -29,6 +29,99 @@ import { prepareOwnedTmuxPlan, startOwnedTmuxContext } from "./integration/owned
 import { openOwnedClaimJournal } from "./integration/owned-claim-journal.ts";
 import { invokeStarted, waitForSession, completionScenario, questionScenario, restrictedResumeScenario } from "./integration/scenario-runner.ts";
 
+describe("B6 public workspace discovery", () => {
+  it("reports trusted opt-in, checks and actual resolved roles without executing or allocating", async () => {
+    const root = mkdtempSync(join(tmpdir(), "b6-info-")), oldCwd = process.cwd(), oldConfig = process.env.PI_CODING_AGENT_DIR, oldChild = process.env.PI_SUBAGENT;
+    mkdirSync(join(root, ".pi", "agents"), { recursive: true });
+    const config = join(root, "config"); mkdirSync(config);
+    try {
+      process.chdir(root); process.env.PI_CODING_AGENT_DIR = config; delete process.env.PI_SUBAGENT;
+      const mock = createMockExtensionApi(); subagentsModule.default(mock.api);
+      const tool = mock.registeredTools.find(t => t.name === "subagent_workspace_info"); assert.ok(tool);
+      const invoke = async (ctx: any, params: any = {}) => (await tool.execute("info", params, undefined, undefined, ctx)).details;
+      const ctx = { cwd: root, isProjectTrusted: () => true };
+      assert.equal((await invoke(ctx)).optIn, "absent");
+      const opt = join(root, ".pi", "subagent-workflow.json"), checks = join(root, ".pi", "subagent-checks.json");
+      writeFileSync(opt, JSON.stringify({ version: 1, enabled: true }));
+      assert.match((await invoke(ctx)).checks.reason, /Missing/);
+      assert.match((await invoke({ cwd: root })).blocker, /trusted/);
+      assert.match((await invoke({ cwd: root, isProjectTrusted: () => false })).blocker, /trusted/);
+      assert.match((await invoke(ctx, { cwd: config })).blocker, /match/);
+      writeFileSync(opt, JSON.stringify({ version: 1, enabled: false })); assert.equal((await invoke(ctx)).optIn, "disabled");
+      writeFileSync(opt, "{"); assert.match((await invoke(ctx)).blocker, /malformed/);
+      writeFileSync(opt, JSON.stringify({ version: 2, enabled: true })); assert.match((await invoke(ctx)).blocker, /unsupported/);
+      writeFileSync(opt, JSON.stringify({ version: 1, enabled: true })); writeFileSync(checks, "{"); assert.match((await invoke(ctx)).checks.reason, /Malformed/);
+      const marker = join(root, "executed");
+      writeFileSync(checks, JSON.stringify({ version: 1, checks: { unit: { command: ["touch", marker], cwd: ".", timeoutMs: 1000 } } }));
+      const info = await invoke(ctx); assert.equal(info.eligibility, "project-opted-in"); assert.equal(info.readiness, "blocked"); assert.ok(info.blockers.some((b: string) => /Repository prerequisite/.test(b))); assert.ok(info.blockers.some((b: string) => /persistent parent/.test(b))); assert.ok(info.blockers.some((b: string) => /Rex backend/.test(b))); assert.deepEqual(info.checks.definitions.unit.command, ["touch", marker]);
+      assert.equal(info.roles.find((r: any) => r.name === "implementer").write, "compatible"); assert.equal(info.roles.find((r: any) => r.name === "implementer").implementation, "compatible"); assert.equal(info.roles.find((r: any) => r.name === "reviewer").review, "compatible"); assert.notEqual(info.roles.find((r: any) => r.name === "reviewer").implementation, "compatible");
+      writeFileSync(join(root, ".pi", "agents", "implementer.md"), "---\nname: implementer\ntools: read, write\nsubagent_agents: scout\n---\n");
+      assert.match((await invoke(ctx)).roles.find((r: any) => r.name === "implementer").write, /nested spawning/);
+      writeFileSync(join(root, ".pi", "agents", "implementer.md"), "---\nname: implementer\ntools: read\ndisable-model-invocation: true\n---\n");
+      const readOnly = (await invoke(ctx)).roles.find((r: any) => r.name === "implementer");
+      assert.equal(readOnly.write, "compatible"); assert.notEqual(readOnly.implementation, "compatible");
+      writeFileSync(join(root, ".pi", "agents", "implementer.md"), "---\nname: implementer\ntools: read\ncli: other\n---\n");
+      assert.match((await invoke(ctx)).roles.find((r: any) => r.name === "implementer").write, /native Pi/);
+      writeFileSync(join(root, ".pi", "agents", "implementer.md"), "---\nname: implementer\n---\n");
+      assert.match((await invoke(ctx)).roles.find((r: any) => r.name === "implementer").write, /unrestricted/);
+      writeFileSync(join(root, ".pi", "agents", "reviewer.md"), "---\nname: reviewer\ntools: read, bash\n---\n");
+      assert.match((await invoke(ctx)).roles.find((r: any) => r.name === "reviewer").review, /review requires/);
+      for (const role of info.roles) writeFileSync(join(root, ".pi", "agents", `${role.name}.md`), `---\nname: ${role.name}\ntools: read\n---\n`);
+      const noWriter = await invoke(ctx); assert.ok(noWriter.roles.every((r: any) => r.implementation !== "compatible")); assert.ok(noWriter.blockers.some((b: string) => /implementer.*edit|implementer.*write/i.test(b)));
+      writeFileSync(join(root, ".pi", "agents", "implementer.md"), "---\nname: implementer\ntools: read, bash\n---\n");
+      assert.notEqual((await invoke(ctx)).roles.find((r: any) => r.name === "implementer").implementation, "compatible");
+      for (const writerTool of ["edit", "write"]) {
+        writeFileSync(join(root, ".pi", "agents", "implementer.md"), `---\nname: implementer\ntools: read, ${writerTool}\n---\n`);
+        assert.equal((await invoke(ctx)).roles.find((r: any) => r.name === "implementer").implementation, "compatible");
+      }
+      assert.equal(existsSync(marker), false); assert.equal(existsSync(join(root, ".git")), false);
+      process.env.PI_SUBAGENT = "1"; const child = createMockExtensionApi(); subagentsModule.default(child.api); assert.equal(child.registeredTools.some(t => t.name === "subagent_workspace_info"), false);
+    } finally { process.chdir(oldCwd); restoreEnvVar("PI_CODING_AGENT_DIR", oldConfig); restoreEnvVar("PI_SUBAGENT", oldChild); }
+  });
+});
+
+describe("B6 source preflight", () => {
+  it("shares allocation preflight, reports dirty and non-root, and leaves index and workspaces untouched", async () => {
+    const root = mkdtempSync(join(tmpdir(), "b6-source-"));
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: root, timeout: 10000, stdio: "pipe", env: { PATH: process.env.PATH, HOME: root, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" } });
+    git("init", "-q"); git("config", "user.name", "Fixture"); git("config", "user.email", "fixture@example.invalid");
+    writeFileSync(join(root, "file"), "original"); git("add", "file"); git("commit", "-qm", "fixture"); mkdirSync(join(root, "sub"));
+    const { inspectWorkspaceSource } = await import("../pi-extension/subagents/workspaces.ts");
+    const index = join(root, ".git", "index"), before = readFileSync(index), beforeStat = statSync(index);
+    assert.equal(inspectWorkspaceSource(root).root, realpathSync(root));
+    assert.deepEqual(readFileSync(index), before); assert.equal(statSync(index).mtimeMs, beforeStat.mtimeMs); assert.equal(existsSync(join(root, ".git", "pi-managed-workspaces")), false);
+    assert.throws(() => inspectWorkspaceSource(join(root, "sub")), /repository root/);
+    writeFileSync(join(root, "file"), "changed"); assert.throws(() => inspectWorkspaceSource(root), /clean repository/);
+  });
+});
+
+describe("B6 parent workflow guidance", () => {
+  it("persists without duplication, fails closed when configured, and excludes children", () => {
+    const root = mkdtempSync(join(tmpdir(), "b6-guidance-")); mkdirSync(join(root, ".pi"));
+    const old = process.env.PI_SUBAGENT;
+    try {
+      delete process.env.PI_SUBAGENT;
+      const handlers = new Map<string, any>(), mock = createMockExtensionApi(); mock.api.on = (name: string, fn: any) => { handlers.set(name, fn); };
+      subagentsModule.default(mock.api); const hook = handlers.get("before_agent_start"); assert.ok(hook);
+      const ctx = { cwd: root, isProjectTrusted: () => true }, event = { systemPrompt: "base" };
+      assert.equal(hook(event, { cwd: root }), undefined);
+      const opt = join(root, ".pi", "subagent-workflow.json"); writeFileSync(opt, JSON.stringify({ version: 1, enabled: true }));
+      assert.match(hook(event, { cwd: root }).systemPrompt, /Stop.*no|Stop.*do not/s);
+      const first = hook(event, ctx).systemPrompt; assert.match(first, /subagent_workspace_info/); assert.match(first, /explicit cwd/); assert.match(first, /freshness/);
+      assert.match(first, /same named workspace/i); assert.match(first, /original.loadout resume/i); assert.match(first, /new workspace only.*explicit/i); assert.match(first, /same historical check/i);
+      assert.match(first, /acknowledg.*not completion/i); assert.match(first, /do not poll.*subagent_status/i); assert.match(first, /end (?:your |the )?turn/i); assert.match(first, /no review or check.*automatic completion/i);
+      assert.match(first, /read.only git (?:status|diff)/i); assert.match(first, /reviewer.*actual files/i); assert.match(first, /reviewer.*disclose/i);
+      const ordering = ["completed retained edit", "scoped read-only git status and diff", "start read-only review", "matching review automatic completion", "inspect the OLD historical check", "run the current configured check", "inspect the NEW check attempt"];
+      let previous = -1; for (const step of ordering) { const at = first.indexOf(step); assert.ok(at > previous, `missing or out of order: ${step}`); previous = at; }
+      assert.match(first, /do not batch.*freshness.*review/i); assert.match(first, /review completes.*read-only.*once/i); assert.match(first, /ownership.*uncertain.*stop/i);
+      assert.equal(hook({ systemPrompt: first }, ctx).systemPrompt, first);
+      writeFileSync(opt, JSON.stringify({ version: 1, enabled: false })); assert.equal(hook({ systemPrompt: first }, ctx).systemPrompt, "base");
+      writeFileSync(opt, "{"); assert.match(hook(event, ctx).systemPrompt, /malformed JSON/);
+      process.env.PI_SUBAGENT = "1"; const childHandlers = new Map<string, any>(), child = createMockExtensionApi(); child.api.on = (name: string, fn: any) => { childHandlers.set(name, fn); }; subagentsModule.default(child.api); assert.equal(childHandlers.has("before_agent_start"), false);
+    } finally { restoreEnvVar("PI_SUBAGENT", old); }
+  });
+});
+
 describe("managed workspace allocation", () => {
   it("classifies Git availability, exit and uncertain worktree failures without leaking stderr", async () => {
     const { allocateWorkspace } = await import("../pi-extension/subagents/workspaces.ts");
@@ -4885,6 +4978,10 @@ describe("launchSubagent characterization", () => {
       assert.throws(() => readAttemptResult(publication.resultRef, { ...child, workspace: { ...workspace, branch: "wrong" } }), /identity|workspace/i);
       assert.deepEqual(completion.details.workspace, { path: workspace.path, branch: workspace.branch, integrated: false, name: child.workspaceClaim!.name, access: "write" });
       assert.ok(completion.content.includes(workspace.path)); assert.match(completion.content, /not integrated/);
+      assert.match(completion.content, /does not establish independent review, check results or freshness/); assert.match(completion.content, /subagent_check_status/);
+      const steps = ["completed retained edit", "scoped read-only Git status and diff", "start read-only review", "matching review automatic completion", "inspect the OLD historical check", "run the current configured check", "inspect the NEW check attempt"];
+      let position = -1; for (const step of steps) { const at = completion.content.indexOf(step); assert.ok(at > position, `handoff missing or out of order: ${step}`); position = at; }
+      assert.match(completion.content, /do not batch.*freshness.*review/i);
       const loadout = readSubagentLoadout(session, true)!;
       await assert.rejects(resume({ name: child.name, message: "continue", sessionFile: session, loadout, id: "later", startTime: 1 }, f.ctx, f.deps), /conflicting or uncertain owners/);
       const { registerName } = await import("../pi-extension/subagents/session.ts");
@@ -4923,6 +5020,16 @@ describe("launchSubagent characterization", () => {
       assert.deepEqual(durable.workspace, { version: 2, identity: child.workspace, name: child.workspaceClaim!.name, access: "write", integrated: false });
       const raw = JSON.parse(readFileSync(result.resultRef, "utf8")); raw.workspace.identity.branch = "tampered"; writeFileSync(result.resultRef, JSON.stringify(raw));
       assert.throws(() => readAttemptResult(result.resultRef, child), /identity|workspace/i);
+    } finally { f.cleanup(); }
+  });
+
+  it("does not add an invocability restriction to managed launch", async () => {
+    const f = fixture({ tools: "read", disableModelInvocation: true });
+    try {
+      f.deps.registerWorkspace = () => {};
+      f.ctx.sessionManager.getSessionFile = () => null;
+      await assert.rejects(launchSubagent({ ...f.params, workspace: { mode: "new" } }, f.ctx, undefined, f.deps), /No session file/);
+      assert.equal(f.events.includes("create"), false);
     } finally { f.cleanup(); }
   });
 

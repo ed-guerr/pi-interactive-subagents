@@ -139,6 +139,14 @@ export async function preflightStructuredOutput(input: unknown, cli: string | un
   }
 }
 
+export function assertManagedTools(toolAllowlist: string | null, grantSpawning: boolean): void {
+  if (toolAllowlist === null || grantSpawning || toolAllowlist.split(",").some(tool => tool.trim() === "subagent")) throw new Error("Managed workspace does not support unrestricted tools or nested spawning");
+}
+
+export function assertManagedRunner(cli: string | undefined, surface?: string): void {
+  if (surface || (cli && cli !== "pi") || process.env.PI_SUBAGENT === "1") throw new Error("Managed workspace requires a native Pi child without a pre-created surface or nested spawning");
+}
+
 export async function launchSubagent(
   params: LaunchRequest,
   ctx: LaunchContext,
@@ -156,7 +164,7 @@ export async function launchSubagent(
   const effectiveTools = agentDefs?.tools;
   const grantSpawning = !!(agentDefs?.subagentAgents && agentDefs.subagentAgents.length > 0);
   const toolAllowlist = buildSubagentToolAllowlist(effectiveTools, { grantSpawning });
-  if (params.workspace && (toolAllowlist === null || grantSpawning || toolAllowlist.split(",").some(tool => tool.trim() === "subagent"))) throw new Error("Managed workspace does not support unrestricted tools or nested spawning");
+  if (params.workspace) assertManagedTools(toolAllowlist, grantSpawning);
   const effectiveSkills = agentDefs?.skills;
   const effectiveThinking = agentDefs?.thinking;
   const effectiveInteractive = resolveEffectiveInteractive(params, agentDefs);
@@ -170,7 +178,7 @@ export async function launchSubagent(
   const { localAgentDir, effectiveAgentDir } = resolved;
   if (params.workspace !== undefined && (!params.workspace || (params.workspace.mode === "new" ? Object.keys(params.workspace).some(k => !["mode", "name"].includes(k)) || (params.workspace.name !== undefined && (typeof params.workspace.name !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(params.workspace.name))) : params.workspace.mode === "reuse" ? Object.keys(params.workspace).some(k => !["mode", "name", "access"].includes(k)) || typeof params.workspace.name !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(params.workspace.name) || (params.workspace.access !== undefined && !["write", "review"].includes(params.workspace.access)) : true))) throw new Error("Invalid workspace request or name");
   if (params.workspace?.mode === "reuse" && params.workspace.access === "review") assertReviewTools({ toolAllowlist }, deps.configuration.getToolExtensionPath);
-  if (params.workspace && (options?.surface || (agentDefs?.cli && agentDefs.cli !== "pi") || process.env.PI_SUBAGENT === "1" || agentDefs?.subagentAgents?.length)) throw new Error("Managed workspace requires a native Pi child without a pre-created surface or nested spawning");
+  if (params.workspace) assertManagedRunner(agentDefs?.cli, options?.surface);
   if (params.workspace?.mode === "reuse" && deps.backend.getMuxBackend() !== "rex") throw new Error("Managed workspace reuse requires numeric exit-probe evidence (Rex); no workspace was acquired");
   let workspace: WorkspaceBinding | undefined;
   let workspaceClaim: WorkspaceClaim | undefined;

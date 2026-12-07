@@ -6,7 +6,9 @@ import { assertLegacyQuestionReceiver, claimQuestionNotification, readQuestionSi
 import { openExistingDelegationTree, fenceDelegationTree, checkpointTreeSnapshot, fenceSubtreeStop, subtreeStopSnapshot, subtreeStopOwnerView, bindSubtreeStopChild, dispatchSubtreeChildWork, SubtreeWorkFencedError } from "./delegation-limits.ts";
 import { registerSubtreeOwner, recordSubtreePollExit } from "./tree-stop.ts";
 import { randomUUID } from "node:crypto";
-import { runHostCheck, inspectHostCheck } from "./host-checks.ts";
+import { runHostCheck, inspectHostCheck, discoverHostChecks } from "./host-checks.ts";
+import { workflowState, workflowPrompt } from "./workflow-info.ts";
+import { assertReviewTools } from "./workspace-lifecycle.ts";
 import { Box, Text, truncateToWidth, visibleWidth } from "@mariozechner/pi-tui";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -17,13 +19,14 @@ import {
   mkdirSync,
   copyFileSync,
   unlinkSync,
+  realpathSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import { SPAWNING_TOOLS, buildSubagentToolAllowlist, applySandboxToParts as applyLaunchSandboxToParts, buildPiPromptArgs, buildSubagentEnvParts } from "./launch-policy.ts";
 export { buildSubagentEnvParts } from "./launch-policy.ts";
-import { launchSubagent, preflightStructuredOutput, resolveEffectiveSessionMode, resolveLaunchBehavior, resolveEffectiveInteractive, type AgentDefaults, type SubagentSessionMode, type LaunchDependencies } from "./launch.ts";
+import { launchSubagent, preflightStructuredOutput, resolveEffectiveSessionMode, resolveLaunchBehavior, resolveEffectiveInteractive, assertManagedTools, assertManagedRunner, type AgentDefaults, type SubagentSessionMode, type LaunchDependencies } from "./launch.ts";
 import { createResumeSessionGuard, resumeSubagent, resolveResumeLaunchBehavior } from "./resume.ts";
-import { refuseWorkspaceResume } from "./workspaces.ts";
+import { refuseWorkspaceResume, inspectWorkspaceSource } from "./workspaces.ts";
 import { createLiveSubagentRuntime } from "./live-runtime.ts";
 import { captureStructuredResultSnapshot, createStructuredResultPublicationOwner, PublicationSupersededError, publishWatchedResult } from "./results.ts";
 import { canonicalResultSessionPath, captureCliTranscript, watchSubagent as watchRuntimeSubagent, type RunningSubagent, type SubagentResult, type WatcherDependencies } from "./runtime.ts";
@@ -1021,6 +1024,10 @@ function watchSubagent(running: RunningSubagent, signal: AbortSignal, captureBef
 }
 
 export default function subagentsExtension(pi: ExtensionAPI) {
+  if (process.env.PI_SUBAGENT !== "1") pi.on("before_agent_start", (event, ctx) => {
+    const systemPrompt = workflowPrompt(event.systemPrompt, ctx as any);
+    return systemPrompt === undefined ? undefined : { systemPrompt };
+  });
   const newResultOwner = () => createStructuredResultPublicationOwner({
     send: message => pi.sendMessage(message, { triggerTurn: true, deliverAs: "steer" }),
     diagnose: operation => console.error(`Subagent ${operation}; validator cleanup may be uncertain.`),
@@ -1147,6 +1154,53 @@ export default function subagentsExtension(pi: ExtensionAPI) {
     parameters: Type.Object({ name: Type.Optional(Type.String({ description: "Exact display name" })) }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const details = liveRuntime.inspect(ctx.sessionManager.getSessionId(), params.name);
+      return { content: [{ type: "text", text: JSON.stringify(details) }], details };
+    },
+  });
+
+  if (process.env.PI_SUBAGENT !== "1") pi.registerTool({
+    name: "subagent_workspace_info",
+    label: "Managed workspace discovery",
+    description: "Read-only discovery of trusted project opt-in, resolved managed roles and configured checks. No workspace or check is created or run.",
+    parameters: Type.Object({ cwd: Type.Optional(Type.String({ description: "Selected source root; must match this trusted session root" })) }, { additionalProperties: false }),
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      const details: any = { eligibility: "unavailable", optIn: "unavailable", readiness: "blocked", blockers: [], checks: { status: "unavailable" }, roles: [] };
+      try {
+        const state = workflowState(ctx as any, params.cwd ?? ctx.cwd);
+        details.optIn = state.status;
+        if (state.status === "absent") { details.eligibility = "disabled"; details.blockers.push("Workflow opt-in absent; create .pi/subagent-workflow.json and trust this project to enable it"); return { content: [{ type: "text", text: JSON.stringify(details) }], details }; }
+        const root = state.root!;
+        if (realpathSync(process.cwd()) !== root) throw new Error("Resolved agent profiles require the process and trusted session root to match; reopen at the source root");
+        details.root = root;
+        details.eligibility = details.optIn === "enabled" ? "project-opted-in" : "disabled";
+        try { details.checks = { status: "available", definitions: discoverHostChecks(root) }; }
+        catch (error: any) { details.checks = { status: "unavailable", reason: error?.code === "ENOENT" ? "Missing .pi/subagent-checks.json; configure trusted checks" : error instanceof SyntaxError ? "Malformed .pi/subagent-checks.json; fix JSON" : `Cannot read or validate trusted checks: ${error?.code || error?.message || "unavailable"}` }; }
+        details.roles = discoverAgentDefinitions().map(({ name }) => {
+          try {
+            const profile = loadAgentDefaults(name);
+            if (!profile) throw new Error("No resolved profile for this launch name");
+            const grant = !!profile.subagentAgents?.length;
+            const tools = buildSubagentToolAllowlist(profile.tools, { grantSpawning: grant });
+            assertManagedTools(tools, grant);
+            assertManagedRunner(profile.cli);
+            let review: string = "compatible";
+            try { assertReviewTools({ toolAllowlist: tools }, getToolExtensionPath); } catch (error: any) { review = error.message; }
+            // A managed write claim permits ownership; it does not imply the
+            // resolved child can edit files. Do not infer that from bash alone.
+            const implementation = tools!.split(",").some(tool => ["write", "edit"].includes(tool.trim())) ? "compatible" : "Requires native write or edit tool; bash-only and read-only profiles are not implementation-capable";
+            return { name, write: "compatible", implementation, review };
+          } catch (error: any) { return { name, write: error?.message || "profile unavailable", implementation: "incompatible", review: "incompatible" }; }
+        });
+        if (state.status !== "enabled") details.blockers.push("Workflow opt-in is disabled");
+        try { inspectWorkspaceSource(root); } catch (error: any) { details.blockers.push(`Repository prerequisite: ${error?.message || "unavailable"}`); }
+        if (!ctx.sessionManager?.getSessionFile()) details.blockers.push("Start a persistent parent session before delegating");
+        const backend = getMuxBackend(); details.backend = backend;
+        if (backend !== "rex") details.blockers.push("Rex backend is required for retained-workspace review; open this parent in a supported Rex session");
+        if (details.checks.status !== "available" || !Object.keys(details.checks.definitions).length) details.blockers.push("Configure at least one trusted host check in .pi/subagent-checks.json");
+        if (!details.roles.some((r: any) => r.implementation === "compatible")) details.blockers.push("No compatible managed implementer role with native edit or write; configure a restricted native nonspawning profile");
+        if (!details.roles.some((r: any) => r.review === "compatible")) details.blockers.push("No compatible read-only reviewer role; configure a restricted native nonspawning profile");
+        details.readiness = details.blockers.length ? "blocked" : "ready";
+      } catch (error: any) { details.blocker = error?.message || "Workflow discovery unavailable; inspect project trust and configuration"; details.blockers.push(details.blocker); }
       return { content: [{ type: "text", text: JSON.stringify(details) }], details };
     },
   });

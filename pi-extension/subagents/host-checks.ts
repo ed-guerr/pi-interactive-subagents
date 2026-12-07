@@ -16,8 +16,8 @@ export function assertCheckTrust(ctx: { cwd: string; isProjectTrusted?: () => bo
   if (root !== chosen) throw new Error("Host checks require the selected source root to match the current session root; open and trust a parent session at that root");
   return root;
 }
-function readConfig(root: string, id: string) {
-  if (!namePattern.test(id)) throw new Error("Invalid check name");
+function readConfig(root: string, id?: string) {
+  if (id !== undefined && !namePattern.test(id)) throw new Error("Invalid check name");
   const dir = join(root, ".pi"), path = join(dir, "subagent-checks.json");
   const ds = lstatSync(dir);
   if (!ds.isDirectory() || ds.isSymbolicLink()) throw new Error(`Unsafe host check configuration directory: ${dir}`);
@@ -36,8 +36,11 @@ function readConfig(root: string, id: string) {
   for (const [name, value] of Object.entries(doc.checks) as [string, any][]) {
     if (!namePattern.test(name) || !exact(value, ["command", "cwd", "timeoutMs"]) || !Array.isArray(value.command) || value.command.length < 1 || value.command.length > 128 || value.command.some((s: unknown) => typeof s !== "string" || !s.length || Buffer.byteLength(s) > 4096 || s.includes("\0")) || typeof value.cwd !== "string" || !value.cwd || value.cwd.length > 4096 || isAbsolute(value.cwd) || value.cwd.split("/").includes("..") || value.cwd.includes("\0") || !Number.isInteger(value.timeoutMs) || value.timeoutMs < 1 || value.timeoutMs > 300000) throw new Error(`Invalid host check definition ${name} in ${path}`);
   }
-  if (!Object.hasOwn(doc.checks, id)) throw new Error(`Host check ${id} not configured in ${path}`);
-  return { definition: doc.checks[id] as { command: string[]; cwd: string; timeoutMs: number }, configPath: path, configHash: createHash("sha256").update(raw).digest("hex") };
+  if (id !== undefined && !Object.hasOwn(doc.checks, id)) throw new Error(`Host check ${id} not configured in ${path}`);
+  return { definition: id === undefined ? undefined : doc.checks[id] as { command: string[]; cwd: string; timeoutMs: number }, checks: doc.checks as Record<string, { command: string[]; cwd: string; timeoutMs: number }>, configPath: path, configHash: createHash("sha256").update(raw).digest("hex") };
+}
+export function discoverHostChecks(root: string) {
+  return readConfig(root).checks;
 }
 function observeConfig(root: string, id: string): { state: "available"; hash: string } | { state: "unavailable"; reason: string } {
   try { return { state: "available", hash: readConfig(root, id).configHash }; }
@@ -144,6 +147,7 @@ export async function runHostCheck(input: { ctx: { cwd: string; isProjectTrusted
     const message = cause instanceof Error && /^(Invalid check name|Invalid host check|Host check .*not configured|Unsafe host check|Safe host check)/.test(cause.message) ? cause.message : "missing, malformed, or unreadable";
     throw new Error(`Cannot load trusted host checks from ${join(root, ".pi", "subagent-checks.json")}: ${message}`, { cause });
   }
+  if (!config.definition) throw new Error("Host check definition unavailable");
   if (input.signal?.aborted) throw new Error("Host check cancelled before acquisition");
   const attempt = randomBytes(16).toString("hex");
   // Session is an identity, not a child session; the parent directory already exists.

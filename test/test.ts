@@ -5662,8 +5662,8 @@ describe("launchSubagent characterization", () => {
         if (mode === "fork") assert.match(contents, /Here is my plan/);
         const signal = new AbortController().signal;
         const result = await watchSubagent(running, signal, {
-          getExitProbe: () => null, getModuleAbortSignal: () => signal,
-          pollForExit: async () => ({ exitCode: 0 }), observeRunningSubagent: () => {},
+          getExitProbe: () => backend === "rex" ? () => 0 : null, getModuleAbortSignal: () => signal,
+          pollForExit: async () => ({ exitCode: 0, ...(backend === "rex" ? { completionEvidence: "exit-probe" as const } : {}) }), observeRunningSubagent: () => {},
           deliverPendingQuestion: () => {}, readScreen: () => "", copyClaudeSession: () => ({ state: "missing" }),
           closeSurface: () => {}, remove: () => {}, release: () => {},
         });
@@ -8733,6 +8733,176 @@ describe("compaction-watch.ts", () => {
   });
 });
 
+// Regression contract for the misty-forest failure: provider outcome is not
+// process-exit evidence. Real poller + watcher + persisted admission bookkeeping;
+// only the Rex process probe is controlled. No live models, panes or home config.
+describe("provider-error settlement regression", { timeout: 5000 }, () => {
+  let dir: string;
+  const providerError = "400: request exceeds the context window: prompt + max tokens exceeds context";
+  beforeEach(() => { dir = realpathSync(mkdtempSync(join(tmpdir(), "provider-settlement-"))); });
+  afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
+
+  function sidecar(session: string) {
+    writeFileSync(session + ".exit", JSON.stringify({ type: "error", stopReason: "error", errorMessage: providerError }));
+  }
+  async function poller() { return (await import("../pi-extension/subagents/mux.ts")).pollForExit; }
+  function child(index: number) {
+    const events: string[] = [];
+    const controller = new AbortController();
+    const running: import("../pi-extension/subagents/runtime.ts").RunningSubagent = {
+      id: `child-${index}`, name: `builder-${index}`, task: "fixture", surface: `synthetic-pane-${index}`,
+      startTime: Date.now(), sessionFile: join(dir, `child-${index}.jsonl`),
+      onePhase: true, interactive: false, statusState: createStatusState({ source: "pi", startTimeMs: Date.now() }),
+    };
+    // Minimal persisted ownership fixture at the releaseWorkspaceClaim boundary.
+    const directory = join(dir, `workspace-${index}`); mkdirSync(directory, { mode: 0o700 });
+    running.workspaceClaim = { version: 1, directory, name: running.name, access: "write", attempt: index.toString(16).padStart(32, "0"), session: running.sessionFile };
+    writeFileSync(join(directory, "state.json"), JSON.stringify({ version: 1, claims: [running.workspaceClaim] }), { mode: 0o600 });
+    const deps: import("../pi-extension/subagents/runtime.ts").WatcherDependencies = {
+      getExitProbe: () => () => 0,
+      getModuleAbortSignal: () => controller.signal,
+      pollForExit: async () => { throw new Error("poller must be configured"); },
+      observeRunningSubagent() {}, deliverPendingQuestion() {},
+      readScreen: () => "", copyClaudeSession: () => ({ state: "missing" }),
+      closeSurface: () => { events.push("close"); },
+      remove: () => { events.push("remove"); }, release: () => { events.push("release-watcher"); },
+    };
+    return { running, deps, events, controller };
+  }
+  async function tree() {
+    const limits = await import("../pi-extension/subagents/delegation-limits.ts");
+    mkdirSync(join(dir, ".pi"));
+    writeFileSync(join(dir, ".pi/subagent-limits.json"), JSON.stringify({ version: 1, maxActive: 3, maxDepth: 1, maxTotalLaunches: 5 }));
+    const parent = join(dir, "parent.jsonl"); writeFileSync(parent, "");
+    const opened = await limits.openDelegationTree({ cwd: dir, sessionFile: parent });
+    assert.ok(opened);
+    return { limits, opened };
+  }
+
+  it("keeps provider failure metadata AND authoritative numeric exit evidence", async () => {
+    const poll = await poller();
+    for (const code of [0, 7]) {
+      const sessionFile = join(dir, `exit-${code}`); sidecar(sessionFile);
+      let probes = 0;
+      const result = await poll("synthetic-pane", new AbortController().signal, {
+        interval: 1, sessionFile, exitProbe: () => { probes++; return code; },
+      }, async () => "");
+      assert.ok(probes > 0, "error sidecar must not bypass the process-exit probe");
+      assert.equal(result.completionEvidence, "exit-probe");
+      assert.equal(result.exitCode, code, "OS exit code must not be replaced with synthetic provider code 1");
+      assert.equal(result.errorMessage, providerError, "a zero OS exit must not erase the provider failure");
+    }
+  });
+
+  it("waits through a running process after the error sidecar before settling", async () => {
+    const poll = await poller(), f = child(1); sidecar(f.running.sessionFile);
+    let exited = false, ticks = 0;
+    const result = await poll(f.running.surface, f.controller.signal, {
+      interval: 1, sessionFile: f.running.sessionFile,
+      exitProbe: () => exited ? 0 : "running",
+      onTick: () => { ticks++; exited = true; },
+    }, async () => "");
+    assert.equal(ticks, 1, "must observe running state before the controlled exit transition");
+    assert.equal(result.completionEvidence, "exit-probe");
+    assert.equal(result.errorMessage, providerError);
+  });
+
+  it("tolerates observing the legacy sidecar between file creation and completed JSON write", async () => {
+    const poll = await poller(), f = child(1);
+    writeFileSync(f.running.sessionFile + ".exit", "{");
+    let exited = false;
+    const result = await poll(f.running.surface, f.controller.signal, {
+      interval: 1, sessionFile: f.running.sessionFile,
+      exitProbe: () => exited ? 0 : "running",
+      onTick: () => { sidecar(f.running.sessionFile); exited = true; },
+    }, async () => "");
+    assert.equal(result.completionEvidence, "exit-probe");
+    assert.equal(result.errorMessage, providerError);
+  });
+
+  it("retains tracking and the pane when provider outcome has no confirmed process exit", async () => {
+    const f = child(1);
+    // Boundary fixture: whatever the poller's deadline/fallback policy, weak
+    // provider evidence must never destroy the remaining means of reconciliation.
+    f.deps.pollForExit = async () => ({ reason: "error", exitCode: 1, errorMessage: providerError });
+    await watchSubagent(f.running, f.controller.signal, f.deps);
+    assert.ok(!f.events.includes("close"), "must preserve the process-exit evidence source");
+    assert.ok(!f.events.includes("remove"), "must preserve control/inspection identity");
+    assert.equal(f.running.trackingState, "retained-uncertain");
+    assert.equal(JSON.parse(readFileSync(join(f.running.workspaceClaim!.directory, "state.json"), "utf8")).claims.length, 1);
+  });
+
+  it("retains uncertain exits and durable provider evidence at the confirmation deadline", async () => {
+    const poll = await poller();
+    for (const [index, probeResult] of ["running", "unknown", NaN].entries()) {
+      const f = child(index + 1); sidecar(f.running.sessionFile);
+      let probes = 0, screens = 0;
+      f.deps.getExitProbe = () => () => { probes++; return probeResult as any; };
+      f.deps.pollForExit = (surface, signal, options) => poll(surface, signal, { ...options, exitConfirmationTimeoutMs: 0 }, async () => { screens++; return "__SUBAGENT_DONE_0__"; });
+      const result = await watchSubagent(f.running, f.controller.signal, f.deps);
+      assert.match(result.error!, /exit remains unconfirmed.*retained/);
+      assert.equal(result.errorMessage, providerError);
+      assert.equal(f.running.trackingState, "retained-uncertain");
+      assert.deepEqual(f.events, ["release-watcher"]);
+      assert.equal(probes, 1); assert.equal(screens, 0, "screen sentinel must not override unconfirmed process state");
+      assert.equal(existsSync(f.running.sessionFile + ".exit"), true);
+      assert.equal(JSON.parse(readFileSync(join(f.running.workspaceClaim!.directory, "state.json"), "utf8")).claims.length, 1);
+    }
+  });
+
+  it("cancels while awaiting exit without removing tracking, claims or provider evidence", async () => {
+    const poll = await poller(), f = child(1); sidecar(f.running.sessionFile);
+    f.deps.getExitProbe = () => () => "running";
+    f.deps.observeRunningSubagent = () => f.controller.abort();
+    f.deps.pollForExit = (surface, signal, options) => poll(surface, signal, options, async () => "");
+    const result = await watchSubagent(f.running, f.controller.signal, f.deps);
+    assert.equal(result.error, "cancelled");
+    assert.equal(f.running.trackingState, "retained-uncertain");
+    assert.deepEqual(f.events, ["release-watcher"]);
+    assert.equal(existsSync(f.running.sessionFile + ".exit"), true);
+    assert.equal(JSON.parse(readFileSync(join(f.running.workspaceClaim!.directory, "state.json"), "utf8")).claims.length, 1);
+  });
+
+  it("frees all three failed builders' active slots after confirmed exits without editing pinned limits", async () => {
+    const poll = await poller(), { limits, opened } = await tree();
+    const children = [child(1), child(2), child(3)];
+    for (const f of children) {
+      f.running.delegationReservation = await limits.reserveDelegation(opened, {
+        childSession: f.running.sessionFile, attempt: f.running.id, depth: 1,
+      });
+      sidecar(f.running.sessionFile);
+      f.deps.pollForExit = (surface, signal, options) => poll(surface, signal, { ...options, interval: 1 }, async () => "");
+    }
+    await assert.rejects(limits.reserveDelegation(opened, { childSession: join(dir, "blocked"), attempt: "blocked", depth: 1 }), /active limit/);
+    const results = await Promise.all(children.map(f => watchSubagent(f.running, f.controller.signal, f.deps)));
+    const { publishWatchedResult, readAttemptResult } = await import("../pi-extension/subagents/results.ts");
+    const state = JSON.parse(readFileSync(join(opened.directory, "state.json"), "utf8"));
+    assert.equal(state.attempts.filter((a: any) => a.active).length, 0, "provider failure must not strand three confirmed-exited attempts");
+    assert.equal(state.policy.maxActive, 3, "must not widen policy to hide the leak");
+    for (let i = 0; i < children.length; i++) {
+      assert.equal(results[i].errorMessage, providerError);
+      const publication = publishWatchedResult(children[i].running, results[i], { resumed: false }, () => {});
+      const evidence = readAttemptResult(publication.resultRef, children[i].running);
+      assert.equal(evidence.outcome, "failed", "graceful OS exit 0 must not publish provider success");
+      assert.equal(evidence.failure, "provider"); assert.equal(evidence.process.reportedExitCode, 0);
+      assert.equal(children[i].events.filter(e => e === "close").length, 1);
+      assert.equal(children[i].events.filter(e => e === "remove").length, 1);
+      assert.equal(JSON.parse(readFileSync(join(children[i].running.workspaceClaim!.directory, "state.json"), "utf8")).claims.length, 0);
+      assert.equal(existsSync(children[i].running.sessionFile + ".exit"), false);
+    }
+    await limits.reserveDelegation(opened, { childSession: join(dir, "replacement"), attempt: "replacement", depth: 1 });
+  });
+
+  it("still charges failed settled attempts against the cumulative launch budget", async () => {
+    const { limits, opened } = await tree();
+    for (let i = 1; i <= 5; i++) {
+      const reservation = await limits.reserveDelegation(opened, { childSession: join(dir, `budget-${i}`), attempt: `budget-${i}`, depth: 1 });
+      await limits.finishDelegation(reservation);
+    }
+    await assert.rejects(limits.reserveDelegation(opened, { childSession: join(dir, "sixth"), attempt: "sixth", depth: 1 }), /total launch limit/);
+  });
+});
+
 describe("watchSubagent characterization", () => {
   let dir: string;
   let dirs: string[];
@@ -8756,7 +8926,7 @@ describe("watchSubagent characterization", () => {
         assert.equal(options.exitProbe, running.onePhase ? probe : undefined);
         events.push(options.exitProbe === probe ? "one-phase" : "shell");
         options.onTick();
-        return { exitCode: 0 };
+        return { exitCode: 0, ...(options.exitProbe ? { completionEvidence: "exit-probe" } : {}) };
       },
       observeRunningSubagent: () => events.push("activity"),
       deliverPendingQuestion: () => events.push("question"),
@@ -8785,7 +8955,12 @@ describe("watchSubagent characterization", () => {
     assert.equal(fromHook.reason, "sentinel"); assert.equal(fromHook.completionEvidence, undefined);
     const session = join(dir, "sidecar"); writeFileSync(session + ".exit", JSON.stringify({ type: "error" }));
     const fromSidecar = await pollForExit("surface", signal, { interval: 1, sessionFile: session, exitProbe: () => 0 }, screen);
-    assert.equal(fromSidecar.reason, "error"); assert.equal(fromSidecar.completionEvidence, undefined);
+    assert.equal(fromSidecar.reason, "error"); assert.equal(fromSidecar.completionEvidence, "exit-probe");
+    assert.equal(fromSidecar.exitCode, 0); assert.ok(fromSidecar.errorMessage);
+    // No-probe backends retain legacy outcome-only behavior, never exit proof.
+    writeFileSync(session + ".exit", JSON.stringify({ type: "error" }));
+    const legacySidecar = await pollForExit("surface", signal, { interval: 1, sessionFile: session }, screen);
+    assert.equal(legacySidecar.reason, "error"); assert.equal(legacySidecar.completionEvidence, undefined);
     const invalid = await pollForExit("surface", signal, { interval: 1, exitProbe: () => NaN }, screen);
     assert.equal(invalid.completionEvidence, undefined);
   });

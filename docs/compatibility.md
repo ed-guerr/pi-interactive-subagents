@@ -35,6 +35,8 @@ The tmux path splits a shell, waits for readiness, then types the command. The s
 
 Rex uses a one-phase launch: `rex split --keep-open -- bash <script>`. The script is the pane program and exits with the agent's code. The extension reads `process.last_exit` as its numeric exit probe; a screen sentinel remains a legacy fallback. Resume uses the same strategy. Legacy screen evidence is weaker than the numeric exit evidence required to release managed reservations; do not equate the two.
 
+A provider-error sidecar describes agent outcome, not process exit. For one-phase children the watcher preserves that error and uses a 30-second grace period for numeric exit confirmation, plus bounded backend-probe latency; a zero process exit does not turn a provider failure into success. Confirmed exit permits normal reservation/claim release. If confirmation remains unavailable, the watcher retains the pane, tracking and ownership as uncertain rather than closing the pane or freeing slots. Inspect and reconcile the retained attempt; do not raise limits or clear claims to bypass uncertainty. This does not automatically repair previously stranded attempts.
+
 Both backends rebalance panes after spawn/exit, with debouncing. Rex equalizes pure horizontal tiled chains using `session.view` and `session.resize_pane`; vertical/mixed user layouts are left alone. tmux uses `SUBAGENT_TMUX_LAYOUT` in `pi-extension/subagents/tmux.ts`, default `even-horizontal` (other tmux named layouts may be selected).
 
 ## Tool access and extension contracts

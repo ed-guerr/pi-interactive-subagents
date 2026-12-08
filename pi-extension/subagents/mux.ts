@@ -223,6 +223,9 @@ export interface PollOptions {
    * falls back to it (crash path).
    */
   exitProbe?: ExitProbe;
+  /** Grace after a sidecar outcome to confirm one-phase exit (default 30s).
+   * Expiry returns weak outcome evidence; the watcher must retain ownership. */
+  exitConfirmationTimeoutMs?: number;
 }
 
 function interpretExitSidecar(data: any): PollResult {
@@ -237,11 +240,9 @@ function interpretExitSidecar(data: any): PollResult {
 }
 
 /**
- * Poll until the subagent exits. Backend-agnostic:
- *   1. `.exit` sidecar file (written by the error path) — fastest
- *   2. Claude sentinel file (written by the plugin Stop hook)
- *   3. optional exit probe (rex pane program's last_exit)
- *   4. terminal screen sentinel `__SUBAGENT_DONE_(\d+)__` — crash detection
+ * Sidecars describe agent outcome, not process exit. For one-phase surfaces,
+ * retain that outcome while awaiting the authoritative numeric exit probe.
+ * Without a probe, preserve legacy sidecar/hook/screen completion behavior.
  */
 export async function pollForExit(
   surface: string,
@@ -250,26 +251,42 @@ export async function pollForExit(
   screenReader: (surface: string, lines: number) => Promise<string> = readScreenAsync,
 ): Promise<PollResult> {
   const start = Date.now();
+  const confirmationTimeout = options.exitConfirmationTimeoutMs ?? 30_000;
+  if (!Number.isSafeInteger(confirmationTimeout) || confirmationTimeout < 0) throw new Error("Invalid exit confirmation timeout");
+  let pendingSidecar: PollResult | undefined;
+  let sidecarObservedAt = 0;
+  function readSidecar(): PollResult | undefined {
+    if (!options.sessionFile || pendingSidecar) return pendingSidecar;
+    const exitFile = `${options.sessionFile}.exit`;
+    let data: unknown;
+    try { data = JSON.parse(readFileSync(exitFile, "utf-8")); }
+    catch (cause: any) {
+      // The legacy writer creates then writes this file in place. An observer
+      // can see incomplete JSON; leave it intact for the next tick/session fallback.
+      if (cause?.code === "ENOENT" || cause instanceof SyntaxError) return undefined;
+      throw new Error(`Cannot read subagent outcome sidecar ${exitFile}; process exit is uncertain; inspect retained attempt`, { cause });
+    }
+    const outcome = interpretExitSidecar(data);
+    if (!options.exitProbe) {
+      rmSync(exitFile, { force: true });
+      return outcome;
+    }
+    // Leave durable evidence in place if confirmation times out or is cancelled.
+    pendingSidecar = outcome;
+    sidecarObservedAt = Date.now();
+    return outcome;
+  }
 
   for (;;) {
     if (signal.aborted) {
       throw new Error("Aborted while waiting for subagent to finish");
     }
 
-    // Fast path: check for .exit sidecar file (written by the error path)
-    if (options.sessionFile) {
-      try {
-        const exitFile = `${options.sessionFile}.exit`;
-        if (existsSync(exitFile)) {
-          const data = JSON.parse(readFileSync(exitFile, "utf-8"));
-          rmSync(exitFile, { force: true });
-          return interpretExitSidecar(data);
-        }
-      } catch {}
-    }
+    const outcome = readSidecar();
+    if (outcome && !options.exitProbe) return outcome;
 
     // Check Claude sentinel file (written by plugin Stop hook)
-    if (options.sentinelFile) {
+    if (!pendingSidecar && options.sentinelFile) {
       try {
         if (existsSync(options.sentinelFile)) {
           return { reason: "sentinel", exitCode: 0 };
@@ -280,10 +297,12 @@ export async function pollForExit(
     // Authoritative exit probe (one-phase rex surfaces)
     if (options.exitProbe) {
       const probed = options.exitProbe(surface);
-      if (typeof probed === "number") {
-        return { reason: "sentinel", exitCode: probed, ...(Number.isSafeInteger(probed) ? { completionEvidence: "exit-probe" as const } : {}) };
+      if (typeof probed === "number" && (!pendingSidecar || Number.isSafeInteger(probed))) {
+        if (pendingSidecar) rmSync(`${options.sessionFile}.exit`, { force: true });
+        return { ...(pendingSidecar ?? { reason: "sentinel" as const }), exitCode: probed, ...(Number.isSafeInteger(probed) ? { completionEvidence: "exit-probe" as const } : {}) };
       }
-      if (probed === "running") {
+      if (pendingSidecar && Date.now() - sidecarObservedAt >= confirmationTimeout) return pendingSidecar;
+      if (probed === "running" || pendingSidecar) {
         // Still running — the probe is authoritative for this tick.
         const elapsed = Math.floor((Date.now() - start) / 1000);
         options.onTick?.(elapsed);
@@ -301,17 +320,8 @@ export async function pollForExit(
         return { reason: "sentinel", exitCode: parseInt(match[1], 10) };
       }
     } catch {
-      // Surface may have been destroyed — check if .exit file appeared in the meantime
-      if (options.sessionFile) {
-        try {
-          const exitFile = `${options.sessionFile}.exit`;
-          if (existsSync(exitFile)) {
-            const data = JSON.parse(readFileSync(exitFile, "utf-8"));
-            rmSync(exitFile, { force: true });
-            return interpretExitSidecar(data);
-          }
-        } catch {}
-      }
+      // The next iteration reads any newly published sidecar through the same
+      // confirmation path; a screen-read failure is never process-exit proof.
     }
 
     const elapsed = Math.floor((Date.now() - start) / 1000);

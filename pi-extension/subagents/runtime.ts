@@ -195,6 +195,7 @@ export async function watchSubagent(
   let removedBySelf = false;
   let confirmedExit = false;
   let resultCode: number | undefined;
+  let outcomeError: string | undefined;
   let captureAttempted = false;
   const capture = () => { if (!captureAttempted) { captureAttempted = true; deps.captureBeforeRelease?.(); } };
   const isCurrent = () => deps.isCurrent?.() !== false;
@@ -221,10 +222,14 @@ export async function watchSubagent(
       },
     });
 
+    outcomeError = result.errorMessage;
     if (!isCurrent()) throw new Error("Watcher attempt superseded; ownership retained by current attempt");
     if (running.trackingState === "retained-uncertain" || signal.aborted) throw new Error("Watcher abandoned before completion");
     confirmedExit = !!running.onePhase && result.completionEvidence === "exit-probe" && Number.isSafeInteger(result.exitCode);
     if (confirmedExit) resultCode = result.exitCode;
+    if (!running.cli && (running.onePhase || running.delegationReservation || running.workspaceClaim) && !confirmedExit) {
+      throw new Error(`Subagent ${JSON.stringify(name)} process exit remains unconfirmed; pane, tracking and ownership retained. Inspect the retained attempt before resume or replacement; no automatic retry.`);
+    }
     const elapsed = Math.floor((Date.now() - startTime) / 1000);
     // Structured attempt evidence must not be read after managed release can
     // admit another writer. A failed read is not replaced by a later one.
@@ -340,6 +345,7 @@ export async function watchSubagent(
         ...(confirmedExit ? { reportedExitCode: resultCode } : {}),
         elapsed: Math.floor((Date.now() - startTime) / 1000),
         error: "cancelled",
+        ...(outcomeError ? { errorMessage: outcomeError } : {}),
         sessionFile,
       };
     }
@@ -351,6 +357,7 @@ export async function watchSubagent(
       exitCode: confirmedExit ? resultCode! : 1,
       elapsed: Math.floor((Date.now() - startTime) / 1000),
       error: err?.message ?? String(err),
+      ...(outcomeError ? { errorMessage: outcomeError } : {}),
       ...(confirmedExit ? { reportedExitCode: resultCode } : {}),
     };
   } finally {

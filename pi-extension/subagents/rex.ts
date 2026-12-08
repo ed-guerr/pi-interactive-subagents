@@ -470,30 +470,45 @@ export function closeSurface(surface: string): void {
 
 // ── Exit probing (Phase 3) ──
 
-/**
- * The pane program's exit code, or null while it is still running.
- * Only meaningful for one-phase surfaces (spawnSurfaceFromScript), where
- * the launch script is the pane's own program; returns null otherwise so
- * callers fall back to the screen sentinel.
- */
-export function readExitCode(surface: string): number | null {
+/** One-phase pane-program evidence. Missing panes are not process exits;
+ * infrastructure and malformed responses remain actionable probe failures. */
+export function readExitCode(surface: string): number | "running" | "unknown" | "missing" {
+  let out: string;
   try {
-    const out = execFileSync(
+    out = execFileSync(
       "rex",
       ["-s", surface, "block", "call", "-b", surface, "process"],
-      { encoding: "utf8", timeout: REX_TIMEOUT_MS },
+      { encoding: "utf8", timeout: REX_TIMEOUT_MS, stdio: ["ignore", "pipe", "pipe"] },
     );
-    const state = JSON.parse(out) as {
-      last_exit?: { exit_code?: number } | null;
-    };
-    if (state.last_exit && typeof state.last_exit.exit_code === "number") {
-      return state.last_exit.exit_code;
-    }
-    return null;
-  } catch {
-    // Block gone or call failed — caller falls back to screen scraping.
-    return null;
+  } catch (cause: any) {
+    // Only exact requested-block absence diagnostics establish absence.
+    // ENOENT can mean the executable is missing, not that the pane is gone.
+    const prefix = `block target ${JSON.stringify(surface)} not found: `;
+    const absent = `no open block has ID ${JSON.stringify(surface)}`;
+    const stderr = typeof cause?.stderr === "string" ? cause.stderr : "";
+    if (stderr.split("\n").some(line => {
+      const diagnostic = line.trim().replace(/^Error: /, "");
+      return diagnostic === prefix + absent || diagnostic === prefix + "session scope: " + absent;
+    })) return "missing";
+    throw new Error(`Rex process probe unavailable for ${JSON.stringify(surface)}; inspect CLI/backend connectivity`, { cause });
   }
+  let state: any;
+  try { state = JSON.parse(out); }
+  catch (cause) { throw new Error(`Malformed Rex process JSON for ${JSON.stringify(surface)}`, { cause }); }
+  if (!state || typeof state !== "object" || Array.isArray(state) || !Object.hasOwn(state, "last_exit")) {
+    throw new Error(`Malformed Rex process response for ${JSON.stringify(surface)}: missing last_exit`);
+  }
+  if (state.last_exit !== null) {
+    if (!state.last_exit || typeof state.last_exit !== "object" || Array.isArray(state.last_exit) || !Number.isSafeInteger(state.last_exit.exit_code)) {
+      throw new Error(`Malformed Rex process exit code for ${JSON.stringify(surface)}: expected a safe integer`);
+    }
+    return state.last_exit.exit_code;
+  }
+  if (state.child === null || state.child === undefined) return "unknown";
+  if (typeof state.child !== "object" || Array.isArray(state.child) || !Number.isSafeInteger(state.child.pid) || state.child.pid <= 0) {
+    throw new Error(`Malformed Rex child process for ${JSON.stringify(surface)}: expected a positive pid`);
+  }
+  return "running";
 }
 
 /** Test hook. */

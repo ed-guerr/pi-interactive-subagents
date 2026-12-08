@@ -33,7 +33,7 @@ Ask Pi to delegate, or use `/subagent scout Analyze the auth module`. The equiva
 subagent({ agent: "scout", name: "auth-review", task: "Analyze the auth module" });
 ```
 
-Spawns return immediately. Children run in separate panes; results arrive as notifications that trigger a parent turn. No polling is needed. The widget distinguishes active watchers from retained uncertain attempts. An agent configured to stay open does not send a final completion merely because one turn ended.
+Spawns return immediately. Children run in separate panes; results arrive as notifications that trigger a parent turn. No polling is needed. The widget distinguishes active watchers from retained uncertain attempts. Rex one-phase watchers stop active polling after a 60-second continuous observation-loss grace, retaining uncertain ownership rather than assuming a missing pane exited successfully. An agent configured to stay open does not send a final completion merely because one turn ended. To hide uncertain rows, use `/subagents dismiss <name>` or `/subagents dismiss --all`; `/subagents show dismissed` restores them. Dismissing the last visible row removes the widget, not retained ownership. See [display-only dismissal](docs/lifecycle.md#dismiss-uncertain-widget-rows).
 
 ### Compatibility and defaults
 

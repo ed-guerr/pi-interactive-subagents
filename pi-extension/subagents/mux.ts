@@ -200,10 +200,11 @@ export function closeSurface(surface: string): void {
  * Returns:
  *   number    — the pane program has exited with this code
  *   "running" — the pane program is still running
- *   "unknown" — the probe failed (block gone); caller should fall back to
- *               the screen sentinel
+ *   "unknown" — no child/exit evidence; fall back to screen observation
+ *   "missing" — requested pane is confirmed absent, not proof of process exit
+ * Infrastructure/malformed responses may throw; polling allows bounded recovery.
  */
-export type ExitProbe = (surface: string) => number | "running" | "unknown";
+export type ExitProbe = (surface: string) => number | "running" | "unknown" | "missing";
 
 export function getExitProbe(): ExitProbe | null {
   return getMuxBackend() === "rex" ? rexReadExitCode : null;
@@ -219,8 +220,8 @@ export interface PollOptions {
   /**
    * Optional authoritative exit-code probe for one-phase surfaces (rex).
    * When set and the pane program has exited, its code is returned without
-   * screen scraping. "running" skips the scrape for the tick; "unknown"
-   * falls back to it (crash path).
+   * screen scraping. "running" skips the scrape for the tick. Other states
+   * and probe failures try screen observation; continuous loss has a 60s grace.
    */
   exitProbe?: ExitProbe;
   /** Grace after a sidecar outcome to confirm one-phase exit (default 30s).
@@ -255,6 +256,10 @@ export async function pollForExit(
   if (!Number.isSafeInteger(confirmationTimeout) || confirmationTimeout < 0) throw new Error("Invalid exit confirmation timeout");
   let pendingSidecar: PollResult | undefined;
   let sidecarObservedAt = 0;
+  let observationLostAt: number | undefined;
+  let observationFailure = "process observation unavailable";
+  let observationCause: unknown;
+  const failureSummary = (cause: unknown) => cause instanceof Error ? cause.message.split("\n")[0].slice(0, 240) : "unknown observation failure";
   function readSidecar(): PollResult | undefined {
     if (!options.sessionFile || pendingSidecar) return pendingSidecar;
     const exitFile = `${options.sessionFile}.exit`;
@@ -294,22 +299,33 @@ export async function pollForExit(
       } catch {}
     }
 
-    // Authoritative exit probe (one-phase rex surfaces)
+    // Authoritative exit probe (one-phase rex surfaces). Observation failure
+    // starts a recovery window, not immediate abandonment or invented exit.
+    let probed: ReturnType<ExitProbe> | undefined;
+    let probeFailure: unknown;
     if (options.exitProbe) {
-      const probed = options.exitProbe(surface);
+      try { probed = options.exitProbe(surface); }
+      catch (cause) { probeFailure = cause; }
       if (typeof probed === "number" && (!pendingSidecar || Number.isSafeInteger(probed))) {
         if (pendingSidecar) rmSync(`${options.sessionFile}.exit`, { force: true });
         return { ...(pendingSidecar ?? { reason: "sentinel" as const }), exitCode: probed, ...(Number.isSafeInteger(probed) ? { completionEvidence: "exit-probe" as const } : {}) };
       }
       if (pendingSidecar && Date.now() - sidecarObservedAt >= confirmationTimeout) return pendingSidecar;
+      if (probed === "running") {
+        observationLostAt = undefined; observationCause = undefined;
+      } else {
+        observationLostAt ??= Date.now();
+        observationCause = probeFailure;
+        observationFailure = probed === "missing" ? `pane ${JSON.stringify(surface)} missing` : probeFailure ? failureSummary(probeFailure) : "process observation unavailable";
+      }
       if (probed === "running" || pendingSidecar) {
-        // Still running — the probe is authoritative for this tick.
+        // A pending sidecar has its own shorter exit-confirmation grace.
         const elapsed = Math.floor((Date.now() - start) / 1000);
         options.onTick?.(elapsed);
         await sleepTick(options.interval, signal);
         continue;
       }
-      // "unknown" — fall through to screen scraping below.
+      // Unknown/missing/failed probe — try independent screen observation.
     }
 
     // Slow path: read terminal screen for sentinel (crash detection)
@@ -319,9 +335,16 @@ export async function pollForExit(
       if (match) {
         return { reason: "sentinel", exitCode: parseInt(match[1], 10) };
       }
-    } catch {
-      // The next iteration reads any newly published sidecar through the same
-      // confirmation path; a screen-read failure is never process-exit proof.
+      // A reachable pane is observation recovery, not numeric exit evidence.
+      observationLostAt = undefined; observationCause = undefined;
+    } catch (cause) {
+      // Preserve the probe's more specific classification if it has one.
+      if (!probeFailure && probed !== "missing") {
+        observationFailure = failureSummary(cause); observationCause = cause;
+      } else observationCause ??= cause;
+    }
+    if (options.exitProbe && observationLostAt !== undefined && Date.now() - observationLostAt >= 60_000) {
+      throw new Error(`Subagent observation lost: ${observationFailure}; process exit unknown, attempt and ownership retained. Inspect and reconcile before further work; no automatic retry.`, { cause: observationCause });
     }
 
     const elapsed = Math.floor((Date.now() - start) / 1000);

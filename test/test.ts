@@ -7702,6 +7702,135 @@ describe("commands", () => {
   });
 });
 
+describe("uncertain widget dismissal", () => {
+  async function withWidget(check: (f: any) => Promise<void>) {
+    const dir = realpathSync(createTestDir()), mock = createMockExtensionApi(), handlers = new Map<string, Function[]>();
+    const map = (subagentsModule.__test__ as any).runningSubagents as Map<string, any>;
+    const notices: any[] = [], updates: any[] = [];
+    let widget: any;
+    const ctx: any = { hasUI: true, sessionManager: { getSessionId: () => "widget-parent", getSessionFile: () => join(dir, "parent.jsonl") }, ui: {
+      notify(text: string, level: string) { notices.push({ text, level }); },
+      setWidget(key: string, value: any) { assert.equal(key, "subagent-status"); widget = value; updates.push(value); },
+    } };
+    mock.api.on = (name: string, fn: Function) => handlers.set(name, [...(handlers.get(name) ?? []), fn]);
+    const emit = async (name: string) => { for (const fn of handlers.get(name) ?? []) await fn({}, ctx); };
+    const own: any[] = [];
+    try {
+      assert.equal(map.size, 0, "fixture must not hide unrelated running work");
+      subagentsModule.default(mock.api); await emit("session_start");
+      const command = mock.registeredCommands.find(c => c.name === "subagents");
+      assert.ok(command, "expected display-only /subagents command");
+      const add = (name: string, overrides: any = {}) => {
+        const r = { id: `widget-${own.length}`, name, parentSessionId: "widget-parent", surface: "fixture-pane", sessionFile: join(dir, `child-${own.length}.jsonl`), task: "fixture", startTime: Date.now(), trackingState: "retained-uncertain", retainedReason: "watcher-failed", abortController: new AbortController(), statusState: createStatusState({ source: "pi", startTimeMs: Date.now() }), ...overrides };
+        own.push(r); map.set(r.id, r); return r;
+      };
+      const render = () => widget === undefined ? [] : widget({}, {}).render(200);
+      await check({ add, map, ctx, notices, updates, mock, render, widget: () => widget,
+        invoke: (args: string, context = ctx) => command.handler(args, context),
+        lines: () => (subagentsModule.__test__ as any).renderSubagentWidgetLines([...map.values()], 200),
+      });
+    } finally {
+      for (const r of own) map.delete(r.id);
+      await emit("session_shutdown"); rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  it("dismissing the last row clears the actual widget but retains status, ownership and control guards", async () => {
+    await withWidget(async f => {
+      const r = f.add("worker-name");
+      const file = `${r.sessionFile}.ownership`; writeFileSync(file, '{"active":true,"claims":["fixture"]}');
+      r.workspaceClaim = { directory: file, attempt: "claim-fixture" }; r.delegationReservation = { attempt: "reservation-fixture" };
+      const before = JSON.stringify(r), count = (globalThis as any)[Symbol.for("pi-subagents/running-children-count")]();
+      await f.invoke("show dismissed"); assert.ok(f.render().join("\n").includes("worker-name"));
+      await f.invoke("dismiss worker-name");
+      assert.equal(f.widget(), undefined); assert.deepEqual(f.lines(), []); assert.equal(f.updates.at(-1), undefined);
+      assert.equal(f.map.get(r.id), r); assert.equal(JSON.stringify(r), before); assert.equal(r.abortController.signal.aborted, false);
+      assert.equal(readFileSync(file, "utf8"), '{"active":true,"claims":["fixture"]}');
+      assert.equal((globalThis as any)[Symbol.for("pi-subagents/running-children-count")](), count);
+      const status = f.mock.registeredTools.find((t: any) => t.name === "subagent_status");
+      const result = await status.execute("inspect", { name: r.name }, undefined, undefined, f.ctx);
+      assert.equal(result.details.records[0].trackingState, "retained-uncertain"); assert.equal(result.details.records[0].processState, "unknown");
+      const message = f.mock.registeredTools.find((t: any) => t.name === "subagent_message");
+      await assert.rejects(message.execute("steer", { name: r.name, message: "must not deliver" }, undefined, undefined, f.ctx), /reconcile/);
+      assert.deepEqual(f.mock.sentUserMessages, []); assert.deepEqual(f.mock.sentMessages, []);
+    });
+  });
+
+  it("shows a compact dismissed count while another row is visible and restores dismissed rows", async () => {
+    await withWidget(async f => {
+      f.add("lost-worker"); f.add("active-worker", { trackingState: undefined });
+      await f.invoke("dismiss lost-worker");
+      assert.doesNotMatch(f.render().join("\n"), /lost-worker/); assert.match(f.render().join("\n"), /active-worker/);
+      assert.match(f.render().join("\n"), /1 active · 0 uncertain · 1 dismissed unresolved/);
+      await f.invoke("show dismissed");
+      assert.match(f.render().join("\n"), /lost-worker/); assert.match(f.render().join("\n"), /1 active · 1 uncertain/);
+      assert.doesNotMatch(f.render().join("\n"), /dismissed unresolved/);
+    });
+  });
+
+  it("bulk dismissal affects only this parent's uncertain attempts and never hides an active child", async () => {
+    await withWidget(async f => {
+      const a = f.add("same-name"), b = f.add("second"), active = f.add("active", { trackingState: undefined });
+      const foreign = f.add("same-name", { parentSessionId: "other-parent" });
+      await f.invoke("dismiss --all");
+      assert.doesNotMatch(f.lines().join("\n"), /second/); assert.match(f.lines().join("\n"), /active/);
+      assert.match(f.lines().join("\n"), /same-name/); assert.match(f.lines().join("\n"), /2 dismissed unresolved/);
+      for (const r of [a, b, active, foreign]) assert.equal(f.map.get(r.id), r);
+      await f.invoke("dismiss same-name"); // Repeating a dismissal is harmless; foreign is not a second match.
+      assert.match(f.lines().join("\n"), /same-name/);
+    });
+  });
+
+  it("rejects active, unknown, ambiguous and malformed requests without changing visibility", async () => {
+    await withWidget(async f => {
+      f.add("active", { trackingState: undefined }); f.add("duplicate"); f.add("duplicate");
+      const before = f.lines();
+      for (const args of ["dismiss active", "dismiss unknown", "dismiss duplicate", "dismiss", "drop --all", "show anything"]) {
+        const n = f.notices.length; await f.invoke(args);
+        assert.equal(f.notices.length, n + 1); assert.match(f.notices.at(-1).level, /warning|error/);
+        assert.deepEqual(f.lines(), before);
+      }
+    });
+  });
+
+  it("a replacement attempt with the same ID and name is visible even if the old object was dismissed", async () => {
+    await withWidget(async f => {
+      const old = f.add("reused-name"); await f.invoke("dismiss reused-name"); assert.equal(f.widget(), undefined);
+      const replacement = f.add(old.name, { id: old.id });
+      assert.ok(f.lines().join("\n").includes(replacement.name)); assert.doesNotMatch(f.lines().join("\n"), /dismissed unresolved/);
+      // Even an accidentally restored active state on the same object cannot be hidden.
+      await f.invoke("dismiss reused-name"); replacement.trackingState = undefined;
+      assert.match(f.lines().join("\n"), /reused-name/); assert.match(f.lines().join("\n"), /1 active/);
+    });
+  });
+
+  it("supports exact names containing spaces and escaping a name that matches the bulk flag", async () => {
+    await withWidget(async f => {
+      f.add("worker with spaces"); f.add("--all"); f.add("keep-visible");
+      await f.invoke("dismiss worker with spaces"); await f.invoke("dismiss -- --all");
+      assert.doesNotMatch(f.lines().join("\n"), /worker with spaces|\? --all /); assert.match(f.lines().join("\n"), /keep-visible/);
+      assert.match(f.lines().join("\n"), /2 dismissed unresolved/);
+    });
+  });
+
+  it("requires a UI and an exact parent session identity before changing visibility", async () => {
+    await withWidget(async f => {
+      f.add("worker"); const before = f.lines();
+      await assert.rejects(f.invoke("dismiss --all", { ...f.ctx, hasUI: false }), /UI|interactive/i);
+      await f.invoke("dismiss --all", { ...f.ctx, sessionManager: { getSessionId: () => undefined } });
+      assert.match(f.notices.at(-1).level, /error|warning/); assert.deepEqual(f.lines(), before);
+    });
+  });
+
+  it("does not register display controls inside a child", () => {
+    const saved = process.env.PI_SUBAGENT;
+    try {
+      process.env.PI_SUBAGENT = "1"; const mock = createMockExtensionApi(); subagentsModule.default(mock.api);
+      assert.equal(mock.registeredCommands.some(c => c.name === "subagents"), false);
+    } finally { restoreEnvVar("PI_SUBAGENT", saved); }
+  });
+});
+
 describe("tool registration", () => {
   it("always resumes subagents as autonomous (auto-exit, non-interactive tracking)", () => {
     const testApi = (subagentsModule as any).__test__;
@@ -9071,9 +9200,9 @@ describe("stuck audit session reproduction", () => {
       const activity = readSubagentActivityFile(activityFile, running.id);
       assert.equal(activity.ok, true); if (activity.ok) running.activity = activity.activity;
       watching = watchSubagent(running, abort.signal, {
-        // rex.readExitCode currently returns null both on 'still running' and
-        // on a missing block. Reproduce its real value rather than the typed
-        // ExitProbe's hypothetical 'unknown' value.
+        // Preserve the historical collapsed null probe value as a regression
+        // input. The fixed adapter now classifies observations separately;
+        // legacy/invalid observations must still not poll a missing pane forever.
         getExitProbe: () => (() => { probes++; return null; }) as any,
         getModuleAbortSignal: () => abort.signal,
         pollForExit: (surface, signal, options) => pollForExit(surface, signal, options, async () => {
@@ -9083,8 +9212,7 @@ describe("stuck audit session reproduction", () => {
         copyClaudeSession() { throw new Error("not a CLI child"); },
         closeSurface() { closes++; }, remove(id) { removals++; runtime.remove(id); }, release() { releases++; },
       }).then(result => { settled = true; return result; });
-      // A generous 60-second virtual acceptance window, not an assertion that
-      // such a product deadline already exists. Advance the real poll loop;
+      // Advance the real poll loop through the 60-second observation grace;
       // no abort/cancellation may produce the state asserted below.
       for (let seconds = 0; seconds < 60 && !settled; seconds++) {
         await new Promise<void>(resolve => setImmediate(resolve));
@@ -9109,6 +9237,199 @@ describe("stuck audit session reproduction", () => {
       abort.abort(); await watching;
       t.mock.timers.reset(); rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("missing-pane observation acceptance", () => {
+  // Added before the fix: missing is not numeric exit evidence. The recovery
+  // grace bounds continuous loss, not the lifetime of a healthy long-running child.
+  async function withWatcher(t: any, check: (f: any) => Promise<void>) {
+    const { pollForExit } = await import("../pi-extension/subagents/mux.ts");
+    const limits = await import("../pi-extension/subagents/delegation-limits.ts");
+    const dir = realpathSync(createTestDir()), controller = new AbortController();
+    let watching: Promise<any> | undefined;
+    try {
+      t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 2_000_000 });
+      mkdirSync(join(dir, ".pi"));
+      writeFileSync(join(dir, ".pi/subagent-limits.json"), JSON.stringify({ version: 1, maxActive: 1, maxDepth: 1, maxTotalLaunches: 5 }));
+      const sessionFile = join(dir, "child.jsonl"), parent = join(dir, "parent.jsonl");
+      writeFileSync(parent, JSON.stringify(SESSION_HEADER) + "\n");
+      writeFileSync(sessionFile, [SESSION_HEADER, USER_MSG, ASSISTANT_MSG].map(e => JSON.stringify(e)).join("\n") + "\n");
+      const tree = await limits.openDelegationTree({ cwd: dir, sessionFile: parent }); assert.ok(tree);
+      const reservation = await limits.reserveDelegation(tree, { childSession: sessionFile, attempt: "observation-child", depth: 1 });
+      const directory = join(dir, "workspace"); mkdirSync(directory, { mode: 0o700 });
+      const claim = { version: 1, directory, name: "observation-child", access: "write", attempt: "a".repeat(32), session: sessionFile };
+      const claimFile = join(directory, "state.json");
+      writeFileSync(claimFile, JSON.stringify({ version: 1, claims: [claim] }), { mode: 0o600 });
+      const running: any = { id: "observation-child", name: "observation-child", task: "fixture", parentSessionId: "parent", surface: "fixture-pane", sessionFile, startTime: Date.now(), onePhase: true, interactive: false, delegationReservation: reservation, workspaceClaim: claim, statusState: createStatusState({ source: "pi", startTimeMs: Date.now() }) };
+      const calls = { probes: 0, captures: 0, close: 0, remove: 0, finish: 0, release: 0, steer: 0 };
+      const runtime = createLiveSubagentRuntime({ send() { calls.steer++; }, backendLabel: () => "fixture" }); runtime.register(running);
+      let probe: any = "unknown", screenError: string | undefined = "Rex backend unavailable: fixture connection failed", settled = false;
+      const deps: any = {
+        isCurrent: () => runtime.runningSubagents.get(running.id) === running,
+        getExitProbe: () => () => { calls.probes++; if (probe instanceof Error) throw probe; return probe; },
+        getModuleAbortSignal: () => controller.signal,
+        pollForExit: (surface: string, signal: AbortSignal, options: any) => pollForExit(surface, signal, options, async () => { calls.captures++; if (screenError !== undefined) throw new Error(screenError); return ""; }),
+        observeRunningSubagent() {}, deliverPendingQuestion() {}, readScreen: () => "", copyClaudeSession() { throw Error("not a CLI child"); },
+        finishDelegation: async (r: any) => { calls.finish++; await limits.finishDelegation(r); },
+        closeSurface() { calls.close++; }, remove(id: string) { calls.remove++; runtime.remove(id); }, release() { calls.release++; },
+      };
+      watching = watchSubagent(running, controller.signal, deps).then(result => { settled = true; return result; });
+      const advance = async (seconds: number) => {
+        for (let i = 0; i < seconds; i++) {
+          await new Promise<void>(resolve => setImmediate(resolve)); t.mock.timers.tick(1000);
+        }
+        await new Promise<void>(resolve => setImmediate(resolve));
+      };
+      const ownership = () => ({ claims: JSON.parse(readFileSync(claimFile, "utf8")).claims.length, active: JSON.parse(readFileSync(join(tree.directory, "state.json"), "utf8")).attempts.filter((a: any) => a.active).length });
+      await check({ running, runtime, calls, watching, advance, controller, ownership, settled: () => settled,
+        setProbe(value: any) { probe = value; }, setScreenError(value: string | undefined) { screenError = value; },
+      });
+    } finally {
+      // Teardown cancellation never supplies the settlement asserted by a test.
+      controller.abort(); await watching; t.mock.timers.reset(); rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  for (const loss of ["missing", "unknown", "probe-error"]) {
+    it(`REGRESSION: persistent ${loss} observation settles uncertain with ownership and failure context`, { timeout: 5000 }, async t => {
+      await withWatcher(t, async f => {
+        f.setProbe(loss === "probe-error" ? new Error("Rex backend unavailable: fixture connection failed") : loss);
+        if (loss === "missing") f.setScreenError('block target "fixture-pane" not found: no open block has ID "fixture-pane"');
+        await f.advance(20);
+        assert.equal(f.settled(), false, "allow a bounded recovery window, not immediate abandonment");
+        await f.advance(40);
+        assert.equal(f.controller.signal.aborted, false);
+        assert.equal(f.settled(), true, "continuous observation loss must settle without caller cancellation by 60 virtual seconds");
+        const result = await f.watching;
+        assert.equal(f.running.trackingState, "retained-uncertain"); assert.equal(result.reportedExitCode, undefined);
+        assert.notEqual(result.error, "cancelled");
+        assert.match(result.error, loss === "missing" ? /missing|not found|no open block/i : /unavailable|connection failed/i);
+        if (loss !== "missing") assert.doesNotMatch(result.error, /pane.*missing|block.*not found/i);
+        assert.deepEqual(f.ownership(), { claims: 1, active: 1 });
+        assert.equal(f.calls.close, 0); assert.equal(f.calls.remove, 0); assert.equal(f.calls.finish, 0); assert.equal(f.calls.release, 1);
+        assert.throws(() => f.runtime.steerSubagent(f.running, "return now"), /reconcile/); assert.equal(f.calls.steer, 0);
+        assert.equal(f.runtime.inspect("parent", f.running.name).records[0].processState, "unknown");
+        assert.match((subagentsModule.__test__ as any).renderSubagentWidgetLines([f.running], 140).join("\n"), /0 active · 1 uncertain/);
+        const { publishWatchedResult, readAttemptResult } = await import("../pi-extension/subagents/results.ts");
+        const notifications: any[] = [], published = publishWatchedResult(f.running, result, { resumed: false }, m => notifications.push(m));
+        assert.notEqual(readAttemptResult(published.resultRef, f.running).outcome, "complete");
+        assert.ok(notifications.every(m => m.details.outcome !== "complete"), "never send a successful completion notification");
+        const probes = f.calls.probes; await f.advance(120); assert.equal(f.calls.probes, probes, "settlement must stop the owned poller");
+      });
+    });
+  }
+
+  for (const exitCode of [0, 7]) {
+    it(`transient loss recovers, resets its streak and completes once on numeric exit ${exitCode}`, { timeout: 5000 }, async t => {
+      await withWatcher(t, async f => {
+        await f.advance(20); assert.equal(f.settled(), false);
+        f.setProbe("running"); const captures = f.calls.captures;
+        await f.advance(40); assert.equal(f.settled(), false); assert.equal(f.calls.captures, captures, "known running process skips failed screen capture");
+        f.setProbe("unknown"); await f.advance(20);
+        assert.equal(f.settled(), false, "separate short outages must not accumulate into a lifetime timeout");
+        assert.equal(f.running.trackingState, undefined); assert.deepEqual(f.ownership(), { claims: 1, active: 1 });
+        f.setProbe(exitCode); await f.advance(1);
+        assert.equal(f.settled(), true); const result = await f.watching;
+        assert.equal(result.reportedExitCode, exitCode); assert.equal(result.error, undefined);
+        assert.deepEqual(f.ownership(), { claims: 0, active: 0 });
+        assert.equal(f.calls.close, 1); assert.equal(f.calls.remove, 1); assert.equal(f.calls.finish, 1); assert.equal(f.calls.release, 1);
+        const before = { ...f.calls }; await f.advance(120); assert.deepEqual(f.calls, before, "completion must not repeat cleanup");
+      });
+    });
+  }
+
+  it("successful screen observation resets loss without claiming the process exited", { timeout: 5000 }, async t => {
+    await withWatcher(t, async f => {
+      await f.advance(20); f.setScreenError(undefined); await f.advance(40);
+      assert.equal(f.settled(), false); assert.equal(f.running.trackingState, undefined);
+      assert.deepEqual(f.ownership(), { claims: 1, active: 1 });
+      f.setScreenError("Rex backend unavailable again"); await f.advance(20);
+      assert.equal(f.settled(), false, "screen recovery must reset the continuous loss streak");
+      f.setProbe(0); await f.advance(1); const result = await f.watching;
+      assert.equal(result.reportedExitCode, 0); assert.equal(f.calls.close, 1);
+    });
+  });
+
+  it("REGRESSION: a transient probe exception can recover without abandoning the attempt", { timeout: 5000 }, async t => {
+    await withWatcher(t, async f => {
+      f.setProbe(new Error("Rex backend unavailable: fixture connection failed"));
+      await f.advance(1);
+      assert.equal(f.settled(), false, "an actionable adapter error must not bypass the recovery window");
+      assert.equal(f.running.trackingState, undefined); assert.deepEqual(f.ownership(), { claims: 1, active: 1 });
+      f.setProbe("running"); await f.advance(20); assert.equal(f.settled(), false);
+      f.setProbe(0); await f.advance(1); const result = await f.watching;
+      assert.equal(result.reportedExitCode, 0); assert.equal(result.error, undefined);
+      assert.deepEqual(f.ownership(), { claims: 0, active: 0 });
+      assert.equal(f.calls.close, 1); assert.equal(f.calls.finish, 1);
+    });
+  });
+
+  it("cancellation during observation loss is prompt and leaves no polling timer or ownership release", { timeout: 5000 }, async t => {
+    await withWatcher(t, async f => {
+      await f.advance(10); assert.equal(f.settled(), false); f.controller.abort();
+      const result = await f.watching; // No clock advance is needed to cancel.
+      assert.equal(result.error, "cancelled"); assert.equal(result.reportedExitCode, undefined);
+      assert.equal(f.running.trackingState, "retained-uncertain"); assert.deepEqual(f.ownership(), { claims: 1, active: 1 });
+      assert.equal(f.calls.close, 0); assert.equal(f.calls.remove, 0); assert.equal(f.calls.finish, 0); assert.equal(f.calls.release, 1);
+      assert.equal(f.runtime.inspect("parent", f.running.name).records[0].processState, "unknown");
+      assert.match((subagentsModule.__test__ as any).renderSubagentWidgetLines([f.running], 140).join("\n"), /0 active · 1 uncertain/);
+      // Also exercise the publication assertions while the automatic deadline
+      // regressions are red; cancellation must never become successful output.
+      const { publishWatchedResult, readAttemptResult } = await import("../pi-extension/subagents/results.ts");
+      const notifications: any[] = [], published = publishWatchedResult(f.running, result, { resumed: false }, m => notifications.push(m));
+      assert.equal(readAttemptResult(published.resultRef, f.running).outcome, "cancelled");
+      assert.equal(notifications.length, 1); assert.equal(notifications[0].details.outcome, "cancelled");
+      const before = { ...f.calls }; await f.advance(120); assert.deepEqual(f.calls, before);
+    });
+  });
+
+  it("late numeric exit after observation loss cannot publish or release a replacement attempt", { timeout: 5000 }, async t => {
+    await withWatcher(t, async f => {
+      const admission = f.runtime.trackWatcher(f.running);
+      try {
+        await f.advance(10); assert.equal(f.settled(), false);
+        const replacement = { ...f.running, surface: "replacement-pane" }; f.runtime.register(replacement);
+        f.setProbe(0); await f.advance(1); const result = await f.watching;
+        assert.equal(result.reportedExitCode, undefined);
+        assert.equal(admission.admit(true), false, "old completion cannot be admitted for publication");
+        assert.equal(f.runtime.runningSubagents.get(replacement.id), replacement);
+        assert.equal(replacement.trackingState, undefined);
+        assert.deepEqual(f.ownership(), { claims: 1, active: 1 });
+        assert.equal(f.calls.close, 0); assert.equal(f.calls.remove, 0); assert.equal(f.calls.finish, 0); assert.equal(f.calls.release, 0);
+      } finally { admission.dispose(); }
+    });
+  });
+});
+
+describe("missing-pane Rex adapter acceptance", () => {
+  // Invoke the real adapter against a private executable, in a subprocess with
+  // no ambient Rex endpoint/environment. Unexpected CLI calls fail the fixture.
+  const cases = [
+    { name: "running child", out: { last_exit: null, child: { pid: 123, user_id: 42, name: "fixture" } }, expected: "running" },
+    { name: "zero exit", out: { last_exit: { exit_code: 0 } }, expected: 0 },
+    { name: "nonzero exit", out: { last_exit: { exit_code: 7 } }, expected: 7 },
+    { name: "childless observation", out: { last_exit: null, child: null }, expected: "unknown" },
+    { name: "confirmed missing block", err: 'block target "fixture-pane" not found: no open block has ID "fixture-pane"', code: 1, expected: "missing" },
+    { name: "live Rex session-scoped missing block", err: 'Error: block target "fixture-pane" not found: session scope: no open block has ID "fixture-pane"', code: 1, expected: "missing" },
+    { name: "different missing block", err: 'Error: block target "other-pane" not found: session scope: no open block has ID "other-pane"', code: 1, failure: /probe|unavailable/i },
+    { name: "backend unavailable", err: "fixture backend unavailable: connection refused", code: 1, failure: /unavailable|connection refused/i },
+    { name: "missing Rex executable", missingCli: true, failure: /ENOENT|not found|unavailable/i },
+    { name: "malformed JSON", raw: "{", failure: /JSON|parse|malformed|invalid/i },
+    { name: "malformed exit code", out: { last_exit: { exit_code: 1.5 } }, failure: /exit|integer|malformed|invalid/i },
+  ];
+  for (const c of cases) it(`classifies ${c.name} without conflating absence and process exit`, { timeout: 5000 }, () => {
+    const dir = realpathSync(createTestDir()), bin = join(dir, "bin"); mkdirSync(bin);
+    try {
+      const cli = join(bin, c.missingCli ? "not-rex" : "rex");
+      writeFileSync(cli, `#!${process.execPath}\nconst fs=require('fs');const args=process.argv.slice(2);fs.writeFileSync(process.env.FIXTURE_CALL,JSON.stringify(args));if(JSON.stringify(args)!==JSON.stringify(['-s','fixture-pane','block','call','-b','fixture-pane','process'])){console.error('unexpected fixture command');process.exit(90)}process.stdout.write(process.env.FIXTURE_OUT);process.stderr.write(process.env.FIXTURE_ERR);process.exit(Number(process.env.FIXTURE_CODE));\n`, { mode: 0o700 });
+      const script = `import {readExitCode} from ${JSON.stringify(new URL("../pi-extension/subagents/rex.ts", import.meta.url).href)};try{console.log(JSON.stringify({kind:'return',value:readExitCode('fixture-pane')}))}catch(e){const parts=[];for(let c=e;c;c=c.cause)parts.push(c.message);console.log(JSON.stringify({kind:'throw',message:parts.join(': ')}))}`;
+      const result = JSON.parse(execFileSync(process.execPath, ["--input-type=module", "-e", script], { timeout: 4000, encoding: "utf8", env: { HOME: dir, PATH: bin, FIXTURE_CALL: join(dir, "call.json"), FIXTURE_OUT: c.raw ?? JSON.stringify(c.out ?? {}), FIXTURE_ERR: c.err ?? "", FIXTURE_CODE: String(c.code ?? 0) } }));
+      if (c.missingCli) assert.equal(existsSync(join(dir, "call.json")), false, "no ambient CLI fallback");
+      else assert.deepEqual(JSON.parse(readFileSync(join(dir, "call.json"), "utf8")), ["-s", "fixture-pane", "block", "call", "-b", "fixture-pane", "process"]);
+      if (c.failure) { assert.equal(result.kind, "throw", "infrastructure/malformed observations must remain actionable failures"); assert.match(result.message, c.failure); }
+      else assert.deepEqual(result, { kind: "return", value: c.expected });
+    } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 });
 

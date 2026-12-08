@@ -572,6 +572,12 @@ const RUNNING_CHILDREN_COUNT_KEY = Symbol.for("pi-subagents/running-children-cou
 let latestCtx: ExtensionContext | null = null;
 /** Latest ExtensionAPI, used to deliver ask_question notifications from the watcher. */
 let latestPi: ExtensionAPI | null = null;
+// UI-only, process-local identity: replacement attempts never inherit dismissal.
+// The runtime map, ownership, inspection and child-count guard are untouched.
+const dismissedWidgetAttempts = new WeakSet<RunningSubagent>();
+function isWidgetDismissed(agent: RunningSubagent): boolean {
+  return agent.trackingState === "retained-uncertain" && dismissedWidgetAttempts.has(agent);
+}
 
 /** Interval timer for widget re-renders. */
 let widgetInterval: ReturnType<typeof setInterval> | null = null;
@@ -647,13 +653,16 @@ function borderBottom(width: number): string {
 }
 
 function renderSubagentWidgetLines(agents: RunningSubagent[], width: number): string[] {
-  const uncertain = agents.filter(agent => agent.trackingState === "retained-uncertain").length;
+  const visible = agents.filter(agent => !isWidgetDismissed(agent));
+  if (visible.length === 0) return [];
+  const dismissed = agents.length - visible.length;
+  const uncertain = visible.filter(agent => agent.trackingState === "retained-uncertain").length;
   const title = "Subagents";
-  const info = `${agents.length - uncertain} active · ${uncertain} uncertain`;
+  const info = `${visible.length - uncertain} active · ${uncertain} uncertain${dismissed ? ` · ${dismissed} dismissed unresolved` : ""}`;
 
   const lines: string[] = [borderTop(title, info, width)];
 
-  for (const agent of agents) {
+  for (const agent of visible) {
     const elapsed = formatElapsedMMSS(agent.startTime);
     const agentTag = agent.agent ? ` (${agent.agent})` : "";
     if (agent.trackingState === "retained-uncertain") {
@@ -686,7 +695,7 @@ function updateWidget() {
   stopIdleAutomation();
   if (!latestCtx?.hasUI) return;
 
-  if (runningSubagents.size === 0) {
+  if ([...runningSubagents.values()].every(isWidgetDismissed)) {
     latestCtx.ui.setWidget("subagent-status", undefined);
     if (widgetInterval) {
       clearInterval(widgetInterval);
@@ -1877,6 +1886,44 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         };
       },
     });
+
+  // Human display controls only; no runtime removal, release or persistence.
+  if (process.env.PI_SUBAGENT !== "1") pi.registerCommand("subagents", {
+    description: "Widget visibility: /subagents dismiss <name> | dismiss --all | show dismissed",
+    handler: async (args, ctx) => {
+      if (!ctx.hasUI) throw new Error("/subagents is a display-only UI command; use subagent_status to inspect retained records.");
+      const parentId = ctx.sessionManager.getSessionId();
+      if (typeof parentId !== "string" || !parentId.trim()) {
+        ctx.ui.notify("Cannot identify the parent session; no widget visibility changed.", "error"); return;
+      }
+      const agents = [...runningSubagents.values()].filter(agent => agent.parentSessionId === parentId);
+      const input = args.trim();
+      if (input === "show dismissed") {
+        for (const agent of agents) dismissedWidgetAttempts.delete(agent);
+        updateWidget();
+        ctx.ui.notify("Dismissed entries restored. Uncertain attempts still require reconciliation.", "info"); return;
+      }
+      const target = /^dismiss\s+(.+)$/.exec(input)?.[1].trim();
+      if (!target) {
+        ctx.ui.notify("Usage: /subagents dismiss <exact name> | dismiss --all | show dismissed. Use dismiss -- <name> to escape --all.", "warning"); return;
+      }
+      let selected: RunningSubagent[];
+      if (target === "--all") selected = agents.filter(agent => agent.trackingState === "retained-uncertain");
+      else {
+        const name = target.startsWith("-- ") ? target.slice(3).trim() : target;
+        selected = agents.filter(agent => agent.name === name);
+        if (selected.length !== 1) {
+          ctx.ui.notify(`Expected one child named ${JSON.stringify(name)} in this parent session; found ${selected.length}. No visibility changed.`, "error"); return;
+        }
+        if (selected[0].trackingState !== "retained-uncertain") {
+          ctx.ui.notify("Only uncertain entries can be dismissed; active children remain visible.", "warning"); return;
+        }
+      }
+      for (const agent of selected) dismissedWidgetAttempts.add(agent);
+      updateWidget();
+      ctx.ui.notify(`Dismissed ${selected.length} uncertain ${selected.length === 1 ? "entry" : "entries"} from the widget only. Ownership and guards remain; /subagents show dismissed restores them.`, "info");
+    },
+  });
 
   // /subagent command — spawn a subagent by name
   pi.registerCommand("subagent", {

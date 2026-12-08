@@ -96,7 +96,8 @@ Set `compactionWatch.enabled: false` to disable interventions without disabling 
 | Abort says idle/stale or unsupported | It targets an active turn on a compatible host, not idle-session shutdown. Pause; no blind retry/fallback |
 | Receipt timeout / unknown delivery | Publication may already have happened. Preserve references and reconcile rather than resending automatically |
 | Launch/resume blocked after tree control | The persistent whole-tree admission fence may be active; inspect exact request status, do not remove it automatically |
-| Widget says uncertain / status is missing | Monitoring loss or absent tracking does not prove exit. Preserve work and reconcile ownership |
+| Widget says uncertain / status is missing | Rex one-phase watchers stop polling after 60 seconds of continuous process/screen observation loss. Monitoring loss or absent tracking does not prove exit. Preserve work and reconcile ownership; no automatic claim/slot reclamation |
+| Uncertain rows clutter the widget | `/subagents dismiss <name>` or `dismiss --all` hides them; `show dismissed` restores them. The last dismissal removes the widget, not tracking, ownership or admission guards |
 | Result JSON invalid/unavailable | Inspect verification reason and supported schema boundary; do not silently weaken validation |
 
 Pending-question refusals detected before publication allocate no inbox records. If a question appears after publication, the receiver retains a failed receipt without misleading generic SDK-failure diagnostics. Genuine native failures use sanitized Pi UI error notifications where available, with stderr reporting when headless. Neither a quiet editor nor receipt alone establishes success.

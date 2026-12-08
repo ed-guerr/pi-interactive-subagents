@@ -48,6 +48,36 @@ A missing record means **not tracked**, not finished or stopped. Cached activity
 
 If a watcher fails or is cancelled, the runtime retains the attempt as `retained-uncertain` rather than closing the surface or treating it as finished. The widget marks it uncertain without presenting cached activity as current; status reports unknown process state. Control and resume are refused pending manual inspection/reconciliation. Reloading does not establish exit, and this in-process guard is not a durable cross-parent lease.
 
+For Rex one-phase panes, probes distinguish a running child, numeric exit, missing pane and unknown observation; malformed responses and backend failures remain actionable errors. If neither the process probe nor screen capture provides observation for 60 continuous seconds, polling stops through that retained-uncertain path. Known-running evidence or successful screen capture resets the recovery window; readable screen text is not exit proof. The grace is checked between bounded backend calls, not a hard wall-clock deadline. No pane close, workspace-claim release or delegation-slot reclamation is authorized by observation loss. The separate 30-second sidecar exit-confirmation grace and backends without an exit probe are unchanged.
+
+### Dismiss uncertain widget rows
+
+Parent UI commands can hide clutter without resolving the attempt:
+
+```text
+/subagents dismiss worker-name
+/subagents dismiss --all
+/subagents show dismissed
+```
+
+Use the exact child name, including spaces. To dismiss a child literally named
+`--all`, use `/subagents dismiss -- --all`. Active children cannot be dismissed;
+unknown or ambiguous names are refused. Bulk dismissal affects only the current
+parent's uncertain attempts.
+
+When other rows remain visible, the header includes a compact `N dismissed
+unresolved` count. Dismissing the last visible row removes the widget entirely;
+`show dismissed` restores the rows. A replacement attempt never inherits the old
+attempt's dismissal, even if its name is reused. Visibility choices are
+in-memory only and are not written to disk.
+
+Dismissal does **not** remove tracking, terminate a process, mark completion,
+release workspace claims/delegation slots or change control/resume/auto-exit
+guards. It cannot unblock a retained workspace or admission limit.
+`subagent_status` still exposes dismissed attempts; inspect and reconcile them
+before an explicit recovery decision. These are human display commands, not
+additional child tools or a cleanup mechanism.
+
 ## Delegation-tree limits
 
 See the [policy example](../README.md#limits-and-lifecycle-controls). All fields are required: `version: 1`, `maxActive`, `maxDepth`, `maxTotalLaunches`. Limits must be integers from **0 through 4096**; zero denies the corresponding admission.

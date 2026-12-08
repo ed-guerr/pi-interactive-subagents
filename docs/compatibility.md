@@ -91,14 +91,14 @@ Set `compactionWatch.enabled: false` to disable interventions without disabling 
 | Observation | Check / next safe action |
 | --- | --- |
 | Agent finishes speaking but stays open | Check `auto-exit`, pending questions, running children and whether the turn was aborted. “Return” ends a turn, not necessarily a session |
-| Native guidance refused while waiting | Use the pending question's exact ID with explicit native delivery; unrelated guidance is not its answer |
-| Native delivery unavailable | Check runner/receiver capability; do not silently substitute terminal typing or resume |
+| Native guidance refused while waiting | Use the error/notification's exact `questionId`; it selects native reply delivery automatically. Unrelated guidance is not its answer |
+| Native delivery unavailable | Check runner/receiver capability; do not silently substitute terminal typing or resume. Pi terminal delivery is rejected even without a pending question; legacy terminal-answer questions need compatible parent/child versions |
 | Abort says idle/stale or unsupported | It targets an active turn on a compatible host, not idle-session shutdown. Pause; no blind retry/fallback |
 | Receipt timeout / unknown delivery | Publication may already have happened. Preserve references and reconcile rather than resending automatically |
 | Launch/resume blocked after tree control | The persistent whole-tree admission fence may be active; inspect exact request status, do not remove it automatically |
 | Widget says uncertain / status is missing | Monitoring loss or absent tracking does not prove exit. Preserve work and reconcile ownership |
 | Result JSON invalid/unavailable | Inspect verification reason and supported schema boundary; do not silently weaken validation |
 
-Expected pending-question refusals retain failed receipts without misleading generic SDK-failure diagnostics. Genuine native failures use sanitized Pi UI error notifications where available, with stderr reporting when headless. Neither a quiet editor nor receipt alone establishes success.
+Pending-question refusals detected before publication allocate no inbox records. If a question appears after publication, the receiver retains a failed receipt without misleading generic SDK-failure diagnostics. Genuine native failures use sanitized Pi UI error notifications where available, with stderr reporting when headless. Neither a quiet editor nor receipt alone establishes success.
 
 For persistence/ownership uncertainty, follow [recovery precautions](lifecycle.md#uncertainty-and-recovery). Do not delete uncertain work, clear grants or assume removing a pane stopped its processes.

@@ -10,26 +10,27 @@
 | --- | --- |
 | Open native Pi, delivery omitted | Native guidance, preserving newlines and awaiting a runtime receipt |
 | Explicit `delivery: "native"` | Currently tracked native target only; never resumes or falls back |
-| Explicit `delivery: "terminal"` | Unconfirmed pane typing; newlines flattened |
+| `questionId` supplied, delivery omitted or native | Correlated native reply; exact current pending ID required; no resume |
+| Explicit `delivery: "terminal"` | External CLI only: unconfirmed pane typing; newlines flattened; rejected for Pi children or any `questionId` |
 | Open external CLI, delivery omitted | Terminal typing |
 | Finished registered native Pi, delivery omitted | Resume with the message as a new autonomous attempt; result arrives later |
 
 Native delivery waits up to two seconds for an exact `runtime-observed` receipt. This means the child extension saw the marked user message at its public lifecycle event, not transcript persistence or model understanding. A timeout or cancellation after publication is **uncertain** and does not revoke the message. Do not automatically retry. Messages must fit both raw and encoded record limits; heavily escaped text may be rejected before publication.
 
-Explicit native delivery rejects CLI, legacy or finished targets. Terminal compatibility delivery is not an alternate native receipt mechanism. Ordinary work addressed to a fenced subtree-stop descendant is also rejected; a matching correlated answer remains permitted.
+Explicit native delivery rejects external CLI, incompatible legacy or finished targets. Pi children cannot be messaged through terminal delivery, including via a registry alias. This prevents a question arising between a parent preflight check and terminal injection from bypassing the native receiver's guard. Ordinary work addressed to a fenced subtree-stop descendant is also rejected; a matching correlated answer remains permitted.
 
 ### Questions
 
 A native child can ask one freeform `ask_question` at a time. It parks as `waiting` instead of auto-exiting; different children may have pending questions in parallel. The parent receives an exact question ID and reply hint. Use [the correlated reply example](../README.md#answer-a-question).
 
-- Replies require `delivery: "native"` and the exact `questionId`.
-- Without an ID, a native message is guidance and is refused while a question is pending.
+- Replies require the exact `questionId`; it selects native delivery automatically. Explicit `delivery: "native"` remains accepted, while terminal delivery with an ID is rejected.
+- Without an ID, a native message is guidance and is refused before publication when a durable question is pending. The error includes its validated ID and a corrected invocation. If a question arises after publication, the child still refuses guidance and retains a failed receipt. A corrupt or partial question record is uncertainty, not permission to send.
 - Terminal text, checkpoint guidance and abort requests do not answer a correlated question.
 - A question becomes answered only when the runtime observes the matching reply, including an early reply before the child parks.
 - Reply intent is exclusive. If delivery/receipt is uncertain, inspect retained records rather than sending another answer automatically.
 - A restarted receiver has a new incarnation. Old questions remain historical and are not automatically resumed or resent.
 
-A managed native child without a capable receiver cannot ask a correlated question. Older children may use an explicitly identified legacy question path with terminal reply behaviour; receivers lacking the capability reject native replies. If no answer arrives, the session stays open.
+A managed native child without a capable receiver cannot ask a correlated question. Older children may use a legacy question path with terminal-answer semantics; the current native-only Pi messaging tool does not provide that compatibility transport. Use a compatible parent/child installation rather than downgrading replies or changing the running installation underneath a child. Receivers lacking the capability reject native replies. If no answer arrives, the session stays open.
 
 ### Resume and retained permissions
 

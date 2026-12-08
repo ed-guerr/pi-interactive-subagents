@@ -11,7 +11,11 @@ type Identity = { version: 1 | 2 | 3 | 4 | 5; sessionFile: string; attempt: stri
 type Envelope = Identity & { id: string; message?: string; kind?: "reply" | "abort-request" | "checkpoint-request" | "subtree-stop-request"; questionId?: string; turn?: string; rootSession?: string; reservationAttempt?: string };
 export class NativeAbortIdleError extends Error {}
 type Question = Identity & { version: 2; questionId: string; name: string; agent: string; question: string; state: "pending" | "answered"; answerId?: string };
-export class NativeQuestionPendingError extends Error {}
+export type PendingNativeQuestion = Pick<Question, "questionId" | "attempt" | "incarnation">;
+export class NativeQuestionPendingError extends Error {
+  readonly question?: PendingNativeQuestion;
+  constructor(message: string, question?: PendingNativeQuestion) { super(message); this.question = question; }
+}
 /** Callback rejected before any controller mutation or external effect. */
 export class NativeSubtreeRefusalError extends Error {}
 
@@ -409,6 +413,28 @@ export function claimQuestionNotification(sessionFile: string, attempt: string, 
   return q;
 }
 
+function validateMessageReceiver(manifest: any, target: { sessionFile: string; attempt: string }): void {
+  if (!validIdentity(manifest, target) || manifest.version !== 1) throw new Error("Native receiver identity mismatch or unsupported protocol");
+  if (manifest.capabilities !== undefined && (!Array.isArray(manifest.capabilities) || !manifest.capabilities.every((cap: unknown) => typeof cap === "string"))) throw new Error("Malformed native receiver capabilities");
+}
+
+function pendingQuestion(store: string, expected: Identity): PendingNativeQuestion | undefined {
+  const q = currentQuestion(store, expected);
+  return q?.state === "pending" ? { questionId: q.questionId, attempt: q.attempt, incarnation: q.incarnation } : undefined;
+}
+
+/** Read-only recovery evidence. A missing receiver is absence; an incomplete
+ * receiver or question publication is uncertainty, never permission to send. */
+export function readPendingNativeQuestion(sessionFile: string, attempt: string): PendingNativeQuestion | undefined {
+  const target = identity(sessionFile, attempt), root = rootPath(sessionFile);
+  if (!present(root)) return undefined;
+  directory(root);
+  const manifest = readRecord(join(root, "current.json"));
+  validateMessageReceiver(manifest, target);
+  const store = join(root, manifest.incarnation); directory(store);
+  return pendingQuestion(store, manifest);
+}
+
 export async function sendNativeMessage(options: { sessionFile: string; attempt: string; message: string; questionId?: string; signal?: AbortSignal; timeoutMs?: number }) {
   return sendNative(options);
 }
@@ -549,13 +575,17 @@ async function sendNative(options: { sessionFile: string; attempt: string; messa
   const root = rootPath(target.sessionFile);
   directory(root);
   const manifest = readRecord(join(root, "current.json"));
-  if (!validIdentity(manifest, target) || manifest.version !== 1) throw new Error("Native receiver identity mismatch or unsupported protocol");
+  validateMessageReceiver(manifest, target);
   const store = join(root, manifest.incarnation); directory(store);
   if (options.questionId !== undefined && (!Array.isArray(manifest.capabilities) || !manifest.capabilities.includes("correlated-questions-v2"))) throw new Error("Native receiver does not support correlated question replies");
   if (options.abortRequest && (!Array.isArray(manifest.capabilities) || !manifest.capabilities.every((value: unknown) => typeof value === "string") || !manifest.capabilities.includes("abort-request-v1"))) throw new Error("Native receiver does not support abort requests");
   if (options.abortRequest && (typeof manifest.abortTurn !== "string" || !UUID.test(manifest.abortTurn))) throw new Error("Native abort target is idle or stale");
   const envelope: Envelope = { version: options.abortRequest ? 3 : options.questionId === undefined ? 1 : 2, sessionFile: manifest.sessionFile, attempt: manifest.attempt, incarnation: manifest.incarnation, id: randomUUID(), ...(options.abortRequest ? { kind: "abort-request" as const, turn: manifest.abortTurn } : { message: options.message, ...(options.questionId === undefined ? {} : { kind: "reply" as const, questionId: options.questionId }) }) };
   if (options.questionId !== undefined) requirePending(store, manifest, options.questionId);
+  else if (!options.abortRequest) {
+    const question = pendingQuestion(store, manifest);
+    if (question) throw new NativeQuestionPendingError("Native guidance refused: question pending; supply its exact questionId", question);
+  }
   // Validate every record shape before creating a visible slot.
   for (const record of [envelope, { ...envelope, state: "dispatching" }, { ...envelope, status: "runtime-observed" }, { ...envelope, status: "failed", reason: "question-pending" }, { ...envelope, status: "failed", reason: "sdk-error" }]) encodedRecord(record);
   if (options.questionId !== undefined) {
@@ -585,7 +615,7 @@ async function sendNative(options: { sessionFile: string; attempt: string; messa
       if (receipt.status !== (options.abortRequest ? "abort-invoked" : "runtime-observed")) {
         if (receipt.reason === "idle-or-stale" && options.abortRequest) throw new Error(`Native abort request ${envelope.id} refused: target idle or stale`);
         if (receipt.reason === "receiver-validation" && options.abortRequest) throw new Error(`Native abort request ${envelope.id} receiver validation failed${receipt.code ? ` (${receipt.code})` : ""}; SDK not invoked; inspect retained records before retrying`);
-        if (receipt.reason === "question-pending") throw new Error(`Native message ${envelope.id} refused: question pending; use an explicit correlated native reply`);
+        if (receipt.reason === "question-pending") throw new NativeQuestionPendingError(`Native message ${envelope.id} refused: question pending; supply its exact questionId`, readPendingNativeQuestion(options.sessionFile, options.attempt));
         if (envelope.version === 1 && receipt.reason === "subtree-fenced") throw new Error(`Native message ${envelope.id} rejected before dispatch: subtree stop fence retained`);
         throw new Error(`Native message ${envelope.id} SDK dispatch failed; delivery may be uncertain`);
       }

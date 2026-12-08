@@ -38,8 +38,8 @@ Spawns return immediately. Children run in separate panes; results arrive as not
 ### Compatibility and defaults
 
 - **Ordinary delegation remains the default.** Existing roles are reusable; no per-task definition or mandatory output envelope is required. Managed workspaces need compatible restricted roles.
-- Running native Pi messages default to native delivery, with runtime receipts rather than simulated terminal input.
-- Answer native questions using **explicit native delivery and the exact `questionId`** from the notification.
+- Running Pi children require native messaging, with runtime receipts rather than simulated terminal input.
+- Answer native questions using the **exact `questionId`** from the notification; it automatically selects native reply delivery.
 - Parent workflow guidance, structured output and delegation limits are opt-in. Status and stop controls do not silently expand old retained resume permissions.
 
 ## Optional managed workspace workflow
@@ -163,9 +163,9 @@ subagent({ agent: "worker", name: "fix-login", task: "Fix login validation and r
 subagent_message({ name: "fix-login", delivery: "native", message: "Also cover empty passwords." });
 ```
 
-Running native Pi children use native delivery by default, preserving newlines. `runtime-observed` means the child runtime observed the message—not model understanding or transcript persistence. **Explicit native delivery never resumes a child or falls back to terminal typing.** An uncertain receipt is not permission to retry blindly.
+Running Pi children require native delivery, preserving newlines. Omit `delivery` or specify `"native"`; terminal delivery to a Pi child is rejected, even when no question is pending. `runtime-observed` means the child runtime observed the message—not model understanding or transcript persistence. **Explicit native delivery never resumes a child or falls back to terminal typing.** An uncertain receipt is not permission to retry blindly.
 
-External CLI children use terminal delivery by default. Explicit `delivery: "terminal"` selects unconfirmed terminal typing; it is not a correlated question reply.
+External CLI children use terminal delivery by default. For those children, explicit `delivery: "terminal"` selects unconfirmed terminal typing; it is not a correlated question reply.
 
 ### Answer a question
 
@@ -174,13 +174,14 @@ Use the notification's exact ID:
 ```typescript
 subagent_message({
   name: "fix-login",
-  delivery: "native",
   questionId: "<question ID from notification>",
   message: "Use the existing validation library."
 });
 ```
 
-Ordinary guidance does not answer a question and is refused while a native question is pending. Each child may have one pending question; separate children may ask in parallel.
+`questionId` automatically selects native reply delivery; explicit `delivery: "native"` remains supported. Combining an ID with terminal delivery is rejected. A reply cannot resume a finished child or target an external CLI.
+
+Ordinary guidance does not answer a question and is refused while a native question is pending. The refusal supplies the validated ID and a corrected invocation, without automatically converting guidance into an answer. Each child may have one pending question; separate children may ask in parallel.
 
 ### Follow up after completion
 
